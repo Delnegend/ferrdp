@@ -3,17 +3,19 @@
 use std::cell::RefCell;
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixDatagram;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Once, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use ironrdp_server::{BitmapUpdate, DesktopSize, DisplayUpdate, PixelFormat};
 use libspa::param::video::{VideoFormat, VideoInfoRaw};
 use libspa::pod::{ChoiceValue, Pod, Property, PropertyFlags, Value, ValueArray};
+use libspa::support::system::IoFlags;
 use libspa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Rectangle, SpaTypes};
 use pipewire as pw;
 use pw::properties::properties;
@@ -26,9 +28,11 @@ use crate::eis::PointerMappingState;
 
 static PW_VIDEO_INIT: Once = Once::new();
 
+const WAKE_READY: u8 = 1 << 0;
+const WAKE_ACK: u8 = 1 << 1;
+
 enum VideoControl {
     Stop,
-    Egfx(EgfxWakeEvent),
 }
 
 /// Captures raw RGBA/BGRA frames from a PipeWire screencast node on a dedicated
@@ -51,11 +55,28 @@ impl PipeWireVideoCapture {
         PW_VIDEO_INIT.call_once(pw::init);
 
         let (control_tx, control_rx) = pw::channel::channel::<VideoControl>();
+        // Use a lock-free non-blocking UnixDatagram + AtomicU8 bitmask for EGFX wakeups
+        // instead of `pw::channel`. `pipewire::channel::Receiver::attach` holds an internal
+        // mutex while running its callback, which would AB-BA deadlock against
+        // `GfxServerHandle` when `on_frame_ack` signals while `submit_frame` runs.
+        let (wake_reader, wake_writer) =
+            UnixDatagram::pair().context("creating lock-free EGFX wakeup socketpair")?;
+        wake_reader
+            .set_nonblocking(true)
+            .context("setting EGFX wakeup reader non-blocking")?;
+        wake_writer
+            .set_nonblocking(true)
+            .context("setting EGFX wakeup writer non-blocking")?;
+        let wake_flags = Arc::new(AtomicU8::new(0));
         if let Some(ref submitter) = egfx {
-            let wake_tx = Mutex::new(control_tx.clone());
+            let flags = Arc::clone(&wake_flags);
             submitter.set_wake_callback(Some(Arc::new(move |evt| {
-                if let Ok(tx) = wake_tx.lock() {
-                    let _ = tx.send(VideoControl::Egfx(evt));
+                let bit = match evt {
+                    EgfxWakeEvent::Ready => WAKE_READY,
+                    EgfxWakeEvent::FrameAcked => WAKE_ACK,
+                };
+                if flags.fetch_or(bit, Ordering::Release) == 0 {
+                    let _ = wake_writer.send(&[1u8]);
                 }
             })));
         }
@@ -73,6 +94,8 @@ impl PipeWireVideoCapture {
                     pointer_mapping,
                     egfx,
                     control_rx,
+                    wake_reader,
+                    wake_flags,
                     ready_tx,
                 );
             })
@@ -271,6 +294,8 @@ fn run_video_capture_loop(
     pointer_mapping: Arc<RwLock<PointerMappingState>>,
     egfx: Option<EgfxH264Submitter>,
     stop_rx: pw::channel::Receiver<VideoControl>,
+    wake_reader: UnixDatagram,
+    wake_flags: Arc<AtomicU8>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) {
     let mainloop = match pw::main_loop::MainLoopRc::new(None) {
@@ -580,9 +605,6 @@ fn run_video_capture_loop(
     }
 
     let mainloop_weak = mainloop.downgrade();
-    let ctrl_shared = Rc::clone(&shared);
-    let ctrl_suppressed = Arc::clone(&suppressed);
-    let ctrl_updates_tx = updates_tx;
     let _ctrl_attached = stop_rx.attach(mainloop.loop_(), move |msg| match msg {
         VideoControl::Stop => {
             debug!("Stopping PipeWire video capture loop");
@@ -590,15 +612,23 @@ fn run_video_capture_loop(
                 ml.quit();
             }
         }
-        VideoControl::Egfx(evt) => {
-            if ctrl_suppressed.load(Ordering::Relaxed) {
+    });
+
+    let wake_shared = Rc::clone(&shared);
+    let wake_suppressed = Arc::clone(&suppressed);
+    let wake_updates_tx = updates_tx;
+    let _wake_source = mainloop
+        .loop_()
+        .add_io(wake_reader, IoFlags::IN, move |reader| {
+            let mut buf = [0u8; 64];
+            while reader.recv(&mut buf).is_ok() {}
+            let flags = wake_flags.swap(0, Ordering::AcqRel);
+            if flags == 0 || wake_suppressed.load(Ordering::Relaxed) {
                 return;
             }
-            let mut state = ctrl_shared.borrow_mut();
-            let should_flush = match evt {
-                EgfxWakeEvent::Ready => true,
-                EgfxWakeEvent::FrameAcked => state.pending_egfx_frame,
-            };
+            let mut state = wake_shared.borrow_mut();
+            let should_flush =
+                (flags & WAKE_READY) != 0 || ((flags & WAKE_ACK) != 0 && state.pending_egfx_frame);
             if !should_flush {
                 return;
             }
@@ -627,7 +657,7 @@ fn run_video_capture_loop(
                     state.pending_egfx_frame = false;
                     drop(state);
                     send_bitmap_update(
-                        &ctrl_updates_tx,
+                        &wake_updates_tx,
                         width,
                         height,
                         pixel_format,
@@ -637,8 +667,7 @@ fn run_video_capture_loop(
                 }
                 None => {}
             }
-        }
-    });
+        });
 
     let _ = ready_tx.send(Ok(()));
     mainloop.run();
