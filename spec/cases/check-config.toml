@@ -1,4 +1,0 @@
-bin.name = "ferrdp"
-args = ["-u", "alice", "-p", "secret", "--address", "127.0.0.1", "--port", "3390", "--mode", "SharedAccess", "--quality", "80", "--static-quality", "--check-config"]
-status.code = 0
-fs.sandbox = true

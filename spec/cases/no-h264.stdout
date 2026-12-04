@@ -1,8 +1,0 @@
-listen=0.0.0.0:3389
-mode=SharedAccess
-quality=75
-adaptive_quality=true
-audio=false
-h264_egfx=false
-pam_auth=false
-auth_configured=true

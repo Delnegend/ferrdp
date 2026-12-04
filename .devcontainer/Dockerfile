@@ -4,31 +4,23 @@ ENV LANG=C.UTF-8
 ENV LC_ALL=C.UTF-8
 ENV SHELL=/bin/bash
 
-RUN dnf -y install 'dnf5-command(builddep)' && \
-    dnf -y builddep krdp && \
-    dnf clean all
-
-RUN dnf -y install \
-        ccache \
-        clang-tools-extra \
-        gdb \
-        git \
-        ninja-build \
-        openssh-clients \
-        pipewire-devel \
-        sudo && \
-    dnf clean all
-
 RUN dnf -y install \
         cargo \
         clang-devel \
         clippy \
+        gcc-c++ \
+        git \
+        make \
+        nasm \
+        openssh-clients \
+        pam-devel \
+        pipewire-devel \
+        pkgconf-pkg-config \
         rust \
         rust-analyzer \
-        rustfmt && \
+        rustfmt \
+        sudo && \
     dnf clean all
-
-RUN cargo install --locked --root /usr/local rust-anything
 
 RUN groupadd -g 1000 dev && \
     useradd -m -u 1000 -g dev -s /bin/bash dev && \

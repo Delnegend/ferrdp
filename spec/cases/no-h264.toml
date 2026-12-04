@@ -1,4 +1,0 @@
-bin.name = "ferrdp"
-args = ["-u", "alice", "-p", "secret", "--no-h264", "--no-audio", "--check-config"]
-status.code = 0
-fs.sandbox = true

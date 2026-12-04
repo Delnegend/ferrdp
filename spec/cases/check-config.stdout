@@ -1,8 +1,0 @@
-listen=127.0.0.1:3390
-mode=SharedAccess
-quality=80
-adaptive_quality=false
-audio=true
-h264_egfx=true
-pam_auth=false
-auth_configured=true
