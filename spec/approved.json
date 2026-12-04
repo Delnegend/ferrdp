@@ -1,0 +1,25 @@
+{
+  "schema": "rust-anything/spec-approved@1",
+  "cases": {
+    "check-config": {
+      "hash": "5e2a2ee263752b642d6ec7571f97da7c5f0e98987d881c8dd5b39b8cf817b2f0",
+      "at": "2026-12-04T16:51:30Z"
+    },
+    "invalid-mode": {
+      "hash": "781edc13081a4c7918a0d45c5464e19009377c8c978ab25fcaa6ab589d62336a",
+      "at": "2026-12-04T16:51:30Z"
+    },
+    "invalid-virtual-monitor": {
+      "hash": "31735243c3d109a082611e2d701af2e5699137f39ac31899bfa302b5954cf1d1",
+      "at": "2026-12-04T16:51:30Z"
+    },
+    "no-h264": {
+      "hash": "90fb12547d872ed0fbd0717799637efa87a86e5731f0c07c26189232a5d7e360",
+      "at": "2026-12-04T16:51:30Z"
+    },
+    "version": {
+      "hash": "ea7f2bca42a90609720a56fe928f1b0b28e86047ce170f0a500702cd908f8912",
+      "at": "2026-12-04T16:51:30Z"
+    }
+  }
+}

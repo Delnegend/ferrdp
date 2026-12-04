@@ -1,0 +1,4 @@
+bin.name = "ferrdp"
+args = ["-u", "alice", "-p", "secret", "--mode", "Bogus", "--check-config"]
+status.code = 1
+fs.sandbox = true
