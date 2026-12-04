@@ -20,13 +20,36 @@ use crate::video::PipeWireVideoCapture;
 /// Active capture + EIS session shared across display reactivations and torn down
 /// cleanly when the RDP client disconnects.
 struct LiveSession {
-    _portal: ActivePortalSession,
-    _video: PipeWireVideoCapture,
+    portal: Option<ActivePortalSession>,
+    video: Option<PipeWireVideoCapture>,
     updates_tx: mpsc::Sender<DisplayUpdate>,
     updates_rx: Arc<Mutex<mpsc::Receiver<DisplayUpdate>>>,
     input_sender: SharedInputSender,
     eis_shutdown: Option<oneshot::Sender<()>>,
     eis_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl LiveSession {
+    async fn shutdown(mut self) {
+        if let Ok(mut guard) = self.input_sender.write() {
+            *guard = None;
+        }
+        if let Some(tx) = self.eis_shutdown.take() {
+            let _ = tx.send(());
+        }
+        let eis_thread = self.eis_thread.take();
+        let video = self.video.take();
+        let _ = tokio::task::spawn_blocking(move || {
+            drop(video);
+            if let Some(handle) = eis_thread {
+                let _ = handle.join();
+            }
+        })
+        .await;
+        if let Some(portal) = self.portal.take() {
+            portal.close().await;
+        }
+    }
 }
 
 impl Drop for LiveSession {
@@ -37,26 +60,27 @@ impl Drop for LiveSession {
         if let Some(tx) = self.eis_shutdown.take() {
             let _ = tx.send(());
         }
+        drop(self.video.take());
         if let Some(handle) = self.eis_thread.take() {
             let _ = handle.join();
         }
     }
 }
 
-/// Handle given to `ConnectionHandler::on_disconnected` to tear down the active
-/// portal + PipeWire + EIS session when a client disconnects.
+/// Handle used by `server::run_server` to tear down the active portal + PipeWire + EIS
+/// session asynchronously when a client disconnects.
 #[derive(Clone)]
 pub struct SessionResetHandle {
     live_session: Arc<std::sync::Mutex<Option<LiveSession>>>,
 }
 
 impl SessionResetHandle {
-    pub fn reset(&self) {
+    pub async fn reset(&self) {
         let old = self.live_session.lock().ok().and_then(|mut g| g.take());
-        if old.is_some() {
+        if let Some(session) = old {
             debug!("Tearing down active portal + PipeWire + EIS session on disconnect");
+            session.shutdown().await;
         }
-        drop(old);
     }
 }
 
@@ -194,8 +218,8 @@ impl PortalDisplayHandler {
 
         let updates_rx = Arc::new(Mutex::new(rx));
         let session = LiveSession {
-            _portal: portal,
-            _video: video,
+            portal: Some(portal),
+            video: Some(video),
             updates_tx: tx,
             updates_rx: Arc::clone(&updates_rx),
             input_sender: Arc::clone(&self.input_sender),

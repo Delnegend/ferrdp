@@ -24,7 +24,17 @@ pub struct ActivePortalSession {
     pub initial_height: u16,
     pub mapping_id: Option<String>,
     pub eis_fd: Option<OwnedFd>,
-    _session: Session<RemoteDesktop>,
+    session: Session<RemoteDesktop>,
+}
+
+impl ActivePortalSession {
+    /// Explicitly closes the XDG RemoteDesktop portal session over D-Bus so the
+    /// compositor releases the screencast/EIS resources cleanly before the next client.
+    pub async fn close(self) {
+        if let Err(err) = self.session.close().await {
+            debug!(error = %err, "Closing XDG RemoteDesktop portal session returned error");
+        }
+    }
 }
 
 /// Opens an XDG Desktop Portal RemoteDesktop + ScreenCast session matching the
@@ -158,6 +168,6 @@ pub async fn start_portal_session(config: &ResolvedConfig) -> Result<ActivePorta
         initial_height,
         mapping_id,
         eis_fd,
-        _session: session,
+        session,
     })
 }

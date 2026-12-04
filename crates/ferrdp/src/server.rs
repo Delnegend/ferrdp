@@ -3,48 +3,33 @@
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::Instant;
 
-use anyhow::{Result, bail};
-use ironrdp_server::{ConnectionHandler, PostConnectionAction, RdpServer};
-use tracing::{info, warn};
+use anyhow::{Context, Result, bail};
+use ironrdp_server::{Credentials, RdpServer, TlsIdentityCtx};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, LocalSet};
+use tracing::{debug, info, warn};
 
 use crate::audio::PipeWireSoundFactory;
 use crate::auth::{MultiUserValidator, load_user_accounts};
-use crate::cli::OperationMode;
 use crate::clipboard::FerrdpCliprdrFactory;
 use crate::config::ResolvedConfig;
-use crate::display::{PortalDisplayHandler, SessionResetHandle};
+use crate::display::PortalDisplayHandler;
 use crate::egfx::{FerrdpGfxFactory, SharedEgfxState};
 use crate::input::{RdpInputBridge, SharedInputSender};
 use crate::tls::load_or_generate_tls;
 
-struct SessionLifecycleHandler {
-    mode: OperationMode,
-    session_reset: SessionResetHandle,
-}
+const LISTENER_BACKLOG: u32 = 128;
 
-impl ConnectionHandler for SessionLifecycleHandler {
-    fn on_accept(&mut self, peer: SocketAddr) -> bool {
-        info!(peer = %peer, mode = self.mode.as_str(), "Accepted RDP client connection");
-        true
-    }
-
-    fn on_disconnected(
-        &mut self,
-        peer: SocketAddr,
-        duration: Duration,
-        error: Option<&anyhow::Error>,
-    ) -> PostConnectionAction {
-        self.session_reset.reset();
-        match error {
-            Some(err) => {
-                warn!(peer = %peer, ?duration, error = %err, "RDP client disconnected with error")
-            }
-            None => info!(peer = %peer, ?duration, "RDP client disconnected"),
-        }
-        PostConnectionAction::Continue
-    }
+#[derive(Clone)]
+struct ConnectionContext {
+    config: ResolvedConfig,
+    listen_addr: SocketAddr,
+    tls_identity: Arc<TlsIdentityCtx>,
+    validator: Arc<MultiUserValidator>,
+    primary_creds: Option<Credentials>,
 }
 
 /// Starts the pure-Rust `ironrdp-server` daemon and runs until `SIGINT`/`SIGTERM`.
@@ -62,70 +47,22 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
         );
     }
 
-    let tls_identity = load_or_generate_tls(
+    let tls_identity = Arc::new(load_or_generate_tls(
         &config.certificate,
         &config.certificate_key,
         config.autogenerate_certificates,
-    )?;
-    let tls_acceptor = tls_identity.make_acceptor()?;
+    )?);
+    // Validate that the TLS certificate/key pair builds an acceptor before listening.
+    let _ = tls_identity.make_acceptor()?;
 
     let validator = MultiUserValidator::new(accounts, config.system_user_enabled);
     let primary_creds = validator.primary_hybrid_credentials();
 
-    let input_sender: SharedInputSender = Arc::new(RwLock::new(None));
-    let suppressed = Arc::new(AtomicBool::new(false));
-    let egfx_state = config.h264_enabled.then(SharedEgfxState::new);
-    let (display, session_reset) = PortalDisplayHandler::new(
-        config.clone(),
-        Arc::clone(&suppressed),
-        egfx_state.clone(),
-        Arc::clone(&input_sender),
-    );
-    let input_handler = RdpInputBridge::new(input_sender);
-
     let listen_addr = SocketAddr::new(config.address, config.port);
-    // Prefer Hybrid (CredSSP/NLA) whenever a stored/CLI credential is available so
-    // Windows RDP clients show their native credential prompt; fall back to TLS + PAM
-    // when authenticating purely against system PAM accounts.
-    let use_hybrid = primary_creds.is_some();
+    let listener = bind_tcp_listener(listen_addr)?;
 
-    let mut builder = if use_hybrid {
-        RdpServer::builder()
-            .with_addr(listen_addr)
-            .with_hybrid(tls_acceptor, tls_identity.pub_key)
-            .with_input_handler(input_handler)
-            .with_display_handler(display)
-    } else {
-        RdpServer::builder()
-            .with_addr(listen_addr)
-            .with_tls(tls_acceptor)
-            .with_input_handler(input_handler)
-            .with_display_handler(display)
-            .with_credential_validator(Some(validator))
-    };
-
-    builder = builder
-        .with_honor_client_desktop_size(true)
-        .with_cliprdr_factory(Some(Box::new(FerrdpCliprdrFactory::new())))
-        .with_display_suppressed_handle(suppressed)
-        .with_connection_handler(Some(Box::new(SessionLifecycleHandler {
-            mode: config.mode,
-            session_reset,
-        })));
-
-    if let Some(shared_egfx) = egfx_state {
-        builder = builder.with_gfx_factory(Some(Box::new(FerrdpGfxFactory::new(shared_egfx))));
-    }
-
-    if config.audio_enabled {
-        builder = builder.with_sound_factory(Some(Box::new(PipeWireSoundFactory::new())));
-    }
-
-    let mut server = builder.build();
-    let auth_mode = if use_hybrid && let Some(creds) = primary_creds {
-        let user = creds.username.clone();
-        server.set_credentials(Some(creds));
-        format!("Hybrid/NLA (user={user})")
+    let auth_mode = if let Some(ref creds) = primary_creds {
+        format!("Hybrid/NLA (user={})", creds.username)
     } else {
         "TLS+PAM".to_string()
     };
@@ -140,16 +77,168 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
         "ferrdp listening for RDP connections"
     );
 
-    tokio::select! {
-        res = server.run() => {
-            res?;
-        }
-        _ = shutdown_signal() => {
-            info!("Shutdown signal received, stopping ferrdp");
-        }
-    }
+    let ctx = ConnectionContext {
+        config,
+        listen_addr,
+        tls_identity,
+        validator,
+        primary_creds,
+    };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let local = LocalSet::new();
+
+    local
+        .run_until(async move {
+            let mut active_tasks: Vec<JoinHandle<()>> = Vec::new();
+            let shutdown = shutdown_signal();
+            tokio::pin!(shutdown);
+
+            loop {
+                tokio::select! {
+                    () = &mut shutdown => {
+                        info!("Shutdown signal received, stopping ferrdp");
+                        let _ = shutdown_tx.send(true);
+                        break;
+                    }
+                    accept_res = listener.accept() => {
+                        match accept_res {
+                            Ok((stream, peer)) => {
+                                active_tasks.retain(|handle| !handle.is_finished());
+                                let conn_ctx = ctx.clone();
+                                let conn_shutdown = shutdown_rx.clone();
+                                active_tasks.push(tokio::task::spawn_local(async move {
+                                    handle_connection(stream, peer, conn_ctx, conn_shutdown).await;
+                                }));
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "Failed accepting incoming TCP connection");
+                            }
+                        }
+                    }
+                }
+            }
+
+            for handle in active_tasks {
+                let _ = handle.await;
+            }
+        })
+        .await;
 
     Ok(())
+}
+
+fn bind_tcp_listener(addr: SocketAddr) -> Result<TcpListener> {
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4().context("creating IPv4 socket")?,
+        SocketAddr::V6(_) => TcpSocket::new_v6().context("creating IPv6 socket")?,
+    };
+    socket.set_reuseaddr(true).context("setting SO_REUSEADDR")?;
+    socket.set_keepalive(true).context("setting SO_KEEPALIVE")?;
+    socket
+        .bind(addr)
+        .with_context(|| format!("binding RDP listen address {addr}"))?;
+    socket
+        .listen(LISTENER_BACKLOG)
+        .context("starting RDP TCP listener")
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    ctx: ConnectionContext,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let _ = stream.set_nodelay(true);
+    info!(
+        peer = %peer,
+        mode = ctx.config.mode.as_str(),
+        "Accepted RDP client connection"
+    );
+
+    let input_sender: SharedInputSender = Arc::new(RwLock::new(None));
+    let suppressed = Arc::new(AtomicBool::new(false));
+    let egfx_state = ctx.config.h264_enabled.then(SharedEgfxState::new);
+    let (display, session_reset) = PortalDisplayHandler::new(
+        ctx.config.clone(),
+        Arc::clone(&suppressed),
+        egfx_state.clone(),
+        Arc::clone(&input_sender),
+    );
+    let input_handler = RdpInputBridge::new(input_sender);
+
+    let tls_acceptor = match ctx.tls_identity.make_acceptor() {
+        Ok(acceptor) => acceptor,
+        Err(err) => {
+            warn!(peer = %peer, error = %err, "Failed building TLS acceptor for connection");
+            return;
+        }
+    };
+
+    // Prefer Hybrid (CredSSP/NLA) whenever a stored/CLI credential is available so
+    // Windows RDP clients show their native credential prompt; fall back to TLS + PAM
+    // when authenticating purely against system PAM accounts.
+    let mut builder = if ctx.primary_creds.is_some() {
+        RdpServer::builder()
+            .with_addr(ctx.listen_addr)
+            .with_hybrid(tls_acceptor, ctx.tls_identity.pub_key.clone())
+            .with_input_handler(input_handler)
+            .with_display_handler(display)
+    } else {
+        RdpServer::builder()
+            .with_addr(ctx.listen_addr)
+            .with_tls(tls_acceptor)
+            .with_input_handler(input_handler)
+            .with_display_handler(display)
+            .with_credential_validator(Some(ctx.validator))
+    };
+
+    builder = builder
+        .with_honor_client_desktop_size(true)
+        .with_cliprdr_factory(Some(Box::new(FerrdpCliprdrFactory::new())))
+        .with_display_suppressed_handle(suppressed);
+
+    if let Some(shared_egfx) = egfx_state {
+        builder = builder.with_gfx_factory(Some(Box::new(FerrdpGfxFactory::new(shared_egfx))));
+    }
+
+    if ctx.config.audio_enabled {
+        builder = builder.with_sound_factory(Some(Box::new(PipeWireSoundFactory::new())));
+    }
+
+    let mut server = builder.build();
+    if let Some(creds) = ctx.primary_creds {
+        server.set_credentials(Some(creds));
+    }
+
+    let started = Instant::now();
+    let outcome = tokio::select! {
+        res = server.run_connection(stream) => Some(res),
+        () = wait_for_shutdown(&mut shutdown_rx) => None,
+    };
+
+    // Drop `RdpServer` before awaiting `session_reset` so static channels (PipeWire
+    // audio, EGFX DVC, clipboard) stop cleanly before we close PipeWire video, EIS,
+    // and the XDG RemoteDesktop portal session.
+    drop(server);
+    session_reset.reset().await;
+
+    let duration = started.elapsed();
+    match outcome {
+        Some(Ok(())) => info!(peer = %peer, ?duration, "RDP client disconnected"),
+        Some(Err(err)) => {
+            warn!(peer = %peer, ?duration, error = %err, "RDP client disconnected with error");
+        }
+        None => debug!(peer = %peer, ?duration, "Closed RDP client connection on shutdown"),
+    }
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 async fn shutdown_signal() {
