@@ -32,6 +32,7 @@ reis.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+vaapi-h264.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]

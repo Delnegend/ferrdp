@@ -1,0 +1,16 @@
+[package]
+name = "vaapi-h264"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal isolated VA-API hardware H.264 Constrained Baseline encoder for ferrdp"
+
+[dependencies]
+libc.workspace = true
+
+[build-dependencies]
+bindgen.workspace = true
+pkg-config.workspace = true
+
+[lints]
+workspace = true

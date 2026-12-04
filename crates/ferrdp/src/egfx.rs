@@ -21,6 +21,7 @@ use openh264::encoder::{
 use openh264::formats::YUVSlices;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+use vaapi_h264::{VaapiEncoderConfig, VaapiH264Encoder, VaapiRateControl};
 
 use crate::video::compute_letterbox_rect;
 
@@ -294,26 +295,39 @@ impl ScaleMapCache {
     }
 }
 
-/// Encodes raw BGRA/RGBA desktop frames to H.264 Annex-B bitstreams using `OpenH264`
-/// and submits them over `ironrdp-egfx` (`AVC420`) when a client has negotiated EGFX.
+/// Active H.264 encoder implementation (hardware VA-API preferred, `OpenH264` fallback).
+enum H264EncoderBackend {
+    /// Hardware-accelerated VA-API Constrained Baseline H.264 encoder (NV12 input).
+    Vaapi(Box<VaapiH264Encoder>),
+    /// Software `OpenH264` Baseline encoder (planar I420 input).
+    OpenH264(Box<Encoder>),
+}
+
+/// Encodes raw BGRA/RGBA desktop frames to H.264 Annex-B bitstreams (preferring VA-API
+/// hardware encoding with automatic `OpenH264` fallback) and submits them over
+/// `ironrdp-egfx` (`AVC420`) when a client has negotiated EGFX.
 pub struct EgfxH264Submitter {
     /// Shared EGFX state linking this submitter to the active DVC server.
     shared: SharedEgfxState,
     /// Clamped video quality (`0..=100`) mapped to bitrate and quantization parameter.
     quality: u8,
-    /// Lazily initialized `OpenH264` encoder recreated on resolution changes.
-    encoder: Option<Encoder>,
+    /// Disables VA-API probing (from `FERRDP_DISABLE_VAAPI` or after a runtime VA-API error).
+    vaapi_disabled: bool,
+    /// Lazily initialized H.264 encoder backend recreated on resolution changes.
+    encoder: Option<H264EncoderBackend>,
     /// Dimensions `(width, height)` currently configured on `encoder`.
     encoded_size: (u16, u16),
     /// Cached scaling and letterboxing coordinate lookup tables.
     scale_map: ScaleMapCache,
     /// 128-bit fingerprint of the last encoded YUV frame for duplicate-frame skipping.
     last_frame_hash: Option<(u64, u64)>,
-    /// Reusable full-range Y plane buffer.
+    /// Reusable full-range Y plane buffer shared by both VA-API (NV12) and `OpenH264` (I420).
     y_plane: Vec<u8>,
-    /// Reusable subsampled U plane buffer.
+    /// Reusable interleaved UV plane buffer used by the VA-API NV12 backend.
+    uv_plane: Vec<u8>,
+    /// Reusable subsampled U plane buffer used by the `OpenH264` I420 backend.
     u_plane: Vec<u8>,
-    /// Reusable subsampled V plane buffer.
+    /// Reusable subsampled V plane buffer used by the `OpenH264` I420 backend.
     v_plane: Vec<u8>,
 }
 
@@ -333,17 +347,41 @@ struct PreparedSubmission {
 
 impl EgfxH264Submitter {
     /// Creates a new H.264 submitter bound to `shared` with target `quality` (`0..=100`).
+    ///
+    /// Probes VA-API hardware encoding automatically unless `FERRDP_DISABLE_VAAPI` is set.
     pub fn new(shared: SharedEgfxState, quality: u8) -> Self {
+        let disable_env = std::env::var("FERRDP_DISABLE_VAAPI").is_ok_and(|val| {
+            let trimmed = val.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        });
+        Self::new_with_vaapi(shared, quality, !disable_env)
+    }
+
+    /// Creates a new H.264 submitter with explicit control over whether VA-API is enabled.
+    fn new_with_vaapi(shared: SharedEgfxState, quality: u8, enable_vaapi: bool) -> Self {
         Self {
             shared,
             quality: quality.min(100),
+            vaapi_disabled: !enable_vaapi,
             encoder: None,
             encoded_size: (0, 0),
             scale_map: ScaleMapCache::default(),
             last_frame_hash: None,
             y_plane: Vec::new(),
+            uv_plane: Vec::new(),
             u_plane: Vec::new(),
             v_plane: Vec::new(),
+        }
+    }
+
+    /// Returns a short identifier for the currently active H.264 encoder backend.
+    const fn backend_name(&self) -> &'static str {
+        match self.encoder {
+            Some(H264EncoderBackend::Vaapi(_)) => "vaapi",
+            Some(H264EncoderBackend::OpenH264(_)) => "openh264",
+            None => "uninitialized",
         }
     }
 
@@ -470,7 +508,7 @@ impl EgfxH264Submitter {
             Ok(None) => return SubmitOutcome::Sent,
             Ok(_) => return SubmitOutcome::Deferred,
             Err(err) => {
-                warn!(error = %err, "OpenH264 frame encoding failed; falling back to bitmap");
+                warn!(error = %err, "H.264 frame encoding failed; falling back to bitmap");
                 return SubmitOutcome::FallbackToBitmap;
             }
         };
@@ -500,6 +538,7 @@ impl EgfxH264Submitter {
             Ok(messages) => {
                 if prep.needs_keyframe {
                     info!(
+                        backend = self.backend_name(),
                         surface_id = prep.surface_id,
                         width = enc_w,
                         height = enc_h,
@@ -521,11 +560,62 @@ impl EgfxH264Submitter {
         }
     }
 
-    /// Ensures the `OpenH264` encoder and YUV420 buffers match `(enc_w, enc_h)`.
+    /// Ensures the active H.264 encoder (VA-API hardware preferred, `OpenH264` fallback)
+    /// and reusable YUV plane buffers match `(enc_w, enc_h)`.
     fn ensure_encoder(&mut self, enc_w: u16, enc_h: u16) -> Result<()> {
         if self.encoder.is_some() && self.encoded_size == (enc_w, enc_h) {
             return Ok(());
         }
+
+        let w = usize::from(enc_w);
+        let h = usize::from(enc_h);
+
+        if !self.vaapi_disabled && enc_w >= 16 && enc_h >= 16 {
+            let qp = quality_to_qp(self.quality);
+            let cfg = VaapiEncoderConfig {
+                width: enc_w,
+                height: enc_h,
+                fps: 60,
+                qp,
+                bitrate_bps: quality_to_bitrate_bps(self.quality),
+                rate_control: VaapiRateControl::Cqp,
+            };
+            match VaapiH264Encoder::new(cfg) {
+                Ok(vaapi) => {
+                    let info = vaapi.info().clone();
+                    info!(
+                        device = %info.device_path,
+                        vendor = %info.vendor,
+                        width = enc_w,
+                        height = enc_h,
+                        qp,
+                        "Initialized VA-API hardware H.264 encoder"
+                    );
+                    self.encoder = Some(H264EncoderBackend::Vaapi(Box::new(vaapi)));
+                    self.encoded_size = (enc_w, enc_h);
+                    self.last_frame_hash = None;
+                    self.y_plane.resize(w.saturating_mul(h), 0);
+                    self.uv_plane.resize(w.saturating_mul(h / 2), 128);
+                    self.u_plane.clear();
+                    self.u_plane.shrink_to_fit();
+                    self.v_plane.clear();
+                    self.v_plane.shrink_to_fit();
+                    return Ok(());
+                }
+                Err(err) => {
+                    info!(
+                        reason = %err,
+                        "VA-API H.264 encoder unavailable; falling back to OpenH264 software encoder"
+                    );
+                }
+            }
+        }
+
+        self.init_openh264_encoder(enc_w, enc_h)
+    }
+
+    /// Initializes the `OpenH264` software fallback encoder and planar I420 buffers.
+    fn init_openh264_encoder(&mut self, enc_w: u16, enc_h: u16) -> Result<()> {
         // Use strict H.264 Baseline Profile with full-range BT.709 VUI (matching KDE
         // KRdp's H264Baseline + ColorRange::Full), low complexity for minimal CPU usage,
         // and infinite GOP (0) since RDP runs over lossless TCP.
@@ -547,7 +637,7 @@ impl EgfxH264Submitter {
             .debug(false);
         let encoder = Encoder::with_api_config(OpenH264API::from_source(), config)
             .context("initializing OpenH264 encoder")?;
-        self.encoder = Some(encoder);
+        self.encoder = Some(H264EncoderBackend::OpenH264(Box::new(encoder)));
         self.encoded_size = (enc_w, enc_h);
         self.last_frame_hash = None;
         let w = usize::from(enc_w);
@@ -556,11 +646,14 @@ impl EgfxH264Submitter {
         self.y_plane.resize(w.saturating_mul(h), 0);
         self.u_plane.resize(chroma_len, 128);
         self.v_plane.resize(chroma_len, 128);
+        self.uv_plane.clear();
+        self.uv_plane.shrink_to_fit();
         Ok(())
     }
 
-    /// Scales, letterboxes, and converts `frame` to full-range BT.709 YUV420 and encodes
-    /// an H.264 Annex-B bitstream, returning `Ok(None)` when the frame is unchanged.
+    /// Scales, letterboxes, and converts `frame` to full-range BT.709 NV12 (for VA-API)
+    /// or I420 (for `OpenH264`) and encodes an H.264 Annex-B bitstream, returning `Ok(None)`
+    /// when the frame is unchanged.
     fn encode_frame_h264(
         &mut self,
         frame: &RawVideoFrame<'_>,
@@ -579,6 +672,66 @@ impl EgfxH264Submitter {
             PixelFormat::BgrX32 | PixelFormat::BgrA32
         );
         self.scale_map.update(src_w, src_h, w, h, frame.stride);
+
+        let using_vaapi = matches!(self.encoder, Some(H264EncoderBackend::Vaapi(_)));
+        if using_vaapi {
+            convert_scaled_rgba_to_full_range_nv12(
+                frame.bytes,
+                src_w,
+                src_h,
+                frame.stride,
+                w,
+                h,
+                is_bgra,
+                &self.scale_map,
+                &mut self.y_plane,
+                &mut self.uv_plane,
+            )?;
+
+            let frame_hash = fingerprint_slices(&[&self.y_plane, &self.uv_plane]);
+            if !force_keyframe && self.last_frame_hash == Some(frame_hash) {
+                return Ok(None);
+            }
+
+            if let Some(H264EncoderBackend::Vaapi(vaapi)) = self.encoder.as_mut() {
+                match vaapi.encode_nv12(&self.y_plane, &self.uv_plane, force_keyframe) {
+                    Ok(bytes) => {
+                        self.last_frame_hash = Some(frame_hash);
+                        return Ok(Some(bytes));
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "VA-API H.264 encode failed; hot-falling back to OpenH264"
+                        );
+                        self.vaapi_disabled = true;
+                        self.encoder = None;
+                        self.init_openh264_encoder(enc_w, enc_h)?;
+                        return self.encode_openh264_from_raw(frame, enc_w, enc_h, true);
+                    }
+                }
+            }
+        }
+
+        self.encode_openh264_from_raw(frame, enc_w, enc_h, force_keyframe)
+    }
+
+    /// Converts `frame` to planar I420 and encodes it using `OpenH264`.
+    fn encode_openh264_from_raw(
+        &mut self,
+        frame: &RawVideoFrame<'_>,
+        enc_w: u16,
+        enc_h: u16,
+        force_keyframe: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let src_w = usize::from(frame.src_width);
+        let src_h = usize::from(frame.src_height);
+        let w = usize::from(enc_w);
+        let h = usize::from(enc_h);
+        let is_bgra = matches!(
+            frame.pixel_format,
+            PixelFormat::BgrX32 | PixelFormat::BgrA32
+        );
         convert_scaled_rgba_to_full_range_yuv420(
             frame.bytes,
             src_w,
@@ -593,7 +746,7 @@ impl EgfxH264Submitter {
             &mut self.v_plane,
         )?;
 
-        let frame_hash = fingerprint_yuv(&self.y_plane, &self.u_plane, &self.v_plane);
+        let frame_hash = fingerprint_slices(&[&self.y_plane, &self.u_plane, &self.v_plane]);
         if !force_keyframe && self.last_frame_hash == Some(frame_hash) {
             return Ok(None);
         }
@@ -604,7 +757,9 @@ impl EgfxH264Submitter {
             (w, w / 2, w / 2),
         );
 
-        let encoder = self.encoder.as_mut().context("missing OpenH264 encoder")?;
+        let Some(H264EncoderBackend::OpenH264(encoder)) = self.encoder.as_mut() else {
+            anyhow::bail!("missing OpenH264 encoder");
+        };
         if force_keyframe {
             encoder.force_intra_frame();
         }
@@ -637,6 +792,135 @@ fn sample_row_rgb(src_row: Option<&[u8]>, x_off: Option<usize>, is_bgra: bool) -
         return (0, 0, 0);
     };
     extract_rgb(px, is_bgra)
+}
+
+/// Computes averaged full-range BT.709 chroma `[u, v]` (`0..=255`) from a 2x2 block of RGB pixels.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn rgb_block_to_uv_full_bt709(
+    p00: (i32, i32, i32),
+    p01: (i32, i32, i32),
+    p10: (i32, i32, i32),
+    p11: (i32, i32, i32),
+) -> [u8; 2] {
+    let r_avg = p00
+        .0
+        .saturating_add(p01.0)
+        .saturating_add(p10.0)
+        .saturating_add(p11.0)
+        .saturating_add(2)
+        >> 2;
+    let g_avg = p00
+        .1
+        .saturating_add(p01.1)
+        .saturating_add(p10.1)
+        .saturating_add(p11.1)
+        .saturating_add(2)
+        >> 2;
+    let b_avg = p00
+        .2
+        .saturating_add(p01.2)
+        .saturating_add(p10.2)
+        .saturating_add(p11.2)
+        .saturating_add(2)
+        >> 2;
+
+    let u_val = (-29i32)
+        .saturating_mul(r_avg)
+        .saturating_sub(99i32.saturating_mul(g_avg))
+        .saturating_add(128i32.saturating_mul(b_avg))
+        .saturating_add(128)
+        >> 8;
+    let v_val = 128i32
+        .saturating_mul(r_avg)
+        .saturating_sub(116i32.saturating_mul(g_avg))
+        .saturating_sub(12i32.saturating_mul(b_avg))
+        .saturating_add(128)
+        >> 8;
+
+    [
+        u8::try_from(u_val.saturating_add(128).clamp(0, 255)).unwrap_or(128),
+        u8::try_from(v_val.saturating_add(128).clamp(0, 255)).unwrap_or(128),
+    ]
+}
+
+/// Fuses scaling, letterboxing, and 32-bit BGRA/RGBA conversion directly into full-range
+/// (0..=255) BT.709 semi-planar NV12 (`Y` + interleaved `UV`) for VA-API hardware encoding.
+#[allow(clippy::too_many_arguments)]
+fn convert_scaled_rgba_to_full_range_nv12(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    is_bgra: bool,
+    scale_map: &ScaleMapCache,
+    y_plane: &mut [u8],
+    uv_plane: &mut [u8],
+) -> Result<()> {
+    let src_row_bytes = src_w.saturating_mul(4);
+    let half_h = dst_h / 2;
+    if stride < src_row_bytes
+        || src.len() < stride.saturating_mul(src_h)
+        || y_plane.len() < dst_w.saturating_mul(dst_h)
+        || uv_plane.len() < dst_w.saturating_mul(half_h)
+    {
+        anyhow::bail!("video frame or NV12 plane shorter than expected dimensions");
+    }
+
+    let y_pair_len = dst_w.saturating_mul(2);
+    for (((y_offsets, y_pair), uv_row), _) in scale_map
+        .y_map
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(y_plane.chunks_exact_mut(y_pair_len))
+        .zip(uv_plane.chunks_exact_mut(dst_w))
+        .zip(0..half_h)
+    {
+        let src_row0 = y_offsets[0].and_then(|o| src.get(o..o.saturating_add(src_row_bytes)));
+        let src_row1 = y_offsets[1].and_then(|o| src.get(o..o.saturating_add(src_row_bytes)));
+        if src_row0.is_none() && src_row1.is_none() {
+            y_pair.fill(0);
+            uv_row.fill(128);
+            continue;
+        }
+        let (y_row0, y_row1) = y_pair.split_at_mut(dst_w);
+
+        for (((x_offsets, y0_out), y1_out), uv_out) in scale_map
+            .x_map
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(y_row0.as_chunks_mut::<2>().0.iter_mut())
+            .zip(y_row1.as_chunks_mut::<2>().0.iter_mut())
+            .zip(uv_row.as_chunks_mut::<2>().0.iter_mut())
+        {
+            if x_offsets[0].is_none() && x_offsets[1].is_none() {
+                *y0_out = [0, 0];
+                *y1_out = [0, 0];
+                *uv_out = [128, 128];
+                continue;
+            }
+            let p00 = sample_row_rgb(src_row0, x_offsets[0], is_bgra);
+            let p01 = sample_row_rgb(src_row0, x_offsets[1], is_bgra);
+            let p10 = sample_row_rgb(src_row1, x_offsets[0], is_bgra);
+            let p11 = sample_row_rgb(src_row1, x_offsets[1], is_bgra);
+
+            *y0_out = [
+                rgb_to_y_full_bt709(p00.0, p00.1, p00.2),
+                rgb_to_y_full_bt709(p01.0, p01.1, p01.2),
+            ];
+            *y1_out = [
+                rgb_to_y_full_bt709(p10.0, p10.1, p10.2),
+                rgb_to_y_full_bt709(p11.0, p11.1, p11.2),
+            ];
+            *uv_out = rgb_block_to_uv_full_bt709(p00, p01, p10, p11);
+        }
+    }
+
+    Ok(())
 }
 
 /// Fuses scaling, letterboxing, and 32-bit BGRA/RGBA conversion directly into full-range
@@ -705,66 +989,34 @@ fn convert_scaled_rgba_to_full_range_yuv420(
                 *v_out = 128;
                 continue;
             }
-            let (r00, g00, b00) = sample_row_rgb(src_row0, x_offsets[0], is_bgra);
-            let (r01, g01, b01) = sample_row_rgb(src_row0, x_offsets[1], is_bgra);
-            let (r10, g10, b10) = sample_row_rgb(src_row1, x_offsets[0], is_bgra);
-            let (r11, g11, b11) = sample_row_rgb(src_row1, x_offsets[1], is_bgra);
+            let p00 = sample_row_rgb(src_row0, x_offsets[0], is_bgra);
+            let p01 = sample_row_rgb(src_row0, x_offsets[1], is_bgra);
+            let p10 = sample_row_rgb(src_row1, x_offsets[0], is_bgra);
+            let p11 = sample_row_rgb(src_row1, x_offsets[1], is_bgra);
 
             *y0_out = [
-                rgb_to_y_full_bt709(r00, g00, b00),
-                rgb_to_y_full_bt709(r01, g01, b01),
+                rgb_to_y_full_bt709(p00.0, p00.1, p00.2),
+                rgb_to_y_full_bt709(p01.0, p01.1, p01.2),
             ];
             *y1_out = [
-                rgb_to_y_full_bt709(r10, g10, b10),
-                rgb_to_y_full_bt709(r11, g11, b11),
+                rgb_to_y_full_bt709(p10.0, p10.1, p10.2),
+                rgb_to_y_full_bt709(p11.0, p11.1, p11.2),
             ];
-
-            let r_avg = r00
-                .saturating_add(r01)
-                .saturating_add(r10)
-                .saturating_add(r11)
-                .saturating_add(2)
-                >> 2;
-            let g_avg = g00
-                .saturating_add(g01)
-                .saturating_add(g10)
-                .saturating_add(g11)
-                .saturating_add(2)
-                >> 2;
-            let b_avg = b00
-                .saturating_add(b01)
-                .saturating_add(b10)
-                .saturating_add(b11)
-                .saturating_add(2)
-                >> 2;
-
-            let u_val = (-29i32)
-                .saturating_mul(r_avg)
-                .saturating_sub(99i32.saturating_mul(g_avg))
-                .saturating_add(128i32.saturating_mul(b_avg))
-                .saturating_add(128)
-                >> 8;
-            let v_val = 128i32
-                .saturating_mul(r_avg)
-                .saturating_sub(116i32.saturating_mul(g_avg))
-                .saturating_sub(12i32.saturating_mul(b_avg))
-                .saturating_add(128)
-                >> 8;
-
-            *u_out = u8::try_from(u_val.saturating_add(128).clamp(0, 255)).unwrap_or(128);
-            *v_out = u8::try_from(v_val.saturating_add(128).clamp(0, 255)).unwrap_or(128);
+            let [u, v] = rgb_block_to_uv_full_bt709(p00, p01, p10, p11);
+            *u_out = u;
+            *v_out = v;
         }
     }
 
     Ok(())
 }
 
-/// Computes a fast 128-bit fingerprint across the Y, U, and V planes to skip re-encoding
+/// Computes a fast 128-bit fingerprint across the given YUV plane slices to skip re-encoding
 /// identical frames without holding a duplicate multi-megabyte frame buffer in RAM.
-fn fingerprint_yuv(y_plane: &[u8], u_plane: &[u8], v_plane: &[u8]) -> (u64, u64) {
+fn fingerprint_slices(slices: &[&[u8]]) -> (u64, u64) {
     let mut h1 = 0xcbf2_9ce4_8422_2325u64;
     let mut h2 = 0x8422_2325_cbf2_9ce4u64;
-    for slice in [y_plane, u_plane, v_plane] {
+    for &slice in slices {
         let (chunks, rem) = slice.as_chunks::<8>();
         for &chunk in chunks {
             let word = u64::from_le_bytes(chunk);
@@ -865,45 +1117,59 @@ mod tests {
         assert_eq!(y, [255, 255, 255, 255]);
         assert_eq!(u, [128]);
         assert_eq!(v, [128]);
+
+        let mut uv = vec![0u8; 2];
+        convert_scaled_rgba_to_full_range_nv12(&black, 2, 2, 8, 2, 2, true, &map, &mut y, &mut uv)
+            .unwrap();
+        assert_eq!(y, [0, 0, 0, 0]);
+        assert_eq!(uv, [128, 128]);
+
+        convert_scaled_rgba_to_full_range_nv12(&white, 2, 2, 8, 2, 2, true, &map, &mut y, &mut uv)
+            .unwrap();
+        assert_eq!(y, [255, 255, 255, 255]);
+        assert_eq!(uv, [128, 128]);
     }
 
     #[test]
     fn encodes_bgra_frame_to_annex_b_h264_and_skips_duplicates() {
-        let mut submitter = EgfxH264Submitter::new(SharedEgfxState::new(), 75);
-        let width = 64u16;
-        let height = 64u16;
-        let stride = usize::from(width) * 4;
-        let mut frame = vec![0u8; stride * usize::from(height)];
-        for (idx, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            px[0] = u8::try_from(idx % 255).unwrap_or(0);
-            px[1] = 128;
-            px[2] = 64;
-            px[3] = 255;
-        }
+        for enable_vaapi in [false, true] {
+            let mut submitter =
+                EgfxH264Submitter::new_with_vaapi(SharedEgfxState::new(), 75, enable_vaapi);
+            let width = 64u16;
+            let height = 64u16;
+            let stride = usize::from(width) * 4;
+            let mut frame = vec![0u8; stride * usize::from(height)];
+            for (idx, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px[0] = u8::try_from(idx % 255).unwrap_or(0);
+                px[1] = 128;
+                px[2] = 64;
+                px[3] = 255;
+            }
 
-        let raw = RawVideoFrame {
-            src_width: width,
-            src_height: height,
-            dst_width: width,
-            dst_height: height,
-            pixel_format: PixelFormat::BgrX32,
-            bytes: &frame,
-            stride,
-        };
-        let encoded = submitter
-            .encode_frame_h264(&raw, width, height, true)
-            .expect("OpenH264 should encode 64x64 frame")
-            .expect("keyframe should emit bitstream");
-        assert!(
-            encoded.starts_with(&[0, 0, 0, 1]) || encoded.starts_with(&[0, 0, 1]),
-            "expected Annex-B H.264 NAL start code"
-        );
-        // Identical non-keyframe should be skipped cleanly.
-        assert_eq!(
-            submitter
-                .encode_frame_h264(&raw, width, height, false)
-                .unwrap(),
-            None
-        );
+            let raw = RawVideoFrame {
+                src_width: width,
+                src_height: height,
+                dst_width: width,
+                dst_height: height,
+                pixel_format: PixelFormat::BgrX32,
+                bytes: &frame,
+                stride,
+            };
+            let encoded = submitter
+                .encode_frame_h264(&raw, width, height, true)
+                .expect("encoder should encode 64x64 frame")
+                .expect("keyframe should emit bitstream");
+            assert!(
+                encoded.starts_with(&[0, 0, 0, 1]) || encoded.starts_with(&[0, 0, 1]),
+                "expected Annex-B H.264 NAL start code"
+            );
+            // Identical non-keyframe should be skipped cleanly on both VA-API and OpenH264.
+            assert_eq!(
+                submitter
+                    .encode_frame_h264(&raw, width, height, false)
+                    .unwrap(),
+                None
+            );
+        }
     }
 }
