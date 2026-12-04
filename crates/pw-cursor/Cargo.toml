@@ -1,0 +1,11 @@
+[package]
+name = "pw-cursor"
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-2.1-only OR LGPL-3.0-only"
+
+[dependencies]
+libspa = "0.9"
+libspa-sys = "0.9"
+pipewire = "0.9"
+pipewire-sys = "0.9"
