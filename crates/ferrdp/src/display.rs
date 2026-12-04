@@ -20,16 +20,24 @@ use crate::video::PipeWireVideoCapture;
 /// Active capture + EIS session shared across display reactivations and torn down
 /// cleanly when the RDP client disconnects.
 struct LiveSession {
+    /// Active XDG `RemoteDesktop` + `ScreenCast` portal session.
     portal: Option<ActivePortalSession>,
+    /// Running `PipeWire` video capture thread handle.
     video: Option<PipeWireVideoCapture>,
+    /// Display update sender shared with layout resize notifications.
     updates_tx: mpsc::Sender<DisplayUpdate>,
+    /// Display update receiver drained by `ironrdp-server`.
     updates_rx: Arc<Mutex<mpsc::Receiver<DisplayUpdate>>>,
+    /// Shared input sender swapped to `None` on teardown.
     input_sender: SharedInputSender,
+    /// Oneshot trigger stopping the EIS worker thread.
     eis_shutdown: Option<oneshot::Sender<()>>,
+    /// Join handle for the dedicated EIS worker thread.
     eis_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl LiveSession {
+    /// Stops `PipeWire` capture and EIS off the async thread, then closes the portal session.
     async fn shutdown(mut self) {
         if let Ok(mut guard) = self.input_sender.write() {
             *guard = None;
@@ -67,14 +75,16 @@ impl Drop for LiveSession {
     }
 }
 
-/// Handle used by `server::run_server` to tear down the active portal + PipeWire + EIS
+/// Handle used by `server::run_server` to tear down the active portal + `PipeWire` + EIS
 /// session asynchronously when a client disconnects.
 #[derive(Clone)]
 pub struct SessionResetHandle {
+    /// Shared slot owning the connection's live portal, video, and EIS session.
     live_session: Arc<std::sync::Mutex<Option<LiveSession>>>,
 }
 
 impl SessionResetHandle {
+    /// Tears down any live portal, `PipeWire`, and EIS resources held by this connection.
     pub async fn reset(&self) {
         let old = self.live_session.lock().ok().and_then(|mut g| g.take());
         if let Some(session) = old {
@@ -84,7 +94,9 @@ impl SessionResetHandle {
     }
 }
 
+/// Async stream adapter yielding `DisplayUpdate` items from an `mpsc::Receiver`.
 pub struct ChannelDisplayUpdates {
+    /// Shared display update receiver.
     rx: Arc<Mutex<mpsc::Receiver<DisplayUpdate>>>,
 }
 
@@ -96,35 +108,42 @@ impl RdpServerDisplayUpdates for ChannelDisplayUpdates {
     }
 }
 
-/// Bridges `ironrdp_server::RdpServerDisplay` to an XDG Portal + PipeWire + EIS session.
+/// Bridges `ironrdp_server::RdpServerDisplay` to an XDG Portal + `PipeWire` + EIS session.
 pub struct PortalDisplayHandler {
+    /// Resolved server configuration.
     config: ResolvedConfig,
+    /// Shared client output-suppression flag managed by `ironrdp-server`.
     suppressed: Arc<AtomicBool>,
+    /// Shared EGFX H.264 pipeline state when H.264 is enabled.
     egfx: Option<SharedEgfxState>,
+    /// Shared coordinate mapping between the RDP viewport and Wayland EIS regions.
     pointer_mapping: Arc<RwLock<PointerMappingState>>,
+    /// Shared input sender linking `RdpInputBridge` to the active EIS loop.
     input_sender: SharedInputSender,
+    /// Negotiated target desktop dimensions for capture scaling.
     target_size: Arc<RwLock<DesktopSize>>,
+    /// Active portal, `PipeWire`, and EIS session for this connection.
     live_session: Arc<std::sync::Mutex<Option<LiveSession>>>,
 }
 
 impl PortalDisplayHandler {
+    /// Creates a new [`PortalDisplayHandler`] paired with a [`SessionResetHandle`].
     pub fn new(
         config: ResolvedConfig,
         suppressed: Arc<AtomicBool>,
         egfx: Option<SharedEgfxState>,
         input_sender: SharedInputSender,
     ) -> (Self, SessionResetHandle) {
-        let initial_size = config
-            .virtual_monitor
-            .as_ref()
-            .map(|vm| DesktopSize {
-                width: vm.width,
-                height: vm.height,
-            })
-            .unwrap_or(DesktopSize {
+        let initial_size = config.virtual_monitor.as_ref().map_or(
+            DesktopSize {
                 width: 1920,
                 height: 1080,
-            });
+            },
+            |vm| DesktopSize {
+                width: vm.width,
+                height: vm.height,
+            },
+        );
 
         let live_session = Arc::new(std::sync::Mutex::new(None));
         let reset_handle = SessionResetHandle {
@@ -144,6 +163,7 @@ impl PortalDisplayHandler {
         (handler, reset_handle)
     }
 
+    /// Starts the portal, EIS, and `PipeWire` capture session once per connection and returns its update receiver.
     async fn ensure_session_rx(&self) -> Result<Arc<Mutex<mpsc::Receiver<DisplayUpdate>>>> {
         if let Ok(guard) = self.live_session.lock()
             && let Some(existing) = guard.as_ref()
@@ -152,18 +172,21 @@ impl PortalDisplayHandler {
         }
 
         let mut portal = start_portal_session(&self.config).await?;
-        let target = self.target_size.read().map(|s| *s).unwrap_or(DesktopSize {
-            width: portal.initial_width,
-            height: portal.initial_height,
-        });
+        let target = self.target_size.read().map_or(
+            DesktopSize {
+                width: portal.initial_width,
+                height: portal.initial_height,
+            },
+            |s| *s,
+        );
 
         if let Ok(mut map) = self.pointer_mapping.write() {
             map.stream_width = u32::from(target.width);
             map.stream_height = u32::from(target.height);
-            map.mapping_id = portal.mapping_id.clone();
+            map.mapping_id.clone_from(&portal.mapping_id);
         }
 
-        let (eis_shutdown, eis_thread) = if let Some(eis_fd) = portal.eis_fd.take() {
+        let (eis_shutdown, eis_thread) = portal.eis_fd.take().map_or((None, None), |eis_fd| {
             let (in_tx, in_rx) = mpsc::unbounded_channel();
             if let Ok(mut guard) = self.input_sender.write() {
                 *guard = Some(in_tx);
@@ -196,9 +219,7 @@ impl PortalDisplayHandler {
                 })
                 .ok();
             (Some(stop_tx), handle)
-        } else {
-            (None, None)
-        };
+        });
 
         let (tx, rx) = mpsc::channel(8);
         let pipewire_fd = portal.pipewire_fd.try_clone()?;
@@ -238,10 +259,13 @@ impl PortalDisplayHandler {
 #[async_trait::async_trait]
 impl RdpServerDisplay for PortalDisplayHandler {
     async fn size(&mut self) -> DesktopSize {
-        self.target_size.read().map(|s| *s).unwrap_or(DesktopSize {
-            width: 1920,
-            height: 1080,
-        })
+        self.target_size.read().map_or(
+            DesktopSize {
+                width: 1920,
+                height: 1080,
+            },
+            |s| *s,
+        )
     }
 
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
@@ -277,15 +301,11 @@ impl RdpServerDisplay for PortalDisplayHandler {
                 return;
             }
             let new_size = DesktopSize { width, height };
-            let changed = self
-                .target_size
-                .write()
-                .map(|mut cur| {
-                    let diff = *cur != new_size;
-                    *cur = new_size;
-                    diff
-                })
-                .unwrap_or(false);
+            let changed = self.target_size.write().is_ok_and(|mut cur| {
+                let diff = *cur != new_size;
+                *cur = new_size;
+                diff
+            });
             if !changed {
                 return;
             }

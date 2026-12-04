@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 
+//! Integration tests for the `ferrdp` command-line interface.
+
+use std::io;
 use std::process::{Command, Output};
 
-fn run_ferrdp(args: &[&str]) -> Output {
-    let dir = tempfile::tempdir().expect("creating temp config dir");
+/// Runs the compiled `ferrdp` binary in an isolated temporary XDG home directory.
+fn run_ferrdp(args: &[&str]) -> io::Result<Output> {
+    let dir = tempfile::tempdir()?;
     Command::new(env!("CARGO_BIN_EXE_ferrdp"))
         .args(args)
         .env("HOME", dir.path())
@@ -13,12 +17,11 @@ fn run_ferrdp(args: &[&str]) -> Output {
         .env_remove("FERRDP_DISABLE_H264")
         .env_remove("KRDP_DISABLE_H264")
         .output()
-        .expect("running ferrdp binary")
 }
 
 #[test]
 fn prints_version() {
-    let out = run_ferrdp(&["--version"]);
+    let out = run_ferrdp(&["--version"]).expect("running ferrdp binary");
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
@@ -43,7 +46,8 @@ fn check_config_prints_resolved_settings() {
         "80",
         "--static-quality",
         "--check-config",
-    ]);
+    ])
+    .expect("running ferrdp binary");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("listen=127.0.0.1:3390\n"));
@@ -65,7 +69,8 @@ fn no_h264_and_no_audio_flags_disable_streams() {
         "--no-h264",
         "--no-audio",
         "--check-config",
-    ]);
+    ])
+    .expect("running ferrdp binary");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("audio=false\n"));
@@ -82,7 +87,8 @@ fn rejects_invalid_operation_mode() {
         "--mode",
         "Bogus",
         "--check-config",
-    ]);
+    ])
+    .expect("running ferrdp binary");
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("failed to parse Bogus"));
@@ -98,7 +104,8 @@ fn rejects_invalid_virtual_monitor_spec() {
         "--virtual-monitor",
         "not-a-size",
         "--check-config",
-    ]);
+    ])
+    .expect("running ferrdp binary");
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("Should be WIDTHxHEIGHT@SCALE"));

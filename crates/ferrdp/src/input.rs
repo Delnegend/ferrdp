@@ -7,21 +7,56 @@ use ironrdp_server::{KeyboardEvent, MouseEvent, RdpServerInputHandler};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-// Linux evdev mouse button codes from `<linux/input-event-codes.h>`.
+/// Linux evdev left mouse button (`BTN_LEFT`).
 pub const BTN_LEFT: u32 = 0x110;
+/// Linux evdev right mouse button (`BTN_RIGHT`).
 pub const BTN_RIGHT: u32 = 0x111;
+/// Linux evdev middle mouse button (`BTN_MIDDLE`).
 pub const BTN_MIDDLE: u32 = 0x112;
+/// Linux evdev side/back mouse button (`BTN_SIDE`).
 pub const BTN_SIDE: u32 = 0x113;
+/// Linux evdev extra/forward mouse button (`BTN_EXTRA`).
 pub const BTN_EXTRA: u32 = 0x114;
 
 /// High-level input actions forwarded from `ironrdp-server` to the Wayland EIS sender.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputAction {
-    MouseMove { x: u16, y: u16 },
-    MouseRelMove { dx: i16, dy: i16 },
-    MouseButton { button: u32, pressed: bool },
-    Scroll { dx: i32, dy: i32 },
-    Key { evdev_keycode: u32, pressed: bool },
+    /// Absolute pointer move in client desktop coordinates.
+    MouseMove {
+        /// Horizontal client pixel coordinate.
+        x: u16,
+        /// Vertical client pixel coordinate.
+        y: u16,
+    },
+    /// Relative pointer delta motion.
+    MouseRelMove {
+        /// Horizontal delta in pixels.
+        dx: i16,
+        /// Vertical delta in pixels.
+        dy: i16,
+    },
+    /// Mouse button press or release.
+    MouseButton {
+        /// Linux evdev button code (`BTN_*`).
+        button: u32,
+        /// `true` for press, `false` for release.
+        pressed: bool,
+    },
+    /// Discrete scroll wheel movement (`120` units per notch).
+    Scroll {
+        /// Horizontal scroll delta.
+        dx: i32,
+        /// Vertical scroll delta (EIS convention: negative scrolls up).
+        dy: i32,
+    },
+    /// Keyboard key press or release.
+    Key {
+        /// Linux evdev keycode.
+        evdev_keycode: u32,
+        /// `true` for press, `false` for release.
+        pressed: bool,
+    },
+    /// Direct UTF-8 text injection from RDP Unicode keyboard events.
     UnicodeText(String),
 }
 
@@ -31,12 +66,16 @@ pub type SharedInputSender = Arc<RwLock<Option<mpsc::UnboundedSender<InputAction
 /// Translates RDP keyboard/mouse events into Linux evdev / EIS actions, tracking
 /// held keys so a client `Synchronize` event never leaves keys stuck down.
 pub struct RdpInputBridge {
+    /// Shared channel pointing at the currently active EIS worker.
     tx: SharedInputSender,
+    /// Set of evdev keycodes currently held down so `Synchronize` can release them.
     pressed_keys: HashSet<u32>,
+    /// Buffered UTF-16 high surrogate awaiting its trailing low surrogate.
     pending_high_surrogate: Option<u16>,
 }
 
 impl RdpInputBridge {
+    /// Creates a new input bridge bound to `tx`.
     pub fn new(tx: SharedInputSender) -> Self {
         Self {
             tx,
@@ -45,6 +84,7 @@ impl RdpInputBridge {
         }
     }
 
+    /// Forwards an input action to the active EIS loop if connected.
     fn emit(&self, action: InputAction) {
         if let Ok(guard) = self.tx.read()
             && let Some(sender) = guard.as_ref()
@@ -151,16 +191,20 @@ impl RdpServerInputHandler for RdpInputBridge {
                 // RDP positive = scroll up, EIS negative Y = scroll up.
                 self.emit(InputAction::Scroll {
                     dx: 0,
-                    dy: -i32::from(value),
+                    dy: i32::from(value).saturating_neg(),
                 });
             }
             MouseEvent::Scroll { x, y } => {
-                self.emit(InputAction::Scroll { dx: x, dy: -y });
+                self.emit(InputAction::Scroll {
+                    dx: x,
+                    dy: y.saturating_neg(),
+                });
             }
         }
     }
 }
 
+/// Decodes a UTF-16 code unit, reassembling surrogate pairs across consecutive events.
 fn decode_utf16_unit(pending_high: &mut Option<u16>, unit: u16) -> Option<String> {
     if (0xD800..=0xDBFF).contains(&unit) {
         *pending_high = Some(unit);

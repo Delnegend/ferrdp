@@ -14,9 +14,12 @@ use tracing::{debug, info, warn};
 
 use crate::config::ResolvedConfig;
 
+/// Stored RDP login credentials resolved from CLI flags or Secret Service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserAccount {
+    /// Login username with any `DOMAIN\` prefix stripped.
     pub username: String,
+    /// Cleartext password used for Hybrid/NLA or TLS credential matching.
     pub password: String,
 }
 
@@ -61,6 +64,7 @@ pub async fn load_user_accounts(config: &ResolvedConfig) -> Result<Vec<UserAccou
     Ok(accounts)
 }
 
+/// Queries the XDG Secret Service keyring for a `ferrdp` or KDE `KRDP` password entry.
 async fn lookup_secret_password(keyring: &oo7::Keyring, username: &str) -> Result<Option<String>> {
     let queries: &[&[(&str, &str)]] = &[
         // Native ferrdp entries first, then KDE KRdp KWallet/Secret Service entries for compat.
@@ -89,13 +93,13 @@ async fn lookup_secret_password(keyring: &oo7::Keyring, username: &str) -> Resul
     Ok(None)
 }
 
-/// Strips optional `DOMAIN\` prefix from Windows RDP usernames, matching C++ KRdp.
+/// Strips optional `DOMAIN\` prefix from Windows RDP usernames, matching C++ `KRdp`.
 pub fn strip_domain(username: &str) -> &str {
     username.rsplit('\\').next().unwrap_or(username)
 }
 
 /// Returns whether PAM login is permitted for `username` given the current daemon login name,
-/// matching C++ KRdp's `RdpConnection::onPostConnect` rule (`username == loginName || loginName == "plasmalogin"`).
+/// matching C++ `KRdp`'s `RdpConnection::onPostConnect` rule (`username == loginName || loginName == "plasmalogin"`).
 pub fn is_pam_user_allowed(username: &str, current_login_name: Option<&str>) -> bool {
     let Some(current) = current_login_name else {
         return false;
@@ -103,6 +107,7 @@ pub fn is_pam_user_allowed(username: &str, current_login_name: Option<&str>) -> 
     !username.is_empty() && (username == current || current == "plasmalogin")
 }
 
+/// Returns the current session username from `USER` or `LOGNAME`.
 fn detect_current_login_name() -> Option<String> {
     env::var("USER")
         .or_else(|_| env::var("LOGNAME"))
@@ -141,12 +146,16 @@ async fn authenticate_pam(username: String, password: String) -> bool {
 /// Validates TLS-mode client credentials using PAM (when `SystemUserEnabled=true`)
 /// and/or the configured user account list (from CLI or Secret Service).
 pub struct MultiUserValidator {
+    /// Configured accounts loaded from CLI flags or Secret Service.
     accounts: Vec<UserAccount>,
+    /// Whether Linux system PAM authentication is enabled.
     pam_enabled: bool,
+    /// Login name of the user running the `ferrdp` process.
     current_login_name: Option<String>,
 }
 
 impl MultiUserValidator {
+    /// Creates a shared [`MultiUserValidator`] from resolved accounts and PAM policy.
     pub fn new(accounts: Vec<UserAccount>, pam_enabled: bool) -> Arc<Self> {
         Arc::new(Self {
             accounts,
@@ -155,6 +164,7 @@ impl MultiUserValidator {
         })
     }
 
+    /// Returns the primary stored/CLI account formatted for Hybrid/NLA (`CredSSP`).
     pub fn primary_hybrid_credentials(&self) -> Option<Credentials> {
         self.accounts.first().map(|acc| Credentials {
             username: acc.username.clone(),
@@ -193,6 +203,7 @@ impl CredentialValidator for MultiUserValidator {
     }
 }
 
+/// Compares two byte slices in constant time when their lengths match.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;

@@ -19,10 +19,12 @@ use tracing::debug;
 
 /// Factory wired into `ironrdp_server::RdpServer::builder().with_cliprdr_factory(...)`.
 pub struct FerrdpCliprdrFactory {
+    /// Shared server event channel populated when `ironrdp-server` initializes the factory.
     sender: Arc<Mutex<Option<mpsc::UnboundedSender<ServerEvent>>>>,
 }
 
 impl FerrdpCliprdrFactory {
+    /// Creates a new clipboard backend factory.
     pub fn new() -> Self {
         Self {
             sender: Arc::new(Mutex::new(None)),
@@ -47,9 +49,13 @@ impl CliprdrBackendFactory for FerrdpCliprdrFactory {
 
 impl CliprdrServerFactory for FerrdpCliprdrFactory {}
 
+/// `ironrdp-cliprdr` backend bridging RDP clipboard PDUs with Wayland via `wl-paste`/`wl-copy`.
 pub struct WaylandClipboardBackend {
+    /// Event sender back into `ironrdp-server`.
     sender: Option<mpsc::UnboundedSender<ServerEvent>>,
+    /// Most recent UTF-8 clipboard text synchronized in either direction.
     last_text: Arc<Mutex<String>>,
+    /// Temporary directory path required by `CliprdrBackend`.
     temp_dir: String,
 }
 
@@ -62,6 +68,7 @@ impl fmt::Debug for WaylandClipboardBackend {
 impl_as_any!(WaylandClipboardBackend);
 
 impl WaylandClipboardBackend {
+    /// Creates a new Wayland clipboard backend bound to the given server event sender.
     fn new(sender: Option<mpsc::UnboundedSender<ServerEvent>>) -> Self {
         Self {
             sender,
@@ -70,6 +77,7 @@ impl WaylandClipboardBackend {
         }
     }
 
+    /// Sends a clipboard message into the `ironrdp-server` event loop if connected.
     fn send(&self, msg: ClipboardMessage) {
         if let Some(sender) = &self.sender {
             let _ = sender.send(ServerEvent::Clipboard(msg));
@@ -141,7 +149,9 @@ impl CliprdrBackend for WaylandClipboardBackend {
         let _ = thread::Builder::new()
             .name("ferrdp_clip_req".to_string())
             .spawn(move || {
-                let fallback = last_text.lock().map(|g| g.clone()).unwrap_or_default();
+                let fallback = last_text
+                    .lock()
+                    .map_or_else(|_| String::new(), |g| g.clone());
                 let text = read_wayland_clipboard_text().unwrap_or(fallback);
                 let utf16 = encode_utf16le_nul(&text);
                 let _ = sender.send(ServerEvent::Clipboard(ClipboardMessage::SendFormatData(
@@ -156,7 +166,7 @@ impl CliprdrBackend for WaylandClipboardBackend {
         }
         if let Some(text) = decode_utf16le_nul(response.data()) {
             if let Ok(mut guard) = self.last_text.lock() {
-                *guard = text.clone();
+                guard.clone_from(&text);
             }
             let _ = thread::Builder::new()
                 .name("ferrdp_clip_copy".to_string())
@@ -172,8 +182,9 @@ impl CliprdrBackend for WaylandClipboardBackend {
     fn on_unlock(&mut self, _data_id: LockDataId) {}
 }
 
+/// Encodes UTF-8 text into NUL-terminated UTF-16LE bytes for `CF_UNICODETEXT`.
 pub fn encode_utf16le_nul(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity((text.len() + 1) * 2);
+    let mut out = Vec::with_capacity(text.len().saturating_add(1).saturating_mul(2));
     for unit in text.encode_utf16() {
         out.extend_from_slice(&unit.to_le_bytes());
     }
@@ -181,6 +192,7 @@ pub fn encode_utf16le_nul(text: &str) -> Vec<u8> {
     out
 }
 
+/// Decodes NUL-terminated UTF-16LE `CF_UNICODETEXT` bytes into UTF-8.
 pub fn decode_utf16le_nul(bytes: &[u8]) -> Option<String> {
     if bytes.len() < 2 {
         return None;
@@ -197,6 +209,7 @@ pub fn decode_utf16le_nul(bytes: &[u8]) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
+/// Reads plain text from the local Wayland clipboard using `wl-paste`.
 fn read_wayland_clipboard_text() -> Option<String> {
     let output = Command::new("wl-paste")
         .arg("--no-newline")
@@ -210,6 +223,7 @@ fn read_wayland_clipboard_text() -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
+/// Writes plain text to the local Wayland clipboard using `wl-copy`.
 fn write_wayland_clipboard_text(text: &str) {
     if let Ok(mut child) = Command::new("wl-copy")
         .stdin(Stdio::piped())

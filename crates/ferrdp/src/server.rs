@@ -21,18 +21,26 @@ use crate::egfx::{FerrdpGfxFactory, SharedEgfxState};
 use crate::input::{RdpInputBridge, SharedInputSender};
 use crate::tls::load_or_generate_tls;
 
+/// Maximum number of queued TCP connections on the listening socket.
 const LISTENER_BACKLOG: u32 = 128;
 
+/// Shared immutable server state cloned into each per-connection task.
 #[derive(Clone)]
 struct ConnectionContext {
+    /// Resolved runtime configuration.
     config: ResolvedConfig,
+    /// Bound RDP listening socket address.
     listen_addr: SocketAddr,
+    /// Server TLS certificate, private key, and DER public key.
     tls_identity: Arc<TlsIdentityCtx>,
+    /// Shared TLS+PAM / configured-account credential validator.
     validator: Arc<MultiUserValidator>,
+    /// Primary account credentials used when Hybrid/NLA (`CredSSP`) is active.
     primary_creds: Option<Credentials>,
 }
 
 /// Starts the pure-Rust `ironrdp-server` daemon and runs until `SIGINT`/`SIGTERM`.
+#[allow(clippy::future_not_send)]
 pub async fn run_server(config: ResolvedConfig) -> Result<()> {
     if !config.has_any_auth_source() {
         bail!(
@@ -61,11 +69,10 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
     let listen_addr = SocketAddr::new(config.address, config.port);
     let listener = bind_tcp_listener(listen_addr)?;
 
-    let auth_mode = if let Some(ref creds) = primary_creds {
-        format!("Hybrid/NLA (user={})", creds.username)
-    } else {
-        "TLS+PAM".to_string()
-    };
+    let auth_mode = primary_creds.as_ref().map_or_else(
+        || "TLS+PAM".to_string(),
+        |creds| format!("Hybrid/NLA (user={})", creds.username),
+    );
 
     info!(
         addr = %listen_addr,
@@ -128,6 +135,7 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
     Ok(())
 }
 
+/// Binds the TCP listening socket with `SO_REUSEADDR` and `SO_KEEPALIVE`.
 fn bind_tcp_listener(addr: SocketAddr) -> Result<TcpListener> {
     let socket = match addr {
         SocketAddr::V4(_) => TcpSocket::new_v4().context("creating IPv4 socket")?,
@@ -143,6 +151,9 @@ fn bind_tcp_listener(addr: SocketAddr) -> Result<TcpListener> {
         .context("starting RDP TCP listener")
 }
 
+/// Runs an isolated `RdpServer` instance for a single accepted TCP client and tears
+/// down its portal, `PipeWire`, and EIS resources once the connection ends.
+#[allow(clippy::future_not_send)]
 async fn handle_connection(
     stream: TcpStream,
     peer: SocketAddr,
@@ -233,6 +244,7 @@ async fn handle_connection(
     }
 }
 
+/// Resolves once the shared shutdown broadcast flag flips to `true`.
 async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     while !*rx.borrow_and_update() {
         if rx.changed().await.is_err() {
@@ -241,6 +253,7 @@ async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Resolves when the process receives `SIGINT` (`Ctrl+C`) or `SIGTERM`.
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;

@@ -22,7 +22,7 @@ use openh264::formats::YUVSlices;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-/// Event-driven wakeup signals sent from the EGFX DVC handler to the PipeWire capture loop.
+/// Event-driven wakeup signals sent from the EGFX DVC handler to the `PipeWire` capture loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EgfxWakeEvent {
     /// EGFX capability negotiation completed (or reset on re-advertisement).
@@ -42,27 +42,38 @@ pub enum SubmitOutcome {
     FallbackToBitmap,
 }
 
+/// Thread-safe callback invoked when EGFX transitions to ready or receives a frame ACK.
 type WakeCallback = Arc<dyn Fn(EgfxWakeEvent) + Send + Sync>;
 
 /// Shared handle connecting `FerrdpGfxFactory` (per-connection EGFX DVC server)
-/// with the PipeWire video capture loop so frames can be encoded to H.264 AVC420
+/// with the `PipeWire` video capture loop so frames can be encoded to H.264 AVC420
 /// and pushed proactively over `ServerEvent::Egfx`.
 #[derive(Clone)]
 pub struct SharedEgfxState {
+    /// Synchronized mutable slot holding the DVC server handle, event sender, and active surface.
     inner: Arc<Mutex<EgfxSlot>>,
+    /// Lock-free readiness flag flipped when EGFX capability negotiation completes.
     egfx_ready: Arc<AtomicBool>,
+    /// Total frame acknowledgements received from the client on this connection.
     acked_frames: Arc<AtomicU64>,
 }
 
+/// Mutable state synchronized inside [`SharedEgfxState`].
 struct EgfxSlot {
+    /// Shared `ironrdp-egfx` server handle attached to the active DVC channel.
     server: Option<GfxServerHandle>,
+    /// Server event channel used to push encoded DVC PDUs into `ironrdp-server`.
     sender: Option<mpsc::UnboundedSender<ServerEvent>>,
+    /// Optional lock-free wakeup callback into the `PipeWire` capture thread.
     wake: Option<WakeCallback>,
+    /// Active EGFX surface identifier mapped to the primary monitor.
     surface_id: Option<u16>,
+    /// Encoded dimensions `(width, height)` of the currently mapped EGFX surface.
     surface_size: (u16, u16),
 }
 
 impl SharedEgfxState {
+    /// Creates an unattached [`SharedEgfxState`] for a new connection.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(EgfxSlot {
@@ -77,6 +88,7 @@ impl SharedEgfxState {
         }
     }
 
+    /// Returns `true` after the client and server have negotiated EGFX capabilities.
     pub fn is_ready(&self) -> bool {
         self.egfx_ready.load(Ordering::Acquire)
     }
@@ -88,6 +100,7 @@ impl SharedEgfxState {
         }
     }
 
+    /// Invokes the registered wake callback after releasing the internal slot lock.
     fn notify(&self, event: EgfxWakeEvent) {
         let cb = self.inner.lock().ok().and_then(|slot| slot.wake.clone());
         if let Some(wake) = cb {
@@ -95,6 +108,7 @@ impl SharedEgfxState {
         }
     }
 
+    /// Clears tracked surface dimensions so the next frame sends `ResetGraphics` + `CreateSurface`.
     fn reset_surface_state(&self) {
         self.acked_frames.store(0, Ordering::Release);
         if let Ok(mut slot) = self.inner.lock() {
@@ -103,12 +117,14 @@ impl SharedEgfxState {
         }
     }
 
+    /// Stores the `ironrdp-server` event sender for outgoing EGFX DVC messages.
     fn set_sender(&self, sender: mpsc::UnboundedSender<ServerEvent>) {
         if let Ok(mut slot) = self.inner.lock() {
             slot.sender = Some(sender);
         }
     }
 
+    /// Attaches a fresh `GfxServerHandle` and clears readiness/surface state for a new channel.
     fn attach_server(&self, handle: GfxServerHandle) {
         self.egfx_ready.store(false, Ordering::Release);
         self.acked_frames.store(0, Ordering::Release);
@@ -122,11 +138,13 @@ impl SharedEgfxState {
 
 /// Factory registered via `RdpServer::builder().with_gfx_factory(...)`.
 pub struct FerrdpGfxFactory {
+    /// Shared EGFX pipeline state bridged between the DVC channel and video thread.
     shared: SharedEgfxState,
 }
 
 impl FerrdpGfxFactory {
-    pub fn new(shared: SharedEgfxState) -> Self {
+    /// Creates a new EGFX factory backed by `shared`.
+    pub const fn new(shared: SharedEgfxState) -> Self {
         Self { shared }
     }
 }
@@ -153,7 +171,9 @@ impl GfxServerFactory for FerrdpGfxFactory {
     }
 }
 
+/// Per-connection `ironrdp-egfx` callback handler updating [`SharedEgfxState`].
 struct FerrdpGfxHandler {
+    /// Shared EGFX pipeline state for this connection.
     shared: SharedEgfxState,
 }
 
@@ -203,19 +223,41 @@ impl GraphicsPipelineHandler for FerrdpGfxHandler {
     }
 }
 
-/// Encodes raw BGRA/RGBA desktop frames to H.264 Annex-B bitstreams using OpenH264
+/// Encodes raw BGRA/RGBA desktop frames to H.264 Annex-B bitstreams using `OpenH264`
 /// and submits them over `ironrdp-egfx` (`AVC420`) when a client has negotiated EGFX.
 pub struct EgfxH264Submitter {
+    /// Shared EGFX state linking this submitter to the active DVC server.
     shared: SharedEgfxState,
+    /// Clamped video quality (`0..=100`) mapped to bitrate and quantization parameter.
     quality: u8,
+    /// Lazily initialized `OpenH264` encoder recreated on resolution changes.
     encoder: Option<Encoder>,
+    /// Dimensions `(width, height)` currently configured on `encoder`.
     encoded_size: (u16, u16),
+    /// Reusable full-range Y plane buffer.
     y_plane: Vec<u8>,
+    /// Reusable subsampled U plane buffer.
     u_plane: Vec<u8>,
+    /// Reusable subsampled V plane buffer.
     v_plane: Vec<u8>,
 }
 
+/// Pre-flight EGFX channel and surface state prepared ahead of H.264 encoding.
+struct PreparedSubmission {
+    /// Shared `ironrdp-egfx` server handle.
+    gfx_handle: GfxServerHandle,
+    /// Server event channel for sending DVC messages.
+    sender: mpsc::UnboundedSender<ServerEvent>,
+    /// Active EGFX DVC channel identifier.
+    channel_id: u32,
+    /// Mapped EGFX surface identifier.
+    surface_id: u16,
+    /// Whether the upcoming frame must force an IDR keyframe.
+    needs_keyframe: bool,
+}
+
 impl EgfxH264Submitter {
+    /// Creates a new H.264 submitter bound to `shared` with target `quality` (`0..=100`).
     pub fn new(shared: SharedEgfxState, quality: u8) -> Self {
         Self {
             shared,
@@ -228,57 +270,40 @@ impl EgfxH264Submitter {
         }
     }
 
+    /// Registers or clears the lock-free wake callback on the underlying [`SharedEgfxState`].
     pub fn set_wake_callback(&self, wake: Option<WakeCallback>) {
         self.shared.set_wake_callback(wake);
     }
 
-    /// Submits a desktop frame over EGFX H.264 AVC420.
-    ///
-    /// While EGFX is negotiating or backpressured, returns [`SubmitOutcome::Deferred`] so
-    /// the caller never interleaves legacy FastPath bitmaps with EGFX startup.
-    pub fn submit_frame(
-        &mut self,
-        width: u16,
-        height: u16,
-        pixel_format: PixelFormat,
-        frame_bytes: &[u8],
-        stride: usize,
-        timestamp_ms: u32,
-    ) -> SubmitOutcome {
-        if !self.shared.is_ready() {
-            return SubmitOutcome::Deferred;
-        }
-
-        // H.264 4:2:0 requires even dimensions >= 2x2.
-        let enc_w = width & !1;
-        let enc_h = height & !1;
-        if enc_w < 2 || enc_h < 2 {
-            return SubmitOutcome::FallbackToBitmap;
-        }
-
+    /// Checks EGFX readiness, updates BDP pacing, ensures the mapped surface matches
+    /// `(enc_w, enc_h)`, and flushes any surface-creation PDUs ahead of the H.264 frame.
+    fn prepare_submission(
+        &self,
+        enc_w: u16,
+        enc_h: u16,
+    ) -> std::result::Result<PreparedSubmission, SubmitOutcome> {
         let (gfx_handle, sender, mut surface_id, prev_size) = {
             let Ok(slot) = self.shared.inner.lock() else {
-                return SubmitOutcome::Deferred;
+                return Err(SubmitOutcome::Deferred);
             };
             let (Some(srv), Some(tx)) = (slot.server.clone(), slot.sender.clone()) else {
-                return SubmitOutcome::Deferred;
+                return Err(SubmitOutcome::Deferred);
             };
             (srv, tx, slot.surface_id, slot.surface_size)
         };
 
-        // Pre-flight check on EGFX readiness, AVC420 support, dynamic BDP window, and backpressure.
         let (channel_id, needs_keyframe, setup_dvc_messages) = {
             let Ok(mut gfx) = gfx_handle.lock() else {
-                return SubmitOutcome::Deferred;
+                return Err(SubmitOutcome::Deferred);
             };
             if !gfx.is_ready() {
-                return SubmitOutcome::Deferred;
+                return Err(SubmitOutcome::Deferred);
             }
             if !gfx.supports_avc420() {
-                return SubmitOutcome::FallbackToBitmap;
+                return Err(SubmitOutcome::FallbackToBitmap);
             }
             let Some(cid) = gfx.channel_id() else {
-                return SubmitOutcome::Deferred;
+                return Err(SubmitOutcome::Deferred);
             };
 
             if let Some(qoe) = gfx.qoe_snapshot()
@@ -288,7 +313,7 @@ impl EgfxH264Submitter {
             }
 
             if gfx.should_backpressure() {
-                return SubmitOutcome::Deferred;
+                return Err(SubmitOutcome::Deferred);
             }
 
             let mut keyframe = false;
@@ -297,13 +322,13 @@ impl EgfxH264Submitter {
                 let primary_monitor = Monitor {
                     left: 0,
                     top: 0,
-                    right: i32::from(enc_w) - 1,
-                    bottom: i32::from(enc_h) - 1,
+                    right: i32::from(enc_w).saturating_sub(1),
+                    bottom: i32::from(enc_h).saturating_sub(1),
                     flags: MonitorFlags::PRIMARY,
                 };
                 gfx.resize_with_monitors(enc_w, enc_h, vec![primary_monitor]);
                 let Some(new_sid) = gfx.create_surface(enc_w, enc_h) else {
-                    return SubmitOutcome::Deferred;
+                    return Err(SubmitOutcome::Deferred);
                 };
                 gfx.map_surface_to_output(new_sid, 0, 0);
                 // Flush ResetGraphics + CreateSurface + MapSurfaceToOutput ahead of the H.264 payload.
@@ -329,7 +354,45 @@ impl EgfxH264Submitter {
         }
 
         let Some(sid) = surface_id else {
+            return Err(SubmitOutcome::Deferred);
+        };
+
+        Ok(PreparedSubmission {
+            gfx_handle,
+            sender,
+            channel_id,
+            surface_id: sid,
+            needs_keyframe,
+        })
+    }
+
+    /// Submits a desktop frame over EGFX H.264 AVC420.
+    ///
+    /// While EGFX is negotiating or backpressured, returns [`SubmitOutcome::Deferred`] so
+    /// the caller never interleaves legacy `FastPath` bitmaps with EGFX startup.
+    pub fn submit_frame(
+        &mut self,
+        width: u16,
+        height: u16,
+        pixel_format: PixelFormat,
+        frame_bytes: &[u8],
+        stride: usize,
+        timestamp_ms: u32,
+    ) -> SubmitOutcome {
+        if !self.shared.is_ready() {
             return SubmitOutcome::Deferred;
+        }
+
+        // H.264 4:2:0 requires even dimensions >= 2x2.
+        let enc_w = width & !1;
+        let enc_h = height & !1;
+        if enc_w < 2 || enc_h < 2 {
+            return SubmitOutcome::FallbackToBitmap;
+        }
+
+        let prep = match self.prepare_submission(enc_w, enc_h) {
+            Ok(prep) => prep,
+            Err(outcome) => return outcome,
         };
 
         let h264_bytes = match self.encode_frame_h264(
@@ -338,7 +401,7 @@ impl EgfxH264Submitter {
             pixel_format,
             frame_bytes,
             stride,
-            needs_keyframe,
+            prep.needs_keyframe,
         ) {
             Ok(bytes) if !bytes.is_empty() => bytes,
             Ok(_) => return SubmitOutcome::Deferred,
@@ -350,14 +413,14 @@ impl EgfxH264Submitter {
 
         let region = Avc420Region::full_frame(enc_w, enc_h, quality_to_qp(self.quality));
         let dvc_messages = {
-            let Ok(mut gfx) = gfx_handle.lock() else {
+            let Ok(mut gfx) = prep.gfx_handle.lock() else {
                 return SubmitOutcome::Deferred;
             };
             if !gfx.is_ready() || !gfx.supports_avc420() {
                 return SubmitOutcome::Deferred;
             }
             if gfx
-                .send_avc420_frame(sid, &h264_bytes, &[region], timestamp_ms)
+                .send_avc420_frame(prep.surface_id, &h264_bytes, &[region], timestamp_ms)
                 .is_none()
             {
                 return SubmitOutcome::Deferred;
@@ -369,20 +432,22 @@ impl EgfxH264Submitter {
             return SubmitOutcome::Deferred;
         }
 
-        match encode_dvc_messages(channel_id, dvc_messages, ChannelFlags::SHOW_PROTOCOL) {
+        match encode_dvc_messages(prep.channel_id, dvc_messages, ChannelFlags::SHOW_PROTOCOL) {
             Ok(messages) => {
-                if needs_keyframe {
+                if prep.needs_keyframe {
                     info!(
-                        surface_id = sid,
+                        surface_id = prep.surface_id,
                         width = enc_w,
                         height = enc_h,
                         bytes = h264_bytes.len(),
                         "Sent H.264 EGFX keyframe"
                     );
                 }
-                let _ = sender.send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
-                    messages,
-                }));
+                let _ = prep
+                    .sender
+                    .send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
+                        messages,
+                    }));
                 SubmitOutcome::Sent
             }
             Err(err) => {
@@ -392,6 +457,7 @@ impl EgfxH264Submitter {
         }
     }
 
+    /// Converts `frame_bytes` to full-range BT.709 YUV420 and encodes an H.264 Annex-B bitstream.
     fn encode_frame_h264(
         &mut self,
         width: u16,
@@ -426,9 +492,10 @@ impl EgfxH264Submitter {
             self.encoded_size = (width, height);
             let w = usize::from(width);
             let h = usize::from(height);
-            self.y_plane.resize(w * h, 0);
-            self.u_plane.resize((w / 2) * (h / 2), 128);
-            self.v_plane.resize((w / 2) * (h / 2), 128);
+            let chroma_len = (w / 2).saturating_mul(h / 2);
+            self.y_plane.resize(w.saturating_mul(h), 0);
+            self.u_plane.resize(chroma_len, 128);
+            self.v_plane.resize(chroma_len, 128);
         }
 
         let w = usize::from(width);
@@ -460,6 +527,19 @@ impl EgfxH264Submitter {
     }
 }
 
+/// Extracts `(r, g, b)` channels as `i32` from a 4-byte BGRA or RGBA pixel.
+#[inline]
+fn extract_rgb(px: &[u8], is_bgra: bool) -> (i32, i32, i32) {
+    let [c0, c1, c2, _] = px else {
+        return (0, 0, 0);
+    };
+    if is_bgra {
+        (i32::from(*c2), i32::from(*c1), i32::from(*c0))
+    } else {
+        (i32::from(*c0), i32::from(*c1), i32::from(*c2))
+    }
+}
+
 /// Converts a 32-bit BGRA/RGBA frame directly into full-range (0..=255) BT.709 YUV420
 /// planes as required by MS-RDPEGFX AVC420 (preventing limited-range 16..235 washout).
 #[allow(clippy::too_many_arguments)]
@@ -473,68 +553,117 @@ fn convert_rgba_to_full_range_yuv420(
     u_plane: &mut [u8],
     v_plane: &mut [u8],
 ) -> Result<()> {
-    let row_bytes = width * 4;
-    if stride < row_bytes || src.len() < stride.saturating_mul(height) {
-        anyhow::bail!("video frame shorter than expected stride * height");
+    let row_bytes = width.saturating_mul(4);
+    let half_w = width / 2;
+    let half_h = height / 2;
+    if stride < row_bytes
+        || src.len() < stride.saturating_mul(height)
+        || y_plane.len() < width.saturating_mul(height)
+        || u_plane.len() < half_w.saturating_mul(half_h)
+        || v_plane.len() < half_w.saturating_mul(half_h)
+    {
+        anyhow::bail!("video frame or YUV plane shorter than expected dimensions");
     }
 
-    let half_w = width / 2;
-    let (r_off, g_off, b_off) = if is_bgra { (2, 1, 0) } else { (0, 1, 2) };
+    let y_pair_len = width.saturating_mul(2);
+    for (by, ((y_pair, u_row), v_row)) in y_plane
+        .chunks_exact_mut(y_pair_len)
+        .zip(u_plane.chunks_exact_mut(half_w))
+        .zip(v_plane.chunks_exact_mut(half_w))
+        .take(half_h)
+        .enumerate()
+    {
+        let y0 = by.saturating_mul(2);
+        let y1 = y0.saturating_add(1);
+        let row0_start = y0.saturating_mul(stride);
+        let row1_start = y1.saturating_mul(stride);
+        let Some(src_row0) = src.get(row0_start..row0_start.saturating_add(row_bytes)) else {
+            anyhow::bail!("source row 0 out of bounds");
+        };
+        let Some(src_row1) = src.get(row1_start..row1_start.saturating_add(row_bytes)) else {
+            anyhow::bail!("source row 1 out of bounds");
+        };
+        let (y_row0, y_row1) = y_pair.split_at_mut(width);
 
-    for by in 0..(height / 2) {
-        let y0 = by * 2;
-        let y1 = y0 + 1;
-        let src_row0 = &src[y0 * stride..y0 * stride + row_bytes];
-        let src_row1 = &src[y1 * stride..y1 * stride + row_bytes];
-        let (y_row0, y_row1) = y_plane[y0 * width..y0 * width + width * 2].split_at_mut(width);
-        let u_row = &mut u_plane[by * half_w..by * half_w + half_w];
-        let v_row = &mut v_plane[by * half_w..by * half_w + half_w];
+        for (((((s0, s1), y0_out), y1_out), u_out), v_out) in src_row0
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(src_row1.as_chunks::<8>().0.iter())
+            .zip(y_row0.as_chunks_mut::<2>().0.iter_mut())
+            .zip(y_row1.as_chunks_mut::<2>().0.iter_mut())
+            .zip(u_row.iter_mut())
+            .zip(v_row.iter_mut())
+        {
+            let (Some(p00), Some(p01), Some(p10), Some(p11)) =
+                (s0.get(0..4), s0.get(4..8), s1.get(0..4), s1.get(4..8))
+            else {
+                continue;
+            };
+            let (r00, g00, b00) = extract_rgb(p00, is_bgra);
+            let (r01, g01, b01) = extract_rgb(p01, is_bgra);
+            let (r10, g10, b10) = extract_rgb(p10, is_bgra);
+            let (r11, g11, b11) = extract_rgb(p11, is_bgra);
 
-        for bx in 0..half_w {
-            let x0 = bx * 2;
-            let p00 = x0 * 4;
-            let p01 = (x0 + 1) * 4;
+            *y0_out = [
+                rgb_to_y_full_bt709(r00, g00, b00),
+                rgb_to_y_full_bt709(r01, g01, b01),
+            ];
+            *y1_out = [
+                rgb_to_y_full_bt709(r10, g10, b10),
+                rgb_to_y_full_bt709(r11, g11, b11),
+            ];
 
-            let r00 = i32::from(src_row0[p00 + r_off]);
-            let g00 = i32::from(src_row0[p00 + g_off]);
-            let b00 = i32::from(src_row0[p00 + b_off]);
+            let r_avg = r00
+                .saturating_add(r01)
+                .saturating_add(r10)
+                .saturating_add(r11)
+                .saturating_add(2)
+                >> 2;
+            let g_avg = g00
+                .saturating_add(g01)
+                .saturating_add(g10)
+                .saturating_add(g11)
+                .saturating_add(2)
+                >> 2;
+            let b_avg = b00
+                .saturating_add(b01)
+                .saturating_add(b10)
+                .saturating_add(b11)
+                .saturating_add(2)
+                >> 2;
 
-            let r01 = i32::from(src_row0[p01 + r_off]);
-            let g01 = i32::from(src_row0[p01 + g_off]);
-            let b01 = i32::from(src_row0[p01 + b_off]);
-
-            let r10 = i32::from(src_row1[p00 + r_off]);
-            let g10 = i32::from(src_row1[p00 + g_off]);
-            let b10 = i32::from(src_row1[p00 + b_off]);
-
-            let r11 = i32::from(src_row1[p01 + r_off]);
-            let g11 = i32::from(src_row1[p01 + g_off]);
-            let b11 = i32::from(src_row1[p01 + b_off]);
-
-            y_row0[x0] = rgb_to_y_full_bt709(r00, g00, b00);
-            y_row0[x0 + 1] = rgb_to_y_full_bt709(r01, g01, b01);
-            y_row1[x0] = rgb_to_y_full_bt709(r10, g10, b10);
-            y_row1[x0 + 1] = rgb_to_y_full_bt709(r11, g11, b11);
-
-            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
-            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
-            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
-
-            u_row[bx] = ((-29 * r_avg - 99 * g_avg + 128 * b_avg + 128) >> 8)
+            let u_val = (-29i32)
+                .saturating_mul(r_avg)
+                .saturating_sub(99i32.saturating_mul(g_avg))
+                .saturating_add(128i32.saturating_mul(b_avg))
                 .saturating_add(128)
-                .clamp(0, 255) as u8;
-            v_row[bx] = ((128 * r_avg - 116 * g_avg - 12 * b_avg + 128) >> 8)
+                >> 8;
+            let v_val = 128i32
+                .saturating_mul(r_avg)
+                .saturating_sub(116i32.saturating_mul(g_avg))
+                .saturating_sub(12i32.saturating_mul(b_avg))
                 .saturating_add(128)
-                .clamp(0, 255) as u8;
+                >> 8;
+
+            *u_out = u8::try_from(u_val.saturating_add(128).clamp(0, 255)).unwrap_or(128);
+            *v_out = u8::try_from(v_val.saturating_add(128).clamp(0, 255)).unwrap_or(128);
         }
     }
 
     Ok(())
 }
 
+/// Computes full-range BT.709 luma `Y` (`0..=255`) from 8-bit RGB channels.
 #[inline]
 fn rgb_to_y_full_bt709(r: i32, g: i32, b: i32) -> u8 {
-    ((54 * r + 183 * g + 19 * b + 128) >> 8).clamp(0, 255) as u8
+    let y = 54i32
+        .saturating_mul(r)
+        .saturating_add(183i32.saturating_mul(g))
+        .saturating_add(19i32.saturating_mul(b))
+        .saturating_add(128)
+        >> 8;
+    u8::try_from(y.clamp(0, 255)).unwrap_or(0)
 }
 
 /// Sizes the in-flight frame window from measured RTT (Bandwidth-Delay Product at 60 fps),
@@ -543,19 +672,26 @@ pub fn compute_bdp_window(avg_rtt_ms: f32) -> u32 {
     if !avg_rtt_ms.is_finite() || avg_rtt_ms <= 0.0 {
         return 2;
     }
-    ((avg_rtt_ms * 0.06).ceil() as u32).clamp(2, 16)
+    let bdp = avg_rtt_ms * 0.06;
+    for frames in 2u16..=16 {
+        if bdp <= f32::from(frames) {
+            return u32::from(frames);
+        }
+    }
+    16
 }
 
-/// Maps quality (0..=100) to an OpenH264 target bitrate (1 Mbps .. 20 Mbps).
+/// Maps quality (0..=100) to an `OpenH264` target bitrate (1 Mbps .. 20 Mbps).
 pub fn quality_to_bitrate_bps(quality: u8) -> u32 {
     let q = u32::from(quality.min(100));
-    1_000_000 + (q * 190_000)
+    1_000_000u32.saturating_add(q.saturating_mul(190_000))
 }
 
 /// Maps quality (0..=100) to an H.264 quantization parameter (18 .. 40, lower = sharper).
 pub fn quality_to_qp(quality: u8) -> u8 {
-    let q = quality.min(100);
-    40 - ((u16::from(q) * 22) / 100) as u8
+    let q = u16::from(quality.min(100));
+    let delta = u8::try_from(q.saturating_mul(22) / 100).unwrap_or(22);
+    40u8.saturating_sub(delta)
 }
 
 #[cfg(test)]
@@ -605,7 +741,7 @@ mod tests {
         let stride = usize::from(width) * 4;
         let mut frame = vec![0u8; stride * usize::from(height)];
         for (idx, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            px[0] = (idx % 255) as u8;
+            px[0] = u8::try_from(idx % 255).unwrap_or(0);
             px[1] = 128;
             px[2] = 64;
             px[3] = 255;

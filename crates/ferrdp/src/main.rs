@@ -1,20 +1,37 @@
 // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 
+//! Pure-Rust Wayland RDP server with H.264 EGFX video, `PipeWire` audio,
+//! native Linux cursors, EIS input, and KDE `krdpserverrc` compatibility.
+
 #![forbid(unsafe_code)]
 
+/// `PipeWire` desktop audio capture and `rdpsnd` channel streaming.
 mod audio;
+/// User account loading, Secret Service lookup, and PAM credential validation.
 mod auth;
+/// Command-line argument parsing and value types.
 mod cli;
+/// Wayland clipboard synchronization (`cliprdr`).
 mod clipboard;
+/// Configuration file loading (`ferrdprc` and KDE `krdpserverrc` fallback).
 mod config;
+/// Native Linux cursor conversion and RDP pointer cache management.
 mod cursor;
+/// `ironrdp-server` display backend bridging XDG Portal, `PipeWire`, and EIS.
 mod display;
+/// Hardware-compatible H.264 AVC420 EGFX graphics pipeline encoder and pacing.
 mod egfx;
+/// Pure-Rust Wayland EIS input injection via `reis`.
 mod eis;
+/// RDP keyboard and mouse event translation to Linux evdev/EIS actions.
 mod input;
+/// XDG Desktop Portal `RemoteDesktop` and `ScreenCast` session lifecycle.
 mod portal;
+/// TCP listener, per-connection `RdpServer` isolation, and shutdown coordination.
 mod server;
+/// TLS certificate loading and automatic self-signed pair generation.
 mod tls;
+/// `PipeWire` screencast capture, aspect-preserving letterboxing, and EGFX wakeup loop.
 mod video;
 
 use std::process::ExitCode;

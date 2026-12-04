@@ -11,27 +11,40 @@ const MAX_POINTER_DIM: usize = 96;
 /// Maximum cursor shapes kept in the RDP pointer cache (matches typical client minimums).
 const POINTER_CACHE_SLOTS: usize = 20;
 
+/// Cached RDP pointer shape tracked for LRU eviction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedCursor {
+    /// Slot index in the RDP client's pointer cache.
     cache_index: u16,
+    /// Cursor width in pixels.
     width: u16,
+    /// Cursor height in pixels.
     height: u16,
+    /// Horizontal hotspot coordinate.
     hot_x: u16,
+    /// Vertical hotspot coordinate.
     hot_y: u16,
+    /// Bottom-up 32-bit BGRA bitmap bytes.
     data: Vec<u8>,
+    /// Monotonic tick counter recording the last activation time.
     last_used_tick: u64,
 }
 
-/// Converts PipeWire `SPA_META_Cursor` updates into cached RDP pointer updates
-/// (`RGBAPointer` + `CachedPointer` + `HidePointer`), matching C++ KRdp's `Cursor`.
+/// Converts `PipeWire` `SPA_META_Cursor` updates into cached RDP pointer updates
+/// (`RGBAPointer` + `CachedPointer` + `HidePointer`), matching C++ `KRdp`'s `Cursor`.
 pub struct CursorCache {
+    /// Active LRU cache of uploaded cursor shapes.
     entries: Vec<CachedCursor>,
+    /// Currently displayed cache index, if visible.
     active_index: Option<u16>,
+    /// Whether `DisplayUpdate::HidePointer` is currently active.
     hidden: bool,
+    /// Monotonic tick counter incremented on each sprite update.
     tick: u64,
 }
 
 impl CursorCache {
+    /// Creates an empty pointer cache sized for [`POINTER_CACHE_SLOTS`] entries.
     pub fn new() -> Self {
         Self {
             entries: Vec::with_capacity(POINTER_CACHE_SLOTS),
@@ -41,6 +54,7 @@ impl CursorCache {
         }
     }
 
+    /// Processes a `PipeWire` cursor update and returns the RDP display updates to send.
     pub fn process(&mut self, update: CursorUpdate) -> Vec<DisplayUpdate> {
         match update {
             CursorUpdate::Hidden => {
@@ -78,15 +92,14 @@ impl CursorCache {
                 }
 
                 let cache_index = if self.entries.len() < POINTER_CACHE_SLOTS {
-                    self.entries.len() as u16
+                    u16::try_from(self.entries.len()).unwrap_or(0)
                 } else {
                     let lru_pos = self
                         .entries
                         .iter()
                         .enumerate()
                         .min_by_key(|(_, e)| e.last_used_tick)
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
+                        .map_or(0, |(i, _)| i);
                     self.entries.swap_remove(lru_pos).cache_index
                 };
 
@@ -124,12 +137,13 @@ impl CursorCache {
     }
 }
 
-/// Converts a top-down PipeWire cursor bitmap into bottom-up 32-bit BGRA (`[B, G, R, A]`)
+/// Converts a top-down `PipeWire` cursor bitmap into bottom-up 32-bit BGRA (`[B, G, R, A]`)
 /// for RDP `NewPointer`, downscaling cleanly if a high-DPI cursor exceeds 96x96.
 pub fn convert_sprite_to_rdp_bgra(sprite: &CursorSprite) -> Option<(u16, u16, u16, u16, Vec<u8>)> {
     let src_w = usize::try_from(sprite.width).ok()?;
     let src_h = usize::try_from(sprite.height).ok()?;
-    if src_w == 0 || src_h == 0 || sprite.stride < src_w * 4 {
+    let src_row_bytes = src_w.checked_mul(4)?;
+    if src_w == 0 || src_h == 0 || sprite.stride < src_row_bytes {
         return None;
     }
     if sprite.pixels.len() < sprite.stride.saturating_mul(src_h) {
@@ -137,63 +151,81 @@ pub fn convert_sprite_to_rdp_bgra(sprite: &CursorSprite) -> Option<(u16, u16, u1
     }
 
     let (dst_w, dst_h) = if src_w > MAX_POINTER_DIM || src_h > MAX_POINTER_DIM {
-        let scale =
-            (MAX_POINTER_DIM as f64 / src_w as f64).min(MAX_POINTER_DIM as f64 / src_h as f64);
-        (
-            ((src_w as f64 * scale).round() as usize).clamp(1, MAX_POINTER_DIM),
-            ((src_h as f64 * scale).round() as usize).clamp(1, MAX_POINTER_DIM),
-        )
+        if src_w >= src_h {
+            let scaled_h = src_h
+                .saturating_mul(MAX_POINTER_DIM)
+                .saturating_add(src_w / 2)
+                .checked_div(src_w)
+                .unwrap_or(1)
+                .clamp(1, MAX_POINTER_DIM);
+            (MAX_POINTER_DIM, scaled_h)
+        } else {
+            let scaled_w = src_w
+                .saturating_mul(MAX_POINTER_DIM)
+                .saturating_add(src_h / 2)
+                .checked_div(src_h)
+                .unwrap_or(1)
+                .clamp(1, MAX_POINTER_DIM);
+            (scaled_w, MAX_POINTER_DIM)
+        }
     } else {
         (src_w, src_h)
     };
 
-    let hot_x = ((sprite.hot_x.max(0) as usize * dst_w) / src_w).min(dst_w - 1) as u16;
-    let hot_y = ((sprite.hot_y.max(0) as usize * dst_h) / src_h).min(dst_h - 1) as u16;
+    let src_col = usize::try_from(sprite.hot_x.max(0)).unwrap_or(0);
+    let src_row = usize::try_from(sprite.hot_y.max(0)).unwrap_or(0);
+    let hot_x = u16::try_from(
+        src_col
+            .saturating_mul(dst_w)
+            .checked_div(src_w)
+            .unwrap_or(0)
+            .min(dst_w.saturating_sub(1)),
+    )
+    .ok()?;
+    let hot_y = u16::try_from(
+        src_row
+            .saturating_mul(dst_h)
+            .checked_div(src_h)
+            .unwrap_or(0)
+            .min(dst_h.saturating_sub(1)),
+    )
+    .ok()?;
 
     let is_rgba = sprite.spa_video_format == VideoFormat::RGBA.as_raw()
         || sprite.spa_video_format == VideoFormat::RGBx.as_raw();
     let opaque_alpha = sprite.spa_video_format == VideoFormat::BGRx.as_raw()
         || sprite.spa_video_format == VideoFormat::RGBx.as_raw();
 
-    let mut out = vec![0u8; dst_w * dst_h * 4];
+    let dst_row_bytes = dst_w.checked_mul(4)?;
+    let mut out = vec![0u8; dst_row_bytes.checked_mul(dst_h)?];
 
     // RDP 32-bit NewPointer XOR mask is bottom-up BGRA (matches C++ KRdp's vertical flip).
-    for dst_y in 0..dst_h {
-        let src_y = (dst_y * src_h) / dst_h;
-        let flipped_y = dst_h - 1 - dst_y;
-        let src_row = &sprite.pixels[src_y * sprite.stride..src_y * sprite.stride + src_w * 4];
-        let dst_row = &mut out[flipped_y * dst_w * 4..(flipped_y + 1) * dst_w * 4];
+    for (dst_y, dst_row) in out.chunks_exact_mut(dst_row_bytes).rev().enumerate() {
+        let src_y = dst_y.saturating_mul(src_h).checked_div(dst_h).unwrap_or(0);
+        let src_row_start = src_y.saturating_mul(sprite.stride);
+        let src_row = sprite
+            .pixels
+            .get(src_row_start..src_row_start.saturating_add(src_row_bytes))?;
 
-        for dst_x in 0..dst_w {
-            let src_x = (dst_x * src_w) / dst_w;
-            let sp = src_x * 4;
-            let dp = dst_x * 4;
-
-            let (b, g, r, a) = if is_rgba {
-                (
-                    src_row[sp + 2],
-                    src_row[sp + 1],
-                    src_row[sp],
-                    src_row[sp + 3],
-                )
-            } else {
-                (
-                    src_row[sp],
-                    src_row[sp + 1],
-                    src_row[sp + 2],
-                    src_row[sp + 3],
-                )
+        for (dst_x, dst_px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let src_x = dst_x.saturating_mul(src_w).checked_div(dst_w).unwrap_or(0);
+            let sp = src_x.saturating_mul(4);
+            let Some(&[c0, c1, c2, c3]) = src_row.get(sp..sp.saturating_add(4)) else {
+                continue;
             };
-            let a = if opaque_alpha { 255 } else { a };
-
-            dst_row[dp] = b;
-            dst_row[dp + 1] = g;
-            dst_row[dp + 2] = r;
-            dst_row[dp + 3] = a;
+            let (b, g, r) = if is_rgba { (c2, c1, c0) } else { (c0, c1, c2) };
+            let a = if opaque_alpha { 255 } else { c3 };
+            *dst_px = [b, g, r, a];
         }
     }
 
-    Some((dst_w as u16, dst_h as u16, hot_x, hot_y, out))
+    Some((
+        u16::try_from(dst_w).ok()?,
+        u16::try_from(dst_h).ok()?,
+        hot_x,
+        hot_y,
+        out,
+    ))
 }
 
 #[cfg(test)]

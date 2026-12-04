@@ -18,18 +18,112 @@ use crate::input::InputAction;
 /// Shared stream metadata used to map RDP desktop coordinates into the EIS pointer region.
 #[derive(Debug, Clone, Default)]
 pub struct PointerMappingState {
+    /// Total negotiated RDP desktop width in pixels.
     pub stream_width: u32,
+    /// Total negotiated RDP desktop height in pixels.
     pub stream_height: u32,
-    /// Active letterboxed content rectangle inside the client RDP desktop.
+    /// Left offset of the active letterboxed content rectangle inside the client desktop.
     pub viewport_x: u32,
+    /// Top offset of the active letterboxed content rectangle inside the client desktop.
     pub viewport_y: u32,
+    /// Width of the active letterboxed content rectangle inside the client desktop.
     pub viewport_width: u32,
+    /// Height of the active letterboxed content rectangle inside the client desktop.
     pub viewport_height: u32,
+    /// Optional compositor region mapping ID reported by the `ScreenCast` portal.
     pub mapping_id: Option<String>,
+}
+
+/// Active EIS devices bound for pointer, keyboard, and text emulation.
+#[derive(Default)]
+struct EisDevices {
+    /// Devices supporting absolute/relative pointer, buttons, or scroll.
+    pointer: Vec<Device>,
+    /// Primary keyboard emulation device.
+    keyboard: Option<Device>,
+    /// Primary UTF-8 text injection device.
+    text: Option<Device>,
+    /// Monotonic sequence number for `start_emulating`.
+    sequence: u32,
+}
+
+/// Processes a single incoming `EiEvent`, returning `false` when the EIS session ended.
+fn handle_ei_event(
+    event: EiEvent,
+    connection: &reis::event::Connection,
+    devices: &mut EisDevices,
+) -> bool {
+    match event {
+        EiEvent::SeatAdded(evt) => {
+            let caps: BitFlags<DeviceCapability> = DeviceCapability::PointerAbsolute
+                | DeviceCapability::Pointer
+                | DeviceCapability::Button
+                | DeviceCapability::Scroll
+                | DeviceCapability::Keyboard
+                | DeviceCapability::Text;
+            info!(seat = ?evt.seat.name(), "EIS seat added; binding input capabilities");
+            evt.seat.bind_capabilities(caps);
+            let _ = connection.flush();
+        }
+        EiEvent::DeviceAdded(evt) => {
+            let dev = evt.device;
+            info!(
+                name = ?dev.name(),
+                pointer_abs = dev.has_capability(DeviceCapability::PointerAbsolute),
+                button = dev.has_capability(DeviceCapability::Button),
+                scroll = dev.has_capability(DeviceCapability::Scroll),
+                keyboard = dev.has_capability(DeviceCapability::Keyboard),
+                text = dev.has_capability(DeviceCapability::Text),
+                regions = dev.regions().len(),
+                "EIS device added (waiting for DeviceResumed)"
+            );
+            if dev.has_capability(DeviceCapability::PointerAbsolute)
+                || dev.has_capability(DeviceCapability::Pointer)
+                || dev.has_capability(DeviceCapability::Button)
+                || dev.has_capability(DeviceCapability::Scroll)
+            {
+                devices.pointer.push(dev.clone());
+            }
+            if devices.keyboard.is_none() && dev.has_capability(DeviceCapability::Keyboard) {
+                devices.keyboard = Some(dev.clone());
+            }
+            if devices.text.is_none() && dev.has_capability(DeviceCapability::Text) {
+                devices.text = Some(dev);
+            }
+        }
+        EiEvent::DeviceResumed(evt) => {
+            info!(name = ?evt.device.name(), serial = evt.serial, "EIS device resumed; starting emulation");
+            evt.device
+                .device()
+                .start_emulating(evt.serial, devices.sequence);
+            devices.sequence = devices.sequence.wrapping_add(1);
+            let _ = connection.flush();
+        }
+        EiEvent::DevicePaused(evt) => {
+            debug!(name = ?evt.device.name(), serial = evt.serial, "EIS device paused");
+        }
+        EiEvent::DeviceRemoved(evt) => {
+            info!(name = ?evt.device.name(), "EIS device removed");
+            devices.pointer.retain(|d| d != &evt.device);
+            if devices.keyboard.as_ref() == Some(&evt.device) {
+                devices.keyboard = None;
+            }
+            if devices.text.as_ref() == Some(&evt.device) {
+                devices.text = None;
+            }
+        }
+        EiEvent::Disconnected(evt) => {
+            warn!(reason = ?evt.reason, explanation = ?evt.explanation, "EIS disconnected");
+            return false;
+        }
+        _ => {}
+    }
+    true
 }
 
 /// Runs the pure-Rust `reis` EIS sender loop, converting incoming `InputAction`s
 /// into Wayland emulated input events via the portal-supplied EIS socket.
+#[allow(clippy::future_not_send)]
 pub async fn run_eis_client(
     fd: OwnedFd,
     mut actions: mpsc::UnboundedReceiver<InputAction>,
@@ -46,11 +140,10 @@ pub async fn run_eis_client(
         .await
         .map_err(|e| anyhow::anyhow!("EIS handshake failed: {e}"))?;
 
-    let mut sequence = 1u32;
-
-    let mut pointer_devices: Vec<Device> = Vec::new();
-    let mut keyboard_device: Option<Device> = None;
-    let mut text_device: Option<Device> = None;
+    let mut devices = EisDevices {
+        sequence: 1,
+        ..EisDevices::default()
+    };
 
     info!("Connected to portal EIS via reis");
 
@@ -62,67 +155,11 @@ pub async fn run_eis_client(
                     break;
                 };
                 match event_res {
-                    Ok(EiEvent::SeatAdded(evt)) => {
-                        let caps: BitFlags<DeviceCapability> = DeviceCapability::PointerAbsolute
-                            | DeviceCapability::Pointer
-                            | DeviceCapability::Button
-                            | DeviceCapability::Scroll
-                            | DeviceCapability::Keyboard
-                            | DeviceCapability::Text;
-                        info!(seat = ?evt.seat.name(), "EIS seat added; binding input capabilities");
-                        evt.seat.bind_capabilities(caps);
-                        let _ = connection.flush();
-                    }
-                    Ok(EiEvent::DeviceAdded(evt)) => {
-                        let dev = evt.device;
-                        info!(
-                            name = ?dev.name(),
-                            pointer_abs = dev.has_capability(DeviceCapability::PointerAbsolute),
-                            button = dev.has_capability(DeviceCapability::Button),
-                            scroll = dev.has_capability(DeviceCapability::Scroll),
-                            keyboard = dev.has_capability(DeviceCapability::Keyboard),
-                            text = dev.has_capability(DeviceCapability::Text),
-                            regions = dev.regions().len(),
-                            "EIS device added (waiting for DeviceResumed)"
-                        );
-                        if dev.has_capability(DeviceCapability::PointerAbsolute)
-                            || dev.has_capability(DeviceCapability::Pointer)
-                            || dev.has_capability(DeviceCapability::Button)
-                            || dev.has_capability(DeviceCapability::Scroll)
-                        {
-                            pointer_devices.push(dev.clone());
-                        }
-                        if keyboard_device.is_none() && dev.has_capability(DeviceCapability::Keyboard) {
-                            keyboard_device = Some(dev.clone());
-                        }
-                        if text_device.is_none() && dev.has_capability(DeviceCapability::Text) {
-                            text_device = Some(dev.clone());
+                    Ok(event) => {
+                        if !handle_ei_event(event, &connection, &mut devices) {
+                            break;
                         }
                     }
-                    Ok(EiEvent::DeviceResumed(evt)) => {
-                        info!(name = ?evt.device.name(), serial = evt.serial, "EIS device resumed; starting emulation");
-                        evt.device.device().start_emulating(evt.serial, sequence);
-                        sequence = sequence.wrapping_add(1);
-                        let _ = connection.flush();
-                    }
-                    Ok(EiEvent::DevicePaused(evt)) => {
-                        debug!(name = ?evt.device.name(), serial = evt.serial, "EIS device paused");
-                    }
-                    Ok(EiEvent::DeviceRemoved(evt)) => {
-                        info!(name = ?evt.device.name(), "EIS device removed");
-                        pointer_devices.retain(|d| d != &evt.device);
-                        if keyboard_device.as_ref() == Some(&evt.device) {
-                            keyboard_device = None;
-                        }
-                        if text_device.as_ref() == Some(&evt.device) {
-                            text_device = None;
-                        }
-                    }
-                    Ok(EiEvent::Disconnected(evt)) => {
-                        warn!(reason = ?evt.reason, explanation = ?evt.explanation, "EIS disconnected");
-                        break;
-                    }
-                    Ok(_) => {}
                     Err(err) => {
                         warn!(error = %err, "EIS protocol error");
                         break;
@@ -140,9 +177,9 @@ pub async fn run_eis_client(
                     action,
                     serial,
                     ts,
-                    &pointer_devices,
-                    keyboard_device.as_ref(),
-                    text_device.as_ref(),
+                    &devices.pointer,
+                    devices.keyboard.as_ref(),
+                    devices.text.as_ref(),
                     &mapping,
                 );
                 let _ = connection.flush();
@@ -153,6 +190,7 @@ pub async fn run_eis_client(
     Ok(())
 }
 
+/// Converts a high-level [`InputAction`] into concrete `reis` device protocol calls.
 fn dispatch_action(
     action: InputAction,
     serial: u32,
@@ -164,7 +202,9 @@ fn dispatch_action(
 ) {
     match action {
         InputAction::MouseMove { x, y } => {
-            let state = mapping.read().ok().map(|s| s.clone()).unwrap_or_default();
+            let state = mapping
+                .read()
+                .map_or_else(|_| PointerMappingState::default(), |s| s.clone());
             if let Some((dev, dx, dy)) = resolve_absolute_pointer(pointer_devices, x, y, &state)
                 && let Some(ptr_abs) = dev.interface::<ei::PointerAbsolute>()
             {
@@ -234,6 +274,13 @@ fn dispatch_action(
     }
 }
 
+/// Converts a non-negative screen pixel coordinate (`u32`) losslessly into `f32` via `u16`.
+fn coord_to_f32(value: u32) -> f32 {
+    f32::from(u16::try_from(value).unwrap_or(u16::MAX))
+}
+
+/// Maps client RDP coordinates into local coordinates inside an EIS pointer region,
+/// accounting for any active letterboxing viewport.
 fn map_rdp_to_region(
     x: u16,
     y: u16,
@@ -254,11 +301,12 @@ fn map_rdp_to_region(
     if vw == 0 || vh == 0 {
         return (f32::from(x), f32::from(y));
     }
-    let nx = ((f32::from(x) - vx as f32) / vw as f32).clamp(0.0, 1.0);
-    let ny = ((f32::from(y) - vy as f32) / vh as f32).clamp(0.0, 1.0);
-    (nx * region_w as f32, ny * region_h as f32)
+    let nx = ((f32::from(x) - coord_to_f32(vx)) / coord_to_f32(vw)).clamp(0.0, 1.0);
+    let ny = ((f32::from(y) - coord_to_f32(vy)) / coord_to_f32(vh)).clamp(0.0, 1.0);
+    (nx * coord_to_f32(region_w), ny * coord_to_f32(region_h))
 }
 
+/// Resolves the target EIS absolute pointer device and mapped region coordinates.
 fn resolve_absolute_pointer<'a>(
     devices: &'a [Device],
     x: u16,
@@ -277,7 +325,11 @@ fn resolve_absolute_pointer<'a>(
                 .find(|r| r.mapping_id.as_deref() == Some(mapping_id))
             {
                 let (lx, ly) = map_rdp_to_region(x, y, state, region.width, region.height);
-                return Some((dev, region.x as f32 + lx, region.y as f32 + ly));
+                return Some((
+                    dev,
+                    coord_to_f32(region.x) + lx,
+                    coord_to_f32(region.y) + ly,
+                ));
             }
         }
     }
@@ -291,18 +343,22 @@ fn resolve_absolute_pointer<'a>(
                 && state.stream_height > 0
             {
                 let (lx, ly) = map_rdp_to_region(x, y, state, region.width, region.height);
-                (dev, region.x as f32 + lx, region.y as f32 + ly)
+                (
+                    dev,
+                    coord_to_f32(region.x) + lx,
+                    coord_to_f32(region.y) + ly,
+                )
             } else {
                 (dev, f32::from(x), f32::from(y))
             }
         })
 }
 
+/// Returns the current UNIX timestamp in microseconds for EIS input frames.
 fn now_micros() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]

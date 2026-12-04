@@ -5,14 +5,19 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+/// Desktop sharing mode requested for the XDG `RemoteDesktop` portal session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperationMode {
+    /// Create a dedicated virtual monitor for remote access.
     RemoteAccess,
+    /// Share the active desktop session monitors.
     SharedAccess,
+    /// Attach an additional virtual monitor alongside existing outputs.
     AdditionalDisplay,
 }
 
 impl OperationMode {
+    /// Parses a CLI or config string into an [`OperationMode`].
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "RemoteAccess" => Ok(Self::RemoteAccess),
@@ -24,6 +29,7 @@ impl OperationMode {
         }
     }
 
+    /// Returns the canonical string representation used in config files and logs.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::RemoteAccess => "RemoteAccess",
@@ -33,14 +39,19 @@ impl OperationMode {
     }
 }
 
+/// Requested virtual monitor geometry parsed from `WIDTHxHEIGHT@SCALE`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VirtualMonitorSpec {
+    /// Logical width in pixels.
     pub width: u16,
+    /// Logical height in pixels.
     pub height: u16,
+    /// Display scale factor (greater than zero).
     pub scale: f64,
 }
 
 impl VirtualMonitorSpec {
+    /// Parses a `WIDTHxHEIGHT@SCALE` virtual monitor specification.
     pub fn parse(value: &str) -> Result<Self, String> {
         let Some((dims, scale_str)) = value.split_once('@') else {
             return Err(format!(
@@ -77,7 +88,9 @@ impl VirtualMonitorSpec {
     }
 }
 
+/// Command-line flags accepted by `ferrdp`.
 #[derive(Debug, Parser)]
+#[allow(clippy::struct_excessive_bools)]
 #[command(
     name = "ferrdp",
     version = env!("CARGO_PKG_VERSION"),
@@ -88,15 +101,15 @@ pub struct CliArgs {
     #[arg(short = 'u', long = "username")]
     pub username: Option<String>,
 
-    /// The password to use for login. Requires --username to be passed as well.
+    /// The password to use for login. Requires `--username` to be passed as well.
     #[arg(short = 'p', long = "password")]
     pub password: Option<String>,
 
-    /// The address to listen on for connections. Defaults to 0.0.0.0.
+    /// The address to listen on for connections. Defaults to `0.0.0.0`.
     #[arg(long = "address")]
     pub address: Option<IpAddr>,
 
-    /// The port to use for connections. Defaults to ListenPort from ferrdprc/krdpserverrc (3389).
+    /// The port to use for connections. Defaults to `ListenPort` from `ferrdprc`/`krdpserverrc` (3389).
     #[arg(long = "port")]
     pub port: Option<u16>,
 
@@ -112,11 +125,11 @@ pub struct CliArgs {
     #[arg(long = "monitor")]
     pub monitor: Option<i32>,
 
-    /// Creates a new virtual output to connect to (WIDTHxHEIGHT@SCALE, e.g. 1920x1080@1).
+    /// Creates a new virtual output to connect to (`WIDTHxHEIGHT@SCALE`, e.g. `1920x1080@1`).
     #[arg(long = "virtual-monitor")]
     pub virtual_monitor: Option<String>,
 
-    /// Operation mode: RemoteAccess, SharedAccess, or AdditionalDisplay.
+    /// Operation mode: `RemoteAccess`, `SharedAccess`, or `AdditionalDisplay`.
     #[arg(long = "mode")]
     pub mode: Option<String>,
 
@@ -128,11 +141,11 @@ pub struct CliArgs {
     #[arg(long = "adaptive-quality")]
     pub adaptive_quality: bool,
 
-    /// Pin encoding quality at --quality instead of adapting to network conditions.
+    /// Pin encoding quality at `--quality` instead of adapting to network conditions.
     #[arg(long = "static-quality")]
     pub static_quality: bool,
 
-    /// Disable rdpsnd PipeWire audio playback streaming.
+    /// Disable `rdpsnd` `PipeWire` audio playback streaming.
     #[arg(long = "no-audio")]
     pub no_audio: bool,
 
@@ -140,7 +153,7 @@ pub struct CliArgs {
     #[arg(long = "no-h264")]
     pub no_h264: bool,
 
-    /// Validate CLI arguments and ferrdprc/krdpserverrc, print resolved settings, and exit.
+    /// Validate CLI arguments and `ferrdprc`/`krdpserverrc`, print resolved settings, and exit.
     #[arg(long = "check-config")]
     pub check_config: bool,
 }

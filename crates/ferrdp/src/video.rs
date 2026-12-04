@@ -26,23 +26,31 @@ use crate::cursor::CursorCache;
 use crate::egfx::{EgfxH264Submitter, EgfxWakeEvent, SubmitOutcome};
 use crate::eis::PointerMappingState;
 
+/// Ensures `pipewire::init()` is invoked once per process for video capture.
 static PW_VIDEO_INIT: Once = Once::new();
 
+/// Atomic wake bit set when EGFX capability negotiation becomes ready.
 const WAKE_READY: u8 = 1 << 0;
+/// Atomic wake bit set when the client acknowledges an EGFX H.264 frame.
 const WAKE_ACK: u8 = 1 << 1;
 
+/// Control command sent over `pw::channel` to quit the `PipeWire` video mainloop.
 enum VideoControl {
+    /// Exit the `PipeWire` video mainloop cleanly.
     Stop,
 }
 
-/// Captures raw RGBA/BGRA frames from a PipeWire screencast node on a dedicated
+/// Captures raw RGBA/BGRA frames from a `PipeWire` screencast node on a dedicated
 /// thread and pushes `DisplayUpdate`s into `ironrdp-server`.
 pub struct PipeWireVideoCapture {
+    /// Control channel sending [`VideoControl::Stop`] to terminate the capture thread.
     stop_tx: pw::channel::Sender<VideoControl>,
+    /// Join handle for the `PipeWire` video capture thread.
     thread: Option<JoinHandle<()>>,
 }
 
 impl PipeWireVideoCapture {
+    /// Spawns the dedicated `PipeWire` screencast capture thread and waits for startup readiness.
     pub fn start(
         pipewire_fd: OwnedFd,
         node_id: u32,
@@ -90,13 +98,13 @@ impl PipeWireVideoCapture {
                     node_id,
                     updates_tx,
                     target_size,
-                    suppressed,
+                    &suppressed,
                     pointer_mapping,
                     egfx,
                     control_rx,
                     wake_reader,
                     wake_flags,
-                    ready_tx,
+                    &ready_tx,
                 );
             })
             .map_err(|e| anyhow!("spawning PipeWire video thread: {e}"))?;
@@ -117,6 +125,7 @@ impl PipeWireVideoCapture {
         }
     }
 
+    /// Signals the `PipeWire` mainloop to quit and joins the capture thread.
     pub fn stop(&mut self) {
         let _ = self.stop_tx.send(VideoControl::Stop);
         if let Some(handle) = self.thread.take() {
@@ -131,34 +140,57 @@ impl Drop for PipeWireVideoCapture {
     }
 }
 
+/// Latest scaled desktop frame retained for event-driven EGFX readiness/ACK flushes.
 struct CachedFrame {
+    /// Frame width in pixels.
     width: u16,
+    /// Frame height in pixels.
     height: u16,
+    /// Pixel format matching `data`.
     pixel_format: PixelFormat,
+    /// Row stride in bytes.
     stride: usize,
+    /// Tightly packed or strided 32-bit pixel buffer.
     data: Vec<u8>,
 }
 
+/// Capture state shared on the `PipeWire` thread between stream callbacks and EGFX wakeups.
 struct SharedCaptureState {
+    /// Optional H.264 EGFX submitter when H.264 is enabled.
     egfx: Option<EgfxH264Submitter>,
+    /// Most recently captured frame ready to flush once EGFX opens or ACKs.
     last_frame: Option<CachedFrame>,
+    /// Set when a frame was deferred due to EGFX negotiation or backpressure.
     pending_egfx_frame: bool,
 }
 
+/// Per-stream listener state stored inside the `PipeWire` video callback context.
 struct VideoListenerState {
+    /// Display update channel feeding `ironrdp-server` (cursors and legacy bitmaps).
     updates_tx: mpsc::Sender<DisplayUpdate>,
+    /// Client-negotiated target desktop size.
     target_size: Arc<RwLock<DesktopSize>>,
+    /// Client output suppression flag.
     suppressed: Arc<AtomicBool>,
+    /// Shared viewport metadata used by the EIS pointer mapper.
     pointer_mapping: Arc<RwLock<PointerMappingState>>,
+    /// Shared frame cache and EGFX submitter on the `PipeWire` thread.
     shared: Rc<RefCell<SharedCaptureState>>,
+    /// Native Linux cursor bitmap converter and LRU cache.
     cursor_cache: CursorCache,
+    /// Monotonic capture start timestamp for EGFX frame timestamps.
     started_at: Instant,
+    /// Negotiated `PipeWire` source frame width.
     width: u16,
+    /// Negotiated `PipeWire` source frame height.
     height: u16,
+    /// Negotiated `PipeWire` source pixel format.
     pixel_format: PixelFormat,
+    /// Reusable buffer holding letterboxed frames when source and target sizes differ.
     scaled_buf: Vec<u8>,
 }
 
+/// Enqueues a full-frame `DisplayUpdate::Bitmap` for legacy/non-H.264 fallback clients.
 fn send_bitmap_update(
     updates_tx: &mpsc::Sender<DisplayUpdate>,
     width: u16,
@@ -186,7 +218,8 @@ fn send_bitmap_update(
     let _ = updates_tx.try_send(update);
 }
 
-fn spa_video_to_pixel_format(fmt: VideoFormat) -> Option<PixelFormat> {
+/// Maps a `libspa` `VideoFormat` to an `ironrdp_server::PixelFormat`.
+const fn spa_video_to_pixel_format(fmt: VideoFormat) -> Option<PixelFormat> {
     match fmt {
         VideoFormat::BGRx => Some(PixelFormat::BgrX32),
         VideoFormat::BGRA => Some(PixelFormat::BgrA32),
@@ -196,6 +229,7 @@ fn spa_video_to_pixel_format(fmt: VideoFormat) -> Option<PixelFormat> {
     }
 }
 
+/// Serializes the negotiated raw video format pod advertised to `PipeWire`.
 fn build_video_format_pod() -> Result<Vec<u8>, String> {
     let format_choice = Value::Choice(ChoiceValue::Id(Choice(
         ChoiceFlags::empty(),
@@ -284,19 +318,344 @@ fn build_video_format_pod() -> Result<Vec<u8>, String> {
     .map_err(|e| format!("serializing PipeWire video format pod: {e:?}"))
 }
 
+/// Converts a viewport dimension `usize` into `u32`, saturating at `u32::MAX`.
+fn dim_to_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+/// Returns the wrapping 32-bit millisecond elapsed timestamp since `started_at`.
+fn elapsed_ms_u32(started_at: Instant) -> u32 {
+    u32::try_from(started_at.elapsed().as_millis() & 0xFFFF_FFFF).unwrap_or(0)
+}
+
+/// Handles `PipeWire` format negotiation, requests `SPA_META_Cursor`, and updates EIS viewport state.
+fn handle_param_changed(
+    stream: &pw::stream::Stream,
+    state: &mut VideoListenerState,
+    id: u32,
+    param: Option<&Pod>,
+) {
+    if id != libspa::param::ParamType::Format.as_raw() {
+        return;
+    }
+    let Some(param) = param else {
+        return;
+    };
+    let mut info = VideoInfoRaw::new();
+    if info.parse(param).is_err() {
+        return;
+    }
+    let Some(pixfmt) = spa_video_to_pixel_format(info.format()) else {
+        warn!(format = ?info.format(), "Unsupported PipeWire video pixel format");
+        return;
+    };
+    let rect = info.size();
+    let width = u16::try_from(rect.width).unwrap_or(0);
+    let height = u16::try_from(rect.height).unwrap_or(0);
+    if width == 0 || height == 0 {
+        return;
+    }
+    state.width = width;
+    state.height = height;
+    state.pixel_format = pixfmt;
+
+    if let Ok(meta_bytes) = pw_cursor::build_cursor_meta_param()
+        && let Some(meta_pod) = Pod::from_bytes(&meta_bytes)
+    {
+        let mut meta_params = [meta_pod];
+        if let Err(err) = stream.update_params(&mut meta_params) {
+            warn!(error = %err, "Failed requesting SPA_META_Cursor metadata on PipeWire stream");
+        }
+    }
+
+    let desktop = state
+        .target_size
+        .read()
+        .map_or(DesktopSize { width, height }, |s| *s);
+    let vp = compute_letterbox_rect(
+        usize::from(width),
+        usize::from(height),
+        usize::from(desktop.width),
+        usize::from(desktop.height),
+    );
+    if let Ok(mut map) = state.pointer_mapping.write() {
+        map.stream_width = u32::from(desktop.width);
+        map.stream_height = u32::from(desktop.height);
+        map.viewport_x = dim_to_u32(vp.x);
+        map.viewport_y = dim_to_u32(vp.y);
+        map.viewport_width = dim_to_u32(vp.width);
+        map.viewport_height = dim_to_u32(vp.height);
+    }
+
+    info!(
+        src_width = width,
+        src_height = height,
+        dst_width = desktop.width,
+        dst_height = desktop.height,
+        viewport_x = vp.x,
+        viewport_y = vp.y,
+        viewport_w = vp.width,
+        viewport_h = vp.height,
+        format = ?pixfmt,
+        "PipeWire video stream negotiated"
+    );
+}
+
+/// Updates the shared EIS pointer viewport rectangle when the active letterbox changes.
+fn update_pointer_viewport(
+    pointer_mapping: &RwLock<PointerMappingState>,
+    dst_w: u16,
+    dst_h: u16,
+    vp: ViewportRect,
+) {
+    let (vx, vy, vw, vh) = (
+        dim_to_u32(vp.x),
+        dim_to_u32(vp.y),
+        dim_to_u32(vp.width),
+        dim_to_u32(vp.height),
+    );
+    if let Ok(mut map) = pointer_mapping.write()
+        && (map.viewport_x != vx
+            || map.viewport_y != vy
+            || map.viewport_width != vw
+            || map.viewport_height != vh)
+    {
+        map.stream_width = u32::from(dst_w);
+        map.stream_height = u32::from(dst_h);
+        map.viewport_x = vx;
+        map.viewport_y = vy;
+        map.viewport_width = vw;
+        map.viewport_height = vh;
+    }
+}
+
+/// Caches the prepared frame and submits it via EGFX H.264 or legacy bitmap fallback.
+fn submit_prepared_frame(
+    state: &VideoListenerState,
+    width: NonZeroU16,
+    height: NonZeroU16,
+    out_slice: &[u8],
+    out_stride: usize,
+) {
+    let Some(nz_stride) = NonZeroUsize::new(out_stride) else {
+        return;
+    };
+
+    let mut shared = state.shared.borrow_mut();
+    shared.last_frame = Some(CachedFrame {
+        width: width.get(),
+        height: height.get(),
+        pixel_format: state.pixel_format,
+        stride: out_stride,
+        data: out_slice.to_vec(),
+    });
+
+    let ts_ms = elapsed_ms_u32(state.started_at);
+    if let Some(egfx) = shared.egfx.as_mut() {
+        match egfx.submit_frame(
+            width.get(),
+            height.get(),
+            state.pixel_format,
+            out_slice,
+            out_stride,
+            ts_ms,
+        ) {
+            SubmitOutcome::Sent => {
+                shared.pending_egfx_frame = false;
+                return;
+            }
+            SubmitOutcome::Deferred => {
+                shared.pending_egfx_frame = true;
+                return;
+            }
+            SubmitOutcome::FallbackToBitmap => {
+                shared.pending_egfx_frame = false;
+            }
+        }
+    }
+    drop(shared);
+
+    send_bitmap_update(
+        &state.updates_tx,
+        width.get(),
+        height.get(),
+        state.pixel_format,
+        nz_stride.get(),
+        out_slice,
+    );
+}
+
+/// Processes one dequeued `PipeWire` buffer, emitting cursor updates and H.264/bitmap frames.
+fn handle_process_buffer(stream: &pw::stream::Stream, state: &mut VideoListenerState) {
+    pw_cursor::with_dequeued_buffer(stream, |video_data, cursor_update| {
+        if let Some(cursor_upd) = cursor_update {
+            for display_upd in state.cursor_cache.process(cursor_upd) {
+                let _ = state.updates_tx.try_send(display_upd);
+            }
+        }
+
+        if state.suppressed.load(Ordering::Relaxed) || state.width == 0 || state.height == 0 {
+            return;
+        }
+
+        let Some(video) = video_data else {
+            return;
+        };
+        let stride = if video.stride > 0 {
+            video.stride
+        } else {
+            usize::from(state.width).saturating_mul(4)
+        };
+        let required = stride.saturating_mul(usize::from(state.height));
+        let Some(src_slice) = video.bytes.get(..required) else {
+            return;
+        };
+
+        let target = state.target_size.read().map_or(
+            DesktopSize {
+                width: state.width,
+                height: state.height,
+            },
+            |s| *s,
+        );
+        let dst_w = if target.width > 0 {
+            target.width
+        } else {
+            state.width
+        };
+        let dst_h = if target.height > 0 {
+            target.height
+        } else {
+            state.height
+        };
+        let (Some(width), Some(height)) = (NonZeroU16::new(dst_w), NonZeroU16::new(dst_h)) else {
+            return;
+        };
+
+        let (out_slice, out_stride): (&[u8], usize) =
+            if dst_w == state.width && dst_h == state.height {
+                update_pointer_viewport(
+                    &state.pointer_mapping,
+                    dst_w,
+                    dst_h,
+                    ViewportRect {
+                        x: 0,
+                        y: 0,
+                        width: usize::from(dst_w),
+                        height: usize::from(dst_h),
+                    },
+                );
+                (src_slice, stride)
+            } else {
+                let vp = scale_rgba_letterbox(
+                    src_slice,
+                    usize::from(state.width),
+                    usize::from(state.height),
+                    stride,
+                    usize::from(dst_w),
+                    usize::from(dst_h),
+                    &mut state.scaled_buf,
+                );
+                update_pointer_viewport(&state.pointer_mapping, dst_w, dst_h, vp);
+                (&state.scaled_buf, usize::from(dst_w).saturating_mul(4))
+            };
+
+        submit_prepared_frame(state, width, height, out_slice, out_stride);
+    });
+}
+
+/// Drains lock-free EGFX wake notifications and flushes the latest cached frame if needed.
+fn handle_egfx_wake(
+    reader: &UnixDatagram,
+    wake_flags: &AtomicU8,
+    suppressed: &AtomicBool,
+    shared: &RefCell<SharedCaptureState>,
+    updates_tx: &mpsc::Sender<DisplayUpdate>,
+    started_at: Instant,
+) {
+    let mut buf = [0u8; 64];
+    while reader.recv(&mut buf).is_ok() {}
+    let flags = wake_flags.swap(0, Ordering::AcqRel);
+    if flags == 0 || suppressed.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut state = shared.borrow_mut();
+    let should_flush =
+        (flags & WAKE_READY) != 0 || ((flags & WAKE_ACK) != 0 && state.pending_egfx_frame);
+    if !should_flush {
+        return;
+    }
+    let Some(frame) = state.last_frame.as_ref() else {
+        return;
+    };
+    let width = frame.width;
+    let height = frame.height;
+    let pixel_format = frame.pixel_format;
+    let stride = frame.stride;
+    let data = frame.data.clone();
+    let ts_ms = elapsed_ms_u32(started_at);
+
+    let outcome = state
+        .egfx
+        .as_mut()
+        .map(|egfx| egfx.submit_frame(width, height, pixel_format, &data, stride, ts_ms));
+    match outcome {
+        Some(SubmitOutcome::Sent) => {
+            state.pending_egfx_frame = false;
+        }
+        Some(SubmitOutcome::Deferred) => {
+            state.pending_egfx_frame = true;
+        }
+        Some(SubmitOutcome::FallbackToBitmap) => {
+            state.pending_egfx_frame = false;
+            drop(state);
+            send_bitmap_update(updates_tx, width, height, pixel_format, stride, &data);
+        }
+        None => {}
+    }
+}
+
+/// Connects `stream` to the screencast `node_id` advertising supported raw 32-bit video formats.
+fn connect_video_stream(stream: &pw::stream::StreamBox<'_>, node_id: u32) -> Result<(), String> {
+    let pod_bytes = build_video_format_pod()?;
+    let pod = Pod::from_bytes(&pod_bytes)
+        .ok_or_else(|| "invalid PipeWire video format pod".to_string())?;
+    let mut params = [pod];
+    stream
+        .connect(
+            libspa::utils::Direction::Input,
+            Some(node_id),
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )
+        .map_err(|e| format!("connecting PipeWire video stream: {e}"))
+}
+
+/// Builds `PipeWire` stream properties identifying `ferrdp`'s video capture node.
+fn video_stream_props() -> pw::properties::PropertiesBox {
+    properties! {
+        *pw::keys::MEDIA_TYPE => "Video",
+        *pw::keys::MEDIA_CATEGORY => "Capture",
+        *pw::keys::MEDIA_ROLE => "Screen",
+        *pw::keys::APP_NAME => "ferrdp",
+        *pw::keys::NODE_NAME => "ferrdp-video-capture",
+    }
+}
+
+/// Runs the dedicated `PipeWire` screencast mainloop until [`VideoControl::Stop`].
 #[allow(clippy::too_many_arguments)]
 fn run_video_capture_loop(
     pipewire_fd: OwnedFd,
     node_id: u32,
     updates_tx: mpsc::Sender<DisplayUpdate>,
     target_size: Arc<RwLock<DesktopSize>>,
-    suppressed: Arc<AtomicBool>,
+    suppressed: &Arc<AtomicBool>,
     pointer_mapping: Arc<RwLock<PointerMappingState>>,
     egfx: Option<EgfxH264Submitter>,
     stop_rx: pw::channel::Receiver<VideoControl>,
     wake_reader: UnixDatagram,
     wake_flags: Arc<AtomicU8>,
-    ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
+    ready_tx: &std::sync::mpsc::SyncSender<Result<(), String>>,
 ) {
     let mainloop = match pw::main_loop::MainLoopRc::new(None) {
         Ok(ml) => ml,
@@ -305,7 +664,6 @@ fn run_video_capture_loop(
             return;
         }
     };
-
     let context = match pw::context::ContextRc::new(&mainloop, None) {
         Ok(ctx) => ctx,
         Err(e) => {
@@ -313,7 +671,6 @@ fn run_video_capture_loop(
             return;
         }
     };
-
     let core = match context.connect_fd(pipewire_fd, None) {
         Ok(core) => core,
         Err(e) => {
@@ -322,21 +679,14 @@ fn run_video_capture_loop(
         }
     };
 
-    let props = properties! {
-        *pw::keys::MEDIA_TYPE => "Video",
-        *pw::keys::MEDIA_CATEGORY => "Capture",
-        *pw::keys::MEDIA_ROLE => "Screen",
-        *pw::keys::APP_NAME => "ferrdp",
-        *pw::keys::NODE_NAME => "ferrdp-video-capture",
-    };
-
-    let stream = match pw::stream::StreamBox::new(&core, "ferrdp-video-capture", props) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("creating PipeWire video Stream: {e}")));
-            return;
-        }
-    };
+    let stream =
+        match pw::stream::StreamBox::new(&core, "ferrdp-video-capture", video_stream_props()) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("creating PipeWire video Stream: {e}")));
+                return;
+            }
+        };
 
     let started_at = Instant::now();
     let shared = Rc::new(RefCell::new(SharedCaptureState {
@@ -348,7 +698,7 @@ fn run_video_capture_loop(
     let state = VideoListenerState {
         updates_tx: updates_tx.clone(),
         target_size,
-        suppressed: Arc::clone(&suppressed),
+        suppressed: Arc::clone(suppressed),
         pointer_mapping,
         shared: Rc::clone(&shared),
         cursor_cache: CursorCache::new(),
@@ -364,214 +714,8 @@ fn run_video_capture_loop(
         .state_changed(|_, _, old, new| {
             debug!(?old, ?new, "PipeWire video stream state changed");
         })
-        .param_changed(|stream, state, id, param| {
-            if id != libspa::param::ParamType::Format.as_raw() {
-                return;
-            }
-            let Some(param) = param else {
-                return;
-            };
-            let mut info = VideoInfoRaw::new();
-            if info.parse(param).is_err() {
-                return;
-            }
-            let Some(pixfmt) = spa_video_to_pixel_format(info.format()) else {
-                warn!(format = ?info.format(), "Unsupported PipeWire video pixel format");
-                return;
-            };
-            let rect = info.size();
-            let width = u16::try_from(rect.width).unwrap_or(0);
-            let height = u16::try_from(rect.height).unwrap_or(0);
-            if width == 0 || height == 0 {
-                return;
-            }
-            state.width = width;
-            state.height = height;
-            state.pixel_format = pixfmt;
-
-            if let Ok(meta_bytes) = pw_cursor::build_cursor_meta_param()
-                && let Some(meta_pod) = Pod::from_bytes(&meta_bytes)
-            {
-                let mut meta_params = [meta_pod];
-                if let Err(err) = stream.update_params(&mut meta_params) {
-                    warn!(error = %err, "Failed requesting SPA_META_Cursor metadata on PipeWire stream");
-                }
-            }
-
-            let desktop = state
-                .target_size
-                .read()
-                .map(|s| *s)
-                .unwrap_or(DesktopSize { width, height });
-            let vp = compute_letterbox_rect(
-                usize::from(width),
-                usize::from(height),
-                usize::from(desktop.width),
-                usize::from(desktop.height),
-            );
-            if let Ok(mut map) = state.pointer_mapping.write() {
-                map.stream_width = u32::from(desktop.width);
-                map.stream_height = u32::from(desktop.height);
-                map.viewport_x = vp.x as u32;
-                map.viewport_y = vp.y as u32;
-                map.viewport_width = vp.width as u32;
-                map.viewport_height = vp.height as u32;
-            }
-
-            info!(
-                src_width = width,
-                src_height = height,
-                dst_width = desktop.width,
-                dst_height = desktop.height,
-                viewport_x = vp.x,
-                viewport_y = vp.y,
-                viewport_w = vp.width,
-                viewport_h = vp.height,
-                format = ?pixfmt,
-                "PipeWire video stream negotiated"
-            );
-        })
-        .process(|stream, state| {
-            pw_cursor::with_dequeued_buffer(stream, |video_data, cursor_update| {
-                if let Some(cursor_upd) = cursor_update {
-                    for display_upd in state.cursor_cache.process(cursor_upd) {
-                        let _ = state.updates_tx.try_send(display_upd);
-                    }
-                }
-
-                if state.suppressed.load(Ordering::Relaxed)
-                    || state.width == 0
-                    || state.height == 0
-                {
-                    return;
-                }
-
-                let Some(video) = video_data else {
-                    return;
-                };
-                let stride = if video.stride > 0 {
-                    video.stride
-                } else {
-                    usize::from(state.width) * 4
-                };
-                let required = stride.saturating_mul(usize::from(state.height));
-                if video.bytes.len() < required {
-                    return;
-                }
-
-                let target = state.target_size.read().map(|s| *s).unwrap_or(DesktopSize {
-                    width: state.width,
-                    height: state.height,
-                });
-                let dst_w = if target.width > 0 {
-                    target.width
-                } else {
-                    state.width
-                };
-                let dst_h = if target.height > 0 {
-                    target.height
-                } else {
-                    state.height
-                };
-
-                let Some(width) = NonZeroU16::new(dst_w) else {
-                    return;
-                };
-                let Some(height) = NonZeroU16::new(dst_h) else {
-                    return;
-                };
-
-                let src_slice = &video.bytes[..required];
-                let (out_slice, out_stride): (&[u8], usize) =
-                    if dst_w == state.width && dst_h == state.height {
-                        if let Ok(mut map) = state.pointer_mapping.write()
-                            && (map.viewport_width != u32::from(dst_w)
-                                || map.viewport_height != u32::from(dst_h)
-                                || map.viewport_x != 0
-                                || map.viewport_y != 0)
-                        {
-                            map.stream_width = u32::from(dst_w);
-                            map.stream_height = u32::from(dst_h);
-                            map.viewport_x = 0;
-                            map.viewport_y = 0;
-                            map.viewport_width = u32::from(dst_w);
-                            map.viewport_height = u32::from(dst_h);
-                        }
-                        (src_slice, stride)
-                    } else {
-                        let vp = scale_rgba_letterbox(
-                            src_slice,
-                            usize::from(state.width),
-                            usize::from(state.height),
-                            stride,
-                            usize::from(dst_w),
-                            usize::from(dst_h),
-                            &mut state.scaled_buf,
-                        );
-                        if let Ok(mut map) = state.pointer_mapping.write()
-                            && (map.viewport_x != vp.x as u32
-                                || map.viewport_y != vp.y as u32
-                                || map.viewport_width != vp.width as u32
-                                || map.viewport_height != vp.height as u32)
-                        {
-                            map.stream_width = u32::from(dst_w);
-                            map.stream_height = u32::from(dst_h);
-                            map.viewport_x = vp.x as u32;
-                            map.viewport_y = vp.y as u32;
-                            map.viewport_width = vp.width as u32;
-                            map.viewport_height = vp.height as u32;
-                        }
-                        (&state.scaled_buf, usize::from(dst_w) * 4)
-                    };
-
-                let Some(nz_stride) = NonZeroUsize::new(out_stride) else {
-                    return;
-                };
-
-                let mut shared = state.shared.borrow_mut();
-                shared.last_frame = Some(CachedFrame {
-                    width: dst_w,
-                    height: dst_h,
-                    pixel_format: state.pixel_format,
-                    stride: out_stride,
-                    data: out_slice.to_vec(),
-                });
-
-                let ts_ms = (state.started_at.elapsed().as_millis() & 0xFFFF_FFFF) as u32;
-                if let Some(egfx) = shared.egfx.as_mut() {
-                    match egfx.submit_frame(
-                        dst_w,
-                        dst_h,
-                        state.pixel_format,
-                        out_slice,
-                        out_stride,
-                        ts_ms,
-                    ) {
-                        SubmitOutcome::Sent => {
-                            shared.pending_egfx_frame = false;
-                            return;
-                        }
-                        SubmitOutcome::Deferred => {
-                            shared.pending_egfx_frame = true;
-                            return;
-                        }
-                        SubmitOutcome::FallbackToBitmap => {
-                            shared.pending_egfx_frame = false;
-                        }
-                    }
-                }
-                drop(shared);
-
-                send_bitmap_update(
-                    &state.updates_tx,
-                    width.get(),
-                    height.get(),
-                    state.pixel_format,
-                    nz_stride.get(),
-                    out_slice,
-                );
-            });
-        })
+        .param_changed(handle_param_changed)
+        .process(handle_process_buffer)
         .register()
     {
         Ok(l) => l,
@@ -581,26 +725,8 @@ fn run_video_capture_loop(
         }
     };
 
-    let pod_bytes = match build_video_format_pod() {
-        Ok(b) => b,
-        Err(err) => {
-            let _ = ready_tx.send(Err(err));
-            return;
-        }
-    };
-    let Some(pod) = Pod::from_bytes(&pod_bytes) else {
-        let _ = ready_tx.send(Err("invalid PipeWire video format pod".to_string()));
-        return;
-    };
-
-    let mut params = [pod];
-    if let Err(e) = stream.connect(
-        libspa::utils::Direction::Input,
-        Some(node_id),
-        pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
-        &mut params,
-    ) {
-        let _ = ready_tx.send(Err(format!("connecting PipeWire video stream: {e}")));
+    if let Err(err) = connect_video_stream(&stream, node_id) {
+        let _ = ready_tx.send(Err(err));
         return;
     }
 
@@ -615,58 +741,19 @@ fn run_video_capture_loop(
     });
 
     let wake_shared = Rc::clone(&shared);
-    let wake_suppressed = Arc::clone(&suppressed);
+    let wake_suppressed = Arc::clone(suppressed);
     let wake_updates_tx = updates_tx;
     let _wake_source = mainloop
         .loop_()
         .add_io(wake_reader, IoFlags::IN, move |reader| {
-            let mut buf = [0u8; 64];
-            while reader.recv(&mut buf).is_ok() {}
-            let flags = wake_flags.swap(0, Ordering::AcqRel);
-            if flags == 0 || wake_suppressed.load(Ordering::Relaxed) {
-                return;
-            }
-            let mut state = wake_shared.borrow_mut();
-            let should_flush =
-                (flags & WAKE_READY) != 0 || ((flags & WAKE_ACK) != 0 && state.pending_egfx_frame);
-            if !should_flush {
-                return;
-            }
-            let Some(frame) = state.last_frame.as_ref() else {
-                return;
-            };
-            let width = frame.width;
-            let height = frame.height;
-            let pixel_format = frame.pixel_format;
-            let stride = frame.stride;
-            let data = frame.data.clone();
-            let ts_ms = (started_at.elapsed().as_millis() & 0xFFFF_FFFF) as u32;
-
-            let outcome = state
-                .egfx
-                .as_mut()
-                .map(|egfx| egfx.submit_frame(width, height, pixel_format, &data, stride, ts_ms));
-            match outcome {
-                Some(SubmitOutcome::Sent) => {
-                    state.pending_egfx_frame = false;
-                }
-                Some(SubmitOutcome::Deferred) => {
-                    state.pending_egfx_frame = true;
-                }
-                Some(SubmitOutcome::FallbackToBitmap) => {
-                    state.pending_egfx_frame = false;
-                    drop(state);
-                    send_bitmap_update(
-                        &wake_updates_tx,
-                        width,
-                        height,
-                        pixel_format,
-                        stride,
-                        &data,
-                    );
-                }
-                None => {}
-            }
+            handle_egfx_wake(
+                reader,
+                &wake_flags,
+                &wake_suppressed,
+                &wake_shared,
+                &wake_updates_tx,
+                started_at,
+            );
         });
 
     let _ = ready_tx.send(Ok(()));
@@ -680,9 +767,13 @@ fn run_video_capture_loop(
 /// Centered aspect-preserving content rectangle inside the client desktop viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewportRect {
+    /// Left offset in pixels inside the destination desktop.
     pub x: usize,
+    /// Top offset in pixels inside the destination desktop.
     pub y: usize,
+    /// Active content width in pixels.
     pub width: usize,
+    /// Active content height in pixels.
     pub height: usize,
 }
 
@@ -703,22 +794,37 @@ pub fn compute_letterbox_rect(
         };
     }
 
-    let lhs = (src_w as u64).saturating_mul(dst_h as u64);
-    let rhs = (dst_w as u64).saturating_mul(src_h as u64);
+    let src_width = u64::try_from(src_w).unwrap_or(u64::MAX);
+    let src_height = u64::try_from(src_h).unwrap_or(u64::MAX);
+    let dst_width = u64::try_from(dst_w).unwrap_or(u64::MAX);
+    let dst_height = u64::try_from(dst_h).unwrap_or(u64::MAX);
+
+    let lhs = src_width.saturating_mul(dst_height);
+    let rhs = dst_width.saturating_mul(src_height);
 
     let (fit_w, fit_h) = if lhs >= rhs {
         // Source is wider than (or equal to) destination: fit width, top/bottom letterbox.
-        let h = (((dst_w as u64).saturating_mul(src_h as u64)) / (src_w as u64)).max(1) as usize;
+        let scaled_h = dst_width
+            .saturating_mul(src_height)
+            .checked_div(src_width)
+            .unwrap_or(1)
+            .max(1);
+        let h = usize::try_from(scaled_h).unwrap_or(dst_h);
         (dst_w, h.min(dst_h))
     } else {
         // Source is taller than destination: fit height, left/right pillarbox.
-        let w = (((dst_h as u64).saturating_mul(src_w as u64)) / (src_h as u64)).max(1) as usize;
+        let scaled_w = dst_height
+            .saturating_mul(src_width)
+            .checked_div(src_height)
+            .unwrap_or(1)
+            .max(1);
+        let w = usize::try_from(scaled_w).unwrap_or(dst_w);
         (w.min(dst_w), dst_h)
     };
 
     ViewportRect {
-        x: (dst_w - fit_w) / 2,
-        y: (dst_h - fit_h) / 2,
+        x: dst_w.saturating_sub(fit_w) / 2,
+        y: dst_h.saturating_sub(fit_h) / 2,
         width: fit_w,
         height: fit_h,
     }
@@ -735,29 +841,38 @@ pub fn scale_rgba_letterbox(
     dst_h: usize,
     dst: &mut Vec<u8>,
 ) -> ViewportRect {
-    let dst_stride = dst_w * 4;
-    dst.resize(dst_stride * dst_h, 0);
+    let dst_stride = dst_w.saturating_mul(4);
+    dst.resize(dst_stride.saturating_mul(dst_h), 0);
     // Fill opaque black bars (B=0, G=0, R=0, A=255).
     for px in dst.as_chunks_mut::<4>().0 {
         *px = [0, 0, 0, 255];
     }
 
     let vp = compute_letterbox_rect(src_w, src_h, dst_w, dst_h);
-    if src_w == 0 || src_h == 0 || vp.width == 0 || vp.height == 0 {
+    if src_w == 0 || src_h == 0 || vp.width == 0 || vp.height == 0 || dst_stride == 0 {
         return vp;
     }
 
-    for wy in 0..vp.height {
-        let src_y = (wy * src_h) / vp.height;
-        let src_row_offset = src_y * src_stride;
-        let dst_y = vp.y + wy;
-        let dst_row = &mut dst[dst_y * dst_stride..(dst_y + 1) * dst_stride];
-        for wx in 0..vp.width {
-            let src_x = (wx * src_w) / vp.width;
-            let src_px = src_row_offset + src_x * 4;
-            let dst_px = (vp.x + wx) * 4;
-            if src_px + 4 <= src.len() {
-                dst_row[dst_px..dst_px + 4].copy_from_slice(&src[src_px..src_px + 4]);
+    for (wy, dst_row) in dst
+        .chunks_exact_mut(dst_stride)
+        .skip(vp.y)
+        .take(vp.height)
+        .enumerate()
+    {
+        let src_y = wy.saturating_mul(src_h).checked_div(vp.height).unwrap_or(0);
+        let src_row_offset = src_y.saturating_mul(src_stride);
+        for (wx, out_px) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .skip(vp.x)
+            .take(vp.width)
+            .enumerate()
+        {
+            let src_x = wx.saturating_mul(src_w).checked_div(vp.width).unwrap_or(0);
+            let src_offset = src_row_offset.saturating_add(src_x.saturating_mul(4));
+            if let Some(in_px) = src.get(src_offset..src_offset.saturating_add(4)) {
+                out_px.copy_from_slice(in_px);
             }
         }
     }

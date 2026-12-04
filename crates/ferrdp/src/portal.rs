@@ -15,20 +15,27 @@ use tracing::{debug, info, warn};
 use crate::cli::OperationMode;
 use crate::config::{ResolvedConfig, load_restore_token, save_restore_token};
 
-/// Live XDG RemoteDesktop + ScreenCast portal session holding the PipeWire
+/// Live XDG `RemoteDesktop` + `ScreenCast` portal session holding the `PipeWire`
 /// remote descriptor, stream metadata, and EIS socket descriptor.
 pub struct ActivePortalSession {
+    /// File descriptor for connecting to the portal's `PipeWire` remote.
     pub pipewire_fd: OwnedFd,
+    /// `PipeWire` stream node identifier for video capture.
     pub node_id: u32,
+    /// Initial reported video stream width in pixels.
     pub initial_width: u16,
+    /// Initial reported video stream height in pixels.
     pub initial_height: u16,
+    /// Optional compositor output mapping ID used to match EIS pointer regions.
     pub mapping_id: Option<String>,
+    /// Optional EIS Unix socket file descriptor for remote input injection.
     pub eis_fd: Option<OwnedFd>,
+    /// Active D-Bus portal session closed explicitly on disconnect.
     session: Session<RemoteDesktop>,
 }
 
 impl ActivePortalSession {
-    /// Explicitly closes the XDG RemoteDesktop portal session over D-Bus so the
+    /// Explicitly closes the XDG `RemoteDesktop` portal session over D-Bus so the
     /// compositor releases the screencast/EIS resources cleanly before the next client.
     pub async fn close(self) {
         if let Err(err) = self.session.close().await {
@@ -37,21 +44,13 @@ impl ActivePortalSession {
     }
 }
 
-/// Opens an XDG Desktop Portal RemoteDesktop + ScreenCast session matching the
-/// behavior of C++ KRdp's `PortalSession`.
-pub async fn start_portal_session(config: &ResolvedConfig) -> Result<ActivePortalSession> {
-    let remote = RemoteDesktop::new()
-        .await
-        .context("connecting to org.freedesktop.portal.RemoteDesktop")?;
-    let screencast = Screencast::new()
-        .await
-        .context("connecting to org.freedesktop.portal.ScreenCast")?;
-
-    let session = remote
-        .create_session(CreateSessionOptions::default())
-        .await
-        .context("creating RemoteDesktop portal session")?;
-
+/// Selects input devices and screencast sources on a newly created portal session.
+async fn configure_portal_session(
+    remote: &RemoteDesktop,
+    screencast: &Screencast,
+    session: &Session<RemoteDesktop>,
+    config: &ResolvedConfig,
+) -> Result<()> {
     let restore_token = load_restore_token();
     let devices = DeviceType::KEYBOARD | DeviceType::POINTER | DeviceType::TOUCHSCREEN;
     let device_opts = SelectDevicesOptions::default()
@@ -60,7 +59,7 @@ pub async fn start_portal_session(config: &ResolvedConfig) -> Result<ActivePorta
         .set_restore_token(restore_token.as_deref());
 
     remote
-        .select_devices(&session, device_opts)
+        .select_devices(session, device_opts)
         .await
         .context("selecting RemoteDesktop devices")?
         .response()
@@ -71,7 +70,6 @@ pub async fn start_portal_session(config: &ResolvedConfig) -> Result<ActivePorta
             config.mode,
             OperationMode::RemoteAccess | OperationMode::AdditionalDisplay
         );
-
     let source_types = if want_virtual {
         SourceType::VIRTUAL
     } else {
@@ -86,11 +84,31 @@ pub async fn start_portal_session(config: &ResolvedConfig) -> Result<ActivePorta
         .set_cursor_mode(CursorMode::METADATA);
 
     screencast
-        .select_sources(&session, source_opts)
+        .select_sources(session, source_opts)
         .await
         .context("selecting ScreenCast sources")?
         .response()
         .context("ScreenCast SelectSources response")?;
+
+    Ok(())
+}
+
+/// Opens an XDG Desktop Portal `RemoteDesktop` + `ScreenCast` session matching the
+/// behavior of C++ `KRdp`'s `PortalSession`.
+pub async fn start_portal_session(config: &ResolvedConfig) -> Result<ActivePortalSession> {
+    let remote = RemoteDesktop::new()
+        .await
+        .context("connecting to org.freedesktop.portal.RemoteDesktop")?;
+    let screencast = Screencast::new()
+        .await
+        .context("connecting to org.freedesktop.portal.ScreenCast")?;
+
+    let session = remote
+        .create_session(CreateSessionOptions::default())
+        .await
+        .context("creating RemoteDesktop portal session")?;
+
+    configure_portal_session(&remote, &screencast, &session, config).await?;
 
     let started = remote
         .start(&session, None, StartOptions::default())
@@ -106,33 +124,30 @@ pub async fn start_portal_session(config: &ResolvedConfig) -> Result<ActivePorta
     }
 
     let streams = started.streams();
-    if streams.is_empty() {
-        bail!("XDG ScreenCast portal returned no video streams");
-    }
-
     let chosen_index = config
         .monitor_index
         .and_then(|idx| usize::try_from(idx).ok())
         .filter(|&idx| idx < streams.len())
         .unwrap_or(0);
-    let stream = &streams[chosen_index];
+    let Some(stream) = streams.get(chosen_index).or_else(|| streams.first()) else {
+        bail!("XDG ScreenCast portal returned no video streams");
+    };
 
     let node_id = stream.pipe_wire_node_id();
-    let (initial_width, initial_height) = stream
-        .size()
-        .map(|(w, h)| {
+    let (initial_width, initial_height) = stream.size().map_or_else(
+        || {
+            config
+                .virtual_monitor
+                .as_ref()
+                .map_or((1920, 1080), |vm| (vm.width, vm.height))
+        },
+        |(w, h)| {
             (
                 u16::try_from(w.max(1)).unwrap_or(1920),
                 u16::try_from(h.max(1)).unwrap_or(1080),
             )
-        })
-        .unwrap_or_else(|| {
-            config
-                .virtual_monitor
-                .as_ref()
-                .map(|vm| (vm.width, vm.height))
-                .unwrap_or((1920, 1080))
-        });
+        },
+    );
     let mapping_id = stream.mapping_id().map(ToOwned::to_owned);
 
     let pipewire_fd = screencast

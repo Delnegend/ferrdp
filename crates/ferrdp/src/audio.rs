@@ -16,6 +16,7 @@ use pw::properties::properties;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+/// Ensures `pipewire::init()` is called once per process for audio capture.
 static PW_INIT: Once = Once::new();
 
 /// Default audio packet duration sent over `rdpsnd` (20 ms = 960 frames at 48 kHz).
@@ -24,22 +25,33 @@ pub const DEFAULT_PACKET_MS: u32 = 20;
 /// Number of consecutive silent packets to emit before gating idle silence (~240 ms tail).
 const SILENCE_TAIL_PACKETS: u32 = 12;
 
+/// Negotiated uncompressed PCM audio format parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PcmConfig {
+    /// Sample rate in Hz (e.g. `48_000`).
     pub sample_rate: u32,
+    /// Number of interleaved audio channels (`1` or `2`).
     pub channels: u16,
+    /// Sample width in bits (currently `16`).
     pub bits_per_sample: u16,
 }
 
 impl PcmConfig {
-    pub const fn bytes_per_frame(self) -> usize {
-        (self.channels as usize) * ((self.bits_per_sample as usize) / 8)
+    /// Returns the number of bytes in one multi-channel PCM frame.
+    pub fn bytes_per_frame(self) -> usize {
+        usize::from(self.channels).saturating_mul(usize::from(self.bits_per_sample / 8))
     }
 
-    pub const fn frames_for_ms(self, duration_ms: u32) -> usize {
-        ((self.sample_rate as u64 * duration_ms as u64) / 1000) as usize
+    /// Returns the number of PCM frames spanning `duration_ms` milliseconds.
+    pub fn frames_for_ms(self, duration_ms: u32) -> usize {
+        let frames = u64::from(self.sample_rate)
+            .saturating_mul(u64::from(duration_ms))
+            .checked_div(1000)
+            .unwrap_or(0);
+        usize::try_from(frames).unwrap_or(usize::MAX)
     }
 
+    /// Returns `true` when this PCM configuration is supported by the `PipeWire` capture pipeline.
     pub const fn is_valid(self) -> bool {
         self.bits_per_sample == 16
             && (self.channels == 1 || self.channels == 2)
@@ -50,51 +62,71 @@ impl PcmConfig {
     }
 }
 
-/// Accumulates arbitrary-sized PipeWire PCM chunks into steady fixed-duration
+/// Accumulates arbitrary-sized `PipeWire` PCM chunks into steady fixed-duration
 /// packets with monotonic timestamps and idle silence gating.
 pub struct PcmChunker {
+    /// Active PCM sample rate, channels, and bit depth.
     config: PcmConfig,
+    /// Number of PCM frames per emitted `rdpsnd` wave packet.
     packet_frames: usize,
+    /// Number of bytes per emitted `rdpsnd` wave packet.
     packet_bytes: usize,
+    /// Buffered leftover PCM bytes awaiting a full packet boundary.
     pending: Vec<u8>,
+    /// Cumulative PCM frames emitted or gated for timestamp calculation.
     total_frames_processed: u64,
+    /// Count of consecutive all-zero packets seen since the last non-silent packet.
     consecutive_silent_packets: u32,
 }
 
 impl PcmChunker {
+    /// Creates a new [`PcmChunker`] targeting `packet_ms` milliseconds per packet.
     pub fn new(config: PcmConfig, packet_ms: u32) -> Self {
         let packet_frames = config.frames_for_ms(packet_ms).max(1);
-        let packet_bytes = packet_frames * config.bytes_per_frame();
+        let packet_bytes = packet_frames.saturating_mul(config.bytes_per_frame());
         Self {
             config,
             packet_frames,
             packet_bytes,
-            pending: Vec::with_capacity(packet_bytes * 2),
+            pending: Vec::with_capacity(packet_bytes.saturating_mul(2)),
             total_frames_processed: 0,
             consecutive_silent_packets: SILENCE_TAIL_PACKETS,
         }
     }
 
+    /// Appends raw PCM bytes and invokes `emit` for each complete non-gated packet.
     pub fn push_bytes(&mut self, bytes: &[u8], mut emit: impl FnMut(&[u8], u32)) {
         if bytes.is_empty() || self.packet_bytes == 0 {
             return;
         }
 
         let frame_bytes = self.config.bytes_per_frame();
-        let aligned_len = bytes.len() - (bytes.len() % frame_bytes);
-        self.pending.extend_from_slice(&bytes[..aligned_len]);
+        if frame_bytes == 0 {
+            return;
+        }
+        let aligned_len = bytes
+            .len()
+            .saturating_sub(bytes.len().checked_rem(frame_bytes).unwrap_or(0));
+        let Some(aligned) = bytes.get(..aligned_len) else {
+            return;
+        };
+        self.pending.extend_from_slice(aligned);
 
-        let mut consumed = 0;
-        while self.pending.len() - consumed >= self.packet_bytes {
-            let chunk = &self.pending[consumed..consumed + self.packet_bytes];
+        let mut consumed = 0usize;
+        while self.pending.len().saturating_sub(consumed) >= self.packet_bytes {
+            let chunk_end = consumed.saturating_add(self.packet_bytes);
+            let Some(chunk) = self.pending.get(consumed..chunk_end) else {
+                break;
+            };
             let timestamp_ms = self.current_timestamp_ms();
             self.total_frames_processed = self
                 .total_frames_processed
-                .saturating_add(self.packet_frames as u64);
+                .saturating_add(u64::try_from(self.packet_frames).unwrap_or(u64::MAX));
 
             if chunk.iter().all(|&b| b == 0) {
                 if self.consecutive_silent_packets < SILENCE_TAIL_PACKETS {
-                    self.consecutive_silent_packets += 1;
+                    self.consecutive_silent_packets =
+                        self.consecutive_silent_packets.saturating_add(1);
                     emit(chunk, timestamp_ms);
                 }
             } else {
@@ -102,7 +134,7 @@ impl PcmChunker {
                 emit(chunk, timestamp_ms);
             }
 
-            consumed += self.packet_bytes;
+            consumed = chunk_end;
         }
 
         if consumed > 0 {
@@ -110,12 +142,18 @@ impl PcmChunker {
         }
     }
 
+    /// Computes the wrapping 32-bit `rdpsnd` timestamp in milliseconds for the next packet.
     fn current_timestamp_ms(&self) -> u32 {
-        let ms = (self.total_frames_processed * 1000) / u64::from(self.config.sample_rate);
-        (ms & 0xFFFF_FFFF) as u32
+        let ms = self
+            .total_frames_processed
+            .saturating_mul(1000)
+            .checked_div(u64::from(self.config.sample_rate))
+            .unwrap_or(0);
+        u32::try_from(ms & 0xFFFF_FFFF).unwrap_or(0)
     }
 }
 
+/// Error returned when `PipeWire` audio capture initialization fails.
 #[derive(Debug)]
 struct AudioInitError(String);
 
@@ -127,21 +165,28 @@ impl fmt::Display for AudioInitError {
 
 impl std::error::Error for AudioInitError {}
 
+/// Control command sent to the `PipeWire` audio capture mainloop thread.
 enum ControlMessage {
+    /// Terminate the `PipeWire` audio mainloop cleanly.
     Stop,
 }
 
+/// Active `PipeWire` audio capture thread and stop signal channel.
 struct RunningCapture {
+    /// Channel sending [`ControlMessage::Stop`] to quit the `PipeWire` mainloop.
     stop_tx: pw::channel::Sender<ControlMessage>,
+    /// Join handle for the audio capture worker thread.
     thread: JoinHandle<()>,
 }
 
 /// Factory wired into `ironrdp_server::RdpServer::builder().with_sound_factory(...)`.
 pub struct PipeWireSoundFactory {
+    /// Shared server event sender populated by `ironrdp-server`.
     sender: Arc<Mutex<Option<mpsc::UnboundedSender<ServerEvent>>>>,
 }
 
 impl PipeWireSoundFactory {
+    /// Creates a new `PipeWire` audio server factory.
     pub fn new() -> Self {
         Self {
             sender: Arc::new(Mutex::new(None)),
@@ -164,9 +209,13 @@ impl SoundServerFactory for PipeWireSoundFactory {
     }
 }
 
+/// `ironrdp-rdpsnd` server handler capturing desktop audio from `PipeWire`.
 pub struct PipeWireSoundHandler {
+    /// Advertised uncompressed PCM formats ordered by preference.
     formats: Vec<AudioFormat>,
+    /// Server event channel used to emit `RdpsndServerMessage::Wave` packets.
     sender: Option<mpsc::UnboundedSender<ServerEvent>>,
+    /// Active `PipeWire` capture thread when streaming has started.
     running: Option<RunningCapture>,
 }
 
@@ -174,12 +223,14 @@ impl fmt::Debug for PipeWireSoundHandler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PipeWireSoundHandler")
             .field("formats", &self.formats.len())
+            .field("sender", &self.sender.is_some())
             .field("running", &self.running.is_some())
             .finish()
     }
 }
 
 impl PipeWireSoundHandler {
+    /// Creates a new `rdpsnd` handler advertising standard 16-bit PCM formats.
     fn new(sender: Option<mpsc::UnboundedSender<ServerEvent>>) -> Self {
         Self {
             formats: vec![
@@ -194,13 +245,14 @@ impl PipeWireSoundHandler {
     }
 }
 
+/// Builds an `ironrdp_rdpsnd::pdu::AudioFormat` descriptor for linear PCM.
 fn pcm_audio_format(channels: u16, sample_rate: u32, bits_per_sample: u16) -> AudioFormat {
-    let block_align = channels * (bits_per_sample / 8);
+    let block_align = channels.saturating_mul(bits_per_sample / 8);
     AudioFormat {
         format: WaveFormat::PCM,
         n_channels: channels,
         n_samples_per_sec: sample_rate,
-        n_avg_bytes_per_sec: sample_rate * u32::from(block_align),
+        n_avg_bytes_per_sec: sample_rate.saturating_mul(u32::from(block_align)),
         n_block_align: block_align,
         bits_per_sample,
         data: None,
@@ -249,12 +301,12 @@ impl RdpsndServerHandler for PipeWireSoundHandler {
         let thread = thread::Builder::new()
             .name("ferrdp_audio_pw".to_string())
             .spawn(move || {
-                run_audio_capture_loop(config, sender, stop_rx, ready_tx);
+                run_audio_capture_loop(config, sender, stop_rx, &ready_tx);
             })
-            .map_err(|e| {
+            .map_err(|e| -> Box<dyn RdpsndError> {
                 Box::new(AudioInitError(format!(
                     "spawning PipeWire audio thread: {e}"
-                ))) as Box<dyn RdpsndError>
+                )))
             })?;
 
         match ready_rx.recv() {
@@ -296,11 +348,15 @@ impl Drop for PipeWireSoundHandler {
     }
 }
 
+/// State stored inside the `PipeWire` audio stream process callback.
 struct ListenerState {
+    /// Fixed-duration packet chunker and silence gate.
     chunker: PcmChunker,
+    /// Server event channel receiving `RdpsndServerMessage::Wave` packets.
     sender: mpsc::UnboundedSender<ServerEvent>,
 }
 
+/// Serializes the negotiated S16LE PCM format pod for `PipeWire` stream connection.
 fn build_audio_format_pod(config: PcmConfig) -> Result<Vec<u8>, String> {
     let mut audio_info = AudioInfoRaw::new();
     audio_info.set_format(SpaAudioFormat::S16LE);
@@ -321,11 +377,52 @@ fn build_audio_format_pod(config: PcmConfig) -> Result<Vec<u8>, String> {
     .map_err(|e| format!("serializing PipeWire audio format pod: {e:?}"))
 }
 
+/// Handles a single `PipeWire` audio process callback, pushing aligned PCM slices into `state`.
+fn process_audio_buffer(stream: &pw::stream::Stream, state: &mut ListenerState) {
+    let Some(mut buffer) = stream.dequeue_buffer() else {
+        return;
+    };
+    let datas = buffer.datas_mut();
+    let Some(data) = datas.first_mut() else {
+        return;
+    };
+    let chunk = data.chunk();
+    let Ok(offset) = usize::try_from(chunk.offset()) else {
+        return;
+    };
+    let Ok(size) = usize::try_from(chunk.size()) else {
+        return;
+    };
+    if size == 0 {
+        return;
+    }
+    let Some(slice) = data.data() else {
+        return;
+    };
+    let end = offset.saturating_add(size).min(slice.len());
+    let Some(pcm) = slice.get(offset..end) else {
+        return;
+    };
+    state.chunker.push_bytes(pcm, |pkt, ts_ms| {
+        if state
+            .sender
+            .send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(
+                pkt.to_vec(),
+                ts_ms,
+            )))
+            .is_err()
+        {
+            warn!("RDP server event channel closed while streaming audio");
+        }
+    });
+}
+
+/// Runs the dedicated `PipeWire` sink-monitor capture loop until [`ControlMessage::Stop`].
 fn run_audio_capture_loop(
     config: PcmConfig,
     sender: mpsc::UnboundedSender<ServerEvent>,
     stop_rx: pw::channel::Receiver<ControlMessage>,
-    ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
+    ready_tx: &std::sync::mpsc::SyncSender<Result<(), String>>,
 ) {
     let mainloop = match pw::main_loop::MainLoopRc::new(None) {
         Ok(ml) => ml,
@@ -334,7 +431,6 @@ fn run_audio_capture_loop(
             return;
         }
     };
-
     let context = match pw::context::ContextRc::new(&mainloop, None) {
         Ok(ctx) => ctx,
         Err(e) => {
@@ -342,7 +438,6 @@ fn run_audio_capture_loop(
             return;
         }
     };
-
     let core = match context.connect(None) {
         Ok(core) => core,
         Err(e) => {
@@ -353,7 +448,6 @@ fn run_audio_capture_loop(
 
     let latency_frames = config.frames_for_ms(DEFAULT_PACKET_MS);
     let latency_prop = format!("{latency_frames}/{}", config.sample_rate);
-
     let props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CATEGORY => "Capture",
@@ -377,43 +471,9 @@ fn run_audio_capture_loop(
         chunker: PcmChunker::new(config, DEFAULT_PACKET_MS),
         sender,
     };
-
     let _listener = match stream
         .add_local_listener_with_user_data(state)
-        .process(|stream, state| {
-            let Some(mut buffer) = stream.dequeue_buffer() else {
-                return;
-            };
-            let datas = buffer.datas_mut();
-            let Some(data) = datas.first_mut() else {
-                return;
-            };
-            let chunk = data.chunk();
-            let offset = chunk.offset() as usize;
-            let size = chunk.size() as usize;
-            if size == 0 {
-                return;
-            }
-            let Some(slice) = data.data() else {
-                return;
-            };
-            let end = offset.saturating_add(size).min(slice.len());
-            if offset >= end {
-                return;
-            }
-            state.chunker.push_bytes(&slice[offset..end], |pkt, ts_ms| {
-                if state
-                    .sender
-                    .send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(
-                        pkt.to_vec(),
-                        ts_ms,
-                    )))
-                    .is_err()
-                {
-                    warn!("RDP server event channel closed while streaming audio");
-                }
-            });
-        })
+        .process(process_audio_buffer)
         .register()
     {
         Ok(l) => l,
@@ -477,9 +537,9 @@ mod tests {
 
         // Initial silence is gated.
         chunker.push_bytes(&vec![0u8; 3840 * 2], |pkt, ts| {
-            emitted.push((pkt.len(), ts))
+            emitted.push((pkt.len(), ts));
         });
-        assert!(emitted.is_empty());
+        assert_eq!(emitted, Vec::<(usize, u32)>::new());
 
         // Non-zero audio emits immediately at its monotonic timestamp.
         chunker.push_bytes(&vec![0x11u8; 3840], |pkt, ts| emitted.push((pkt.len(), ts)));

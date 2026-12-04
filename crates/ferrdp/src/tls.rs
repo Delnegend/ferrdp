@@ -36,6 +36,7 @@ pub fn load_or_generate_tls(
     })
 }
 
+/// Generates and writes a new self-signed TLS certificate and `0600` private key pair.
 fn generate_self_signed_pair(cert_path: &Path, key_path: &Path) -> Result<()> {
     if let Some(parent) = cert_path.parent()
         && !parent.as_os_str().is_empty()
@@ -80,8 +81,8 @@ mod tests {
         let key = dir.path().join("server.key");
 
         let identity = load_or_generate_tls(&cert, &key, true).unwrap();
-        assert!(!identity.certs.is_empty());
-        assert!(!identity.pub_key.is_empty());
+        assert_ne!(identity.certs.len(), 0);
+        assert_ne!(identity.pub_key.len(), 0);
         assert!(identity.make_acceptor().is_ok());
 
         // Subsequent load reuses the generated files.

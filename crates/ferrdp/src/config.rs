@@ -12,16 +12,27 @@ use crate::cli::{CliArgs, OperationMode, VirtualMonitorSpec};
 
 /// Settings parsed from `ferrdprc` or KDE's `krdpserverrc` (`[General]` group).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ServerRcConfig {
+    /// TCP port to listen on (defaults to `3389`).
     pub listen_port: u16,
+    /// Automatically generate a self-signed TLS key pair when missing.
     pub autogenerate_certificates: bool,
+    /// Optional explicit path to the server TLS certificate file.
     pub certificate: Option<PathBuf>,
+    /// Optional explicit path to the server TLS private key file.
     pub certificate_key: Option<PathBuf>,
+    /// Video encoding quality from `0` to `100`.
     pub quality: u8,
+    /// Whether runtime adaptive quality is enabled.
     pub adaptive_quality: bool,
+    /// Configured RDP usernames whose passwords live in Secret Service.
     pub users: Vec<String>,
+    /// Whether PAM authentication against the system user account is allowed.
     pub system_user_enabled: bool,
+    /// KDE KCM autostart preference (parsed for compatibility).
     pub autostart: bool,
+    /// When `true`, default to `RemoteAccess` mode instead of `SharedAccess`.
     pub exclusive_mode: bool,
 }
 
@@ -44,25 +55,42 @@ impl Default for ServerRcConfig {
 
 /// Fully resolved runtime configuration combining CLI overrides and `ferrdprc`/`krdpserverrc`.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ResolvedConfig {
+    /// Local IP address to bind the RDP TCP listener on.
     pub address: IpAddr,
+    /// TCP port to bind the RDP listener on.
     pub port: u16,
+    /// Resolved path to the TLS certificate PEM file.
     pub certificate: PathBuf,
+    /// Resolved path to the TLS private key PEM file.
     pub certificate_key: PathBuf,
+    /// Whether to auto-generate a self-signed certificate pair if missing.
     pub autogenerate_certificates: bool,
+    /// Video encoding quality (`0..=100`).
     pub quality: u8,
+    /// Whether adaptive encoding quality is enabled.
     pub adaptive_quality: bool,
+    /// Active desktop sharing operation mode.
     pub mode: OperationMode,
+    /// Optional monitor index override for multi-monitor sessions.
     pub monitor_index: Option<i32>,
+    /// Optional virtual monitor geometry override.
     pub virtual_monitor: Option<VirtualMonitorSpec>,
+    /// Optional explicit `(username, password)` credentials passed on the CLI.
     pub cli_credentials: Option<(String, String)>,
+    /// Usernames configured in `ferrdprc` or `krdpserverrc`.
     pub configured_users: Vec<String>,
+    /// Whether system PAM authentication is enabled.
     pub system_user_enabled: bool,
+    /// Whether `PipeWire` `rdpsnd` audio streaming is enabled.
     pub audio_enabled: bool,
+    /// Whether H.264 EGFX video encoding is enabled.
     pub h264_enabled: bool,
 }
 
 impl ResolvedConfig {
+    /// Merges CLI flag overrides with defaults loaded from `ferrdprc`/`krdpserverrc`.
     pub fn from_cli_and_rc(cli: &CliArgs, rc: &ServerRcConfig) -> Result<Self> {
         let mode = match cli.mode.as_deref() {
             Some(raw) => OperationMode::parse(raw).map_err(anyhow::Error::msg)?,
@@ -107,11 +135,7 @@ impl ResolvedConfig {
         let adaptive_quality = (cli.adaptive_quality || rc.adaptive_quality) && !cli.static_quality;
         let h264_disabled_env = ["FERRDP_DISABLE_H264", "KRDP_DISABLE_H264"]
             .iter()
-            .any(|name| {
-                env::var(name)
-                    .ok()
-                    .is_some_and(|v| !v.is_empty() && v != "0")
-            });
+            .any(|name| env::var(name).is_ok_and(|v| !v.is_empty() && v != "0"));
 
         Ok(Self {
             address: cli.address.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
@@ -132,44 +156,51 @@ impl ResolvedConfig {
         })
     }
 
-    pub fn has_any_auth_source(&self) -> bool {
+    /// Returns `true` when at least one authentication mechanism is configured.
+    pub const fn has_any_auth_source(&self) -> bool {
         self.cli_credentials.is_some()
             || !self.configured_users.is_empty()
             || self.system_user_enabled
     }
 }
 
+/// Returns the user's XDG configuration directory (`$XDG_CONFIG_HOME` or `~/.config`).
 pub fn config_dir() -> PathBuf {
     if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
         return PathBuf::from(xdg);
     }
-    env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".config"))
-        .unwrap_or_else(|_| PathBuf::from(".config"))
+    env::var("HOME").map_or_else(
+        |_| PathBuf::from(".config"),
+        |h| PathBuf::from(h).join(".config"),
+    )
 }
 
+/// Returns the user's XDG state directory (`$XDG_STATE_HOME` or `~/.local/state`).
 pub fn state_dir() -> PathBuf {
     if let Ok(xdg) = env::var("XDG_STATE_HOME")
         && !xdg.is_empty()
     {
         return PathBuf::from(xdg);
     }
-    env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".local/state"))
-        .unwrap_or_else(|_| PathBuf::from(".local/state"))
+    env::var("HOME").map_or_else(
+        |_| PathBuf::from(".local/state"),
+        |h| PathBuf::from(h).join(".local/state"),
+    )
 }
 
+/// Returns the user's XDG data directory (`$XDG_DATA_HOME` or `~/.local/share`).
 fn xdg_data_root() -> PathBuf {
     if let Ok(xdg) = env::var("XDG_DATA_HOME")
         && !xdg.is_empty()
     {
         return PathBuf::from(xdg);
     }
-    env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".local/share"))
-        .unwrap_or_else(|_| PathBuf::from(".local/share"))
+    env::var("HOME").map_or_else(
+        |_| PathBuf::from(".local/share"),
+        |h| PathBuf::from(h).join(".local/share"),
+    )
 }
 
 /// Resolves default TLS certificate/key paths, preferring `ferrdp/` while reusing
@@ -201,7 +232,7 @@ pub fn load_server_rc() -> ServerRcConfig {
     ServerRcConfig::default()
 }
 
-/// Parses KConfig INI syntax for `ferrdprc` / KDE `krdpserverrc`.
+/// Parses `KConfig` INI syntax for `ferrdprc` / KDE `krdpserverrc`.
 pub fn parse_server_rc(content: &str) -> ServerRcConfig {
     let groups = parse_kconfig_groups(content);
     let Some(general) = groups.get("General") else {
@@ -248,7 +279,7 @@ pub fn parse_server_rc(content: &str) -> ServerRcConfig {
     cfg
 }
 
-/// Reads the persisted XDG RemoteDesktop portal restore token from `ferrdp-staterc`
+/// Reads the persisted XDG `RemoteDesktop` portal restore token from `ferrdp-staterc`
 /// (with fallback to KDE's `krdp-serverstaterc` and legacy `krdp-serverrc`).
 pub fn load_restore_token() -> Option<String> {
     let state = state_dir();
@@ -264,6 +295,7 @@ pub fn load_restore_token() -> Option<String> {
     None
 }
 
+/// Persists an XDG `RemoteDesktop` portal restore token to `$XDG_STATE_HOME/ferrdp-staterc`.
 pub fn save_restore_token(token: &str) -> Result<()> {
     let dir = state_dir();
     fs::create_dir_all(&dir).with_context(|| format!("creating state dir {}", dir.display()))?;
@@ -272,6 +304,7 @@ pub fn save_restore_token(token: &str) -> Result<()> {
     fs::write(&path, content).with_context(|| format!("writing {}", path.display()))
 }
 
+/// Reads `restorationToken` from the `[General]` section of a `KConfig` file if present.
 fn read_restore_token_from(path: &Path) -> Option<String> {
     let content = fs::read_to_string(path).ok()?;
     let groups = parse_kconfig_groups(&content);
@@ -282,6 +315,7 @@ fn read_restore_token_from(path: &Path) -> Option<String> {
         .cloned()
 }
 
+/// Parses INI-style `[Group]` sections and `key=value` entries.
 fn parse_kconfig_groups(content: &str) -> BTreeMap<String, BTreeMap<String, String>> {
     let mut groups: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut current_group = String::new();
@@ -291,8 +325,8 @@ fn parse_kconfig_groups(content: &str) -> BTreeMap<String, BTreeMap<String, Stri
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            current_group = line[1..line.len() - 1].trim().to_string();
+        if let Some(group) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            current_group = group.trim().to_string();
             continue;
         }
         if let Some((key, value)) = line.split_once('=') {
@@ -306,6 +340,7 @@ fn parse_kconfig_groups(content: &str) -> BTreeMap<String, BTreeMap<String, Stri
     groups
 }
 
+/// Parses a `KConfig` boolean literal (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`).
 fn parse_bool(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
@@ -314,6 +349,7 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
+/// Parses a `KConfig` comma-separated string list supporting `\,` escapes.
 fn parse_kconfig_string_list(raw: &str) -> Vec<String> {
     let mut items = Vec::new();
     let mut current = String::new();
@@ -342,6 +378,7 @@ fn parse_kconfig_string_list(raw: &str) -> Vec<String> {
     items
 }
 
+/// Expands a leading `~/` prefix against `$HOME`.
 fn expand_home(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/")
         && let Ok(home) = env::var("HOME")
@@ -357,7 +394,7 @@ mod tests {
 
     #[test]
     fn parses_kde_krdpserverrc() {
-        let ini = r#"
+        let ini = "
 [General]
 ListenPort=3390
 AutogenerateCertificates=false
@@ -368,7 +405,7 @@ AdaptiveQuality=false
 Users=alice,bob
 SystemUserEnabled=true
 ExclusiveMode=true
-"#;
+";
         let cfg = parse_server_rc(ini);
         assert_eq!(cfg.listen_port, 3390);
         assert!(!cfg.autogenerate_certificates);
