@@ -19,6 +19,10 @@ use openh264::encoder::{
     RateControlMode, SpsPpsStrategy, UsageType, VuiConfig,
 };
 use openh264::formats::YUVSlices;
+use pixel_simd::{
+    ContentRect, ScaleMap, convert_scaled_rgba_to_full_range_i420,
+    convert_scaled_rgba_to_full_range_nv12,
+};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use vaapi_h264::{VaapiEncoderConfig, VaapiH264Encoder, VaapiRateControl};
@@ -244,57 +248,6 @@ pub struct RawVideoFrame<'a> {
     pub stride: usize,
 }
 
-/// Precomputed nearest-neighbor letterbox lookup tables mapping destination coordinates
-/// directly into source byte offsets without per-pixel division.
-#[derive(Default)]
-struct ScaleMapCache {
-    /// Geometry key `(src_w, src_h, dst_w, dst_h, stride)` that generated `x_map` and `y_map`.
-    key: (usize, usize, usize, usize, usize),
-    /// Per-column source byte offset inside a row, or `None` for horizontal black bars.
-    x_map: Vec<Option<usize>>,
-    /// Per-row source byte offset inside the frame, or `None` for vertical black bars.
-    y_map: Vec<Option<usize>>,
-}
-
-impl ScaleMapCache {
-    /// Recomputes `x_map` and `y_map` only when source/destination geometry or stride changes.
-    fn update(&mut self, src_w: usize, src_h: usize, dst_w: usize, dst_h: usize, stride: usize) {
-        let key = (src_w, src_h, dst_w, dst_h, stride);
-        if self.key == key {
-            return;
-        }
-        self.key = key;
-        self.x_map.clear();
-        self.y_map.clear();
-
-        let vp = compute_letterbox_rect(src_w, src_h, dst_w, dst_h);
-        let x_end = vp.x.saturating_add(vp.width);
-        let y_end = vp.y.saturating_add(vp.height);
-
-        self.x_map.reserve(dst_w);
-        for dst_x in 0..dst_w {
-            if dst_x >= vp.x && dst_x < x_end && vp.width > 0 {
-                let wx = dst_x.saturating_sub(vp.x);
-                let src_x = wx.saturating_mul(src_w).checked_div(vp.width).unwrap_or(0);
-                self.x_map.push(Some(src_x.saturating_mul(4)));
-            } else {
-                self.x_map.push(None);
-            }
-        }
-
-        self.y_map.reserve(dst_h);
-        for dst_y in 0..dst_h {
-            if dst_y >= vp.y && dst_y < y_end && vp.height > 0 {
-                let wy = dst_y.saturating_sub(vp.y);
-                let src_y = wy.saturating_mul(src_h).checked_div(vp.height).unwrap_or(0);
-                self.y_map.push(Some(src_y.saturating_mul(stride)));
-            } else {
-                self.y_map.push(None);
-            }
-        }
-    }
-}
-
 /// Active H.264 encoder implementation (hardware VA-API preferred, `OpenH264` fallback).
 enum H264EncoderBackend {
     /// Hardware-accelerated VA-API Constrained Baseline H.264 encoder (NV12 input).
@@ -318,7 +271,7 @@ pub struct EgfxH264Submitter {
     /// Dimensions `(width, height)` currently configured on `encoder`.
     encoded_size: (u16, u16),
     /// Cached scaling and letterboxing coordinate lookup tables.
-    scale_map: ScaleMapCache,
+    scale_map: ScaleMap,
     /// 128-bit fingerprint of the last encoded YUV frame for duplicate-frame skipping.
     last_frame_hash: Option<(u64, u64)>,
     /// Reusable full-range Y plane buffer shared by both VA-API (NV12) and `OpenH264` (I420).
@@ -367,7 +320,7 @@ impl EgfxH264Submitter {
             vaapi_disabled: !enable_vaapi,
             encoder: None,
             encoded_size: (0, 0),
-            scale_map: ScaleMapCache::default(),
+            scale_map: ScaleMap::default(),
             last_frame_hash: None,
             y_plane: Vec::new(),
             uv_plane: Vec::new(),
@@ -671,7 +624,20 @@ impl EgfxH264Submitter {
             frame.pixel_format,
             PixelFormat::BgrX32 | PixelFormat::BgrA32
         );
-        self.scale_map.update(src_w, src_h, w, h, frame.stride);
+        let vp = compute_letterbox_rect(src_w, src_h, w, h);
+        self.scale_map.update(
+            src_w,
+            src_h,
+            w,
+            h,
+            frame.stride,
+            ContentRect {
+                x: vp.x,
+                y: vp.y,
+                width: vp.width,
+                height: vp.height,
+            },
+        );
 
         let using_vaapi = matches!(self.encoder, Some(H264EncoderBackend::Vaapi(_)));
         if using_vaapi {
@@ -686,7 +652,8 @@ impl EgfxH264Submitter {
                 &self.scale_map,
                 &mut self.y_plane,
                 &mut self.uv_plane,
-            )?;
+            )
+            .map_err(|err| anyhow::anyhow!(err))?;
 
             let frame_hash = fingerprint_slices(&[&self.y_plane, &self.uv_plane]);
             if !force_keyframe && self.last_frame_hash == Some(frame_hash) {
@@ -732,7 +699,7 @@ impl EgfxH264Submitter {
             frame.pixel_format,
             PixelFormat::BgrX32 | PixelFormat::BgrA32
         );
-        convert_scaled_rgba_to_full_range_yuv420(
+        convert_scaled_rgba_to_full_range_i420(
             frame.bytes,
             src_w,
             src_h,
@@ -744,7 +711,8 @@ impl EgfxH264Submitter {
             &mut self.y_plane,
             &mut self.u_plane,
             &mut self.v_plane,
-        )?;
+        )
+        .map_err(|err| anyhow::anyhow!(err))?;
 
         let frame_hash = fingerprint_slices(&[&self.y_plane, &self.u_plane, &self.v_plane]);
         if !force_keyframe && self.last_frame_hash == Some(frame_hash) {
@@ -769,279 +737,64 @@ impl EgfxH264Submitter {
     }
 }
 
-/// Extracts `(r, g, b)` channels as `i32` from a 4-byte BGRA or RGBA pixel.
-#[inline]
-fn extract_rgb(px: &[u8], is_bgra: bool) -> (i32, i32, i32) {
-    let [c0, c1, c2, _] = px else {
-        return (0, 0, 0);
-    };
-    if is_bgra {
-        (i32::from(*c2), i32::from(*c1), i32::from(*c0))
-    } else {
-        (i32::from(*c0), i32::from(*c1), i32::from(*c2))
-    }
-}
-
-/// Reads one RGB pixel from `src_row` at an optional byte offset (`None` yields black bar RGB).
-#[inline]
-fn sample_row_rgb(src_row: Option<&[u8]>, x_off: Option<usize>, is_bgra: bool) -> (i32, i32, i32) {
-    let (Some(row), Some(off)) = (src_row, x_off) else {
-        return (0, 0, 0);
-    };
-    let Some(px) = row.get(off..off.saturating_add(4)) else {
-        return (0, 0, 0);
-    };
-    extract_rgb(px, is_bgra)
-}
-
-/// Computes averaged full-range BT.709 chroma `[u, v]` (`0..=255`) from a 2x2 block of RGB pixels.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn rgb_block_to_uv_full_bt709(
-    p00: (i32, i32, i32),
-    p01: (i32, i32, i32),
-    p10: (i32, i32, i32),
-    p11: (i32, i32, i32),
-) -> [u8; 2] {
-    let r_avg = p00
-        .0
-        .saturating_add(p01.0)
-        .saturating_add(p10.0)
-        .saturating_add(p11.0)
-        .saturating_add(2)
-        >> 2;
-    let g_avg = p00
-        .1
-        .saturating_add(p01.1)
-        .saturating_add(p10.1)
-        .saturating_add(p11.1)
-        .saturating_add(2)
-        >> 2;
-    let b_avg = p00
-        .2
-        .saturating_add(p01.2)
-        .saturating_add(p10.2)
-        .saturating_add(p11.2)
-        .saturating_add(2)
-        >> 2;
-
-    let u_val = (-29i32)
-        .saturating_mul(r_avg)
-        .saturating_sub(99i32.saturating_mul(g_avg))
-        .saturating_add(128i32.saturating_mul(b_avg))
-        .saturating_add(128)
-        >> 8;
-    let v_val = 128i32
-        .saturating_mul(r_avg)
-        .saturating_sub(116i32.saturating_mul(g_avg))
-        .saturating_sub(12i32.saturating_mul(b_avg))
-        .saturating_add(128)
-        >> 8;
-
-    [
-        u8::try_from(u_val.saturating_add(128).clamp(0, 255)).unwrap_or(128),
-        u8::try_from(v_val.saturating_add(128).clamp(0, 255)).unwrap_or(128),
-    ]
-}
-
-/// Fuses scaling, letterboxing, and 32-bit BGRA/RGBA conversion directly into full-range
-/// (0..=255) BT.709 semi-planar NV12 (`Y` + interleaved `UV`) for VA-API hardware encoding.
-#[allow(clippy::too_many_arguments)]
-fn convert_scaled_rgba_to_full_range_nv12(
-    src: &[u8],
-    src_w: usize,
-    src_h: usize,
-    stride: usize,
-    dst_w: usize,
-    dst_h: usize,
-    is_bgra: bool,
-    scale_map: &ScaleMapCache,
-    y_plane: &mut [u8],
-    uv_plane: &mut [u8],
-) -> Result<()> {
-    let src_row_bytes = src_w.saturating_mul(4);
-    let half_h = dst_h / 2;
-    if stride < src_row_bytes
-        || src.len() < stride.saturating_mul(src_h)
-        || y_plane.len() < dst_w.saturating_mul(dst_h)
-        || uv_plane.len() < dst_w.saturating_mul(half_h)
-    {
-        anyhow::bail!("video frame or NV12 plane shorter than expected dimensions");
-    }
-
-    let y_pair_len = dst_w.saturating_mul(2);
-    for (((y_offsets, y_pair), uv_row), _) in scale_map
-        .y_map
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(y_plane.chunks_exact_mut(y_pair_len))
-        .zip(uv_plane.chunks_exact_mut(dst_w))
-        .zip(0..half_h)
-    {
-        let src_row0 = y_offsets[0].and_then(|o| src.get(o..o.saturating_add(src_row_bytes)));
-        let src_row1 = y_offsets[1].and_then(|o| src.get(o..o.saturating_add(src_row_bytes)));
-        if src_row0.is_none() && src_row1.is_none() {
-            y_pair.fill(0);
-            uv_row.fill(128);
-            continue;
-        }
-        let (y_row0, y_row1) = y_pair.split_at_mut(dst_w);
-
-        for (((x_offsets, y0_out), y1_out), uv_out) in scale_map
-            .x_map
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(y_row0.as_chunks_mut::<2>().0.iter_mut())
-            .zip(y_row1.as_chunks_mut::<2>().0.iter_mut())
-            .zip(uv_row.as_chunks_mut::<2>().0.iter_mut())
-        {
-            if x_offsets[0].is_none() && x_offsets[1].is_none() {
-                *y0_out = [0, 0];
-                *y1_out = [0, 0];
-                *uv_out = [128, 128];
-                continue;
-            }
-            let p00 = sample_row_rgb(src_row0, x_offsets[0], is_bgra);
-            let p01 = sample_row_rgb(src_row0, x_offsets[1], is_bgra);
-            let p10 = sample_row_rgb(src_row1, x_offsets[0], is_bgra);
-            let p11 = sample_row_rgb(src_row1, x_offsets[1], is_bgra);
-
-            *y0_out = [
-                rgb_to_y_full_bt709(p00.0, p00.1, p00.2),
-                rgb_to_y_full_bt709(p01.0, p01.1, p01.2),
-            ];
-            *y1_out = [
-                rgb_to_y_full_bt709(p10.0, p10.1, p10.2),
-                rgb_to_y_full_bt709(p11.0, p11.1, p11.2),
-            ];
-            *uv_out = rgb_block_to_uv_full_bt709(p00, p01, p10, p11);
-        }
-    }
-
-    Ok(())
-}
-
-/// Fuses scaling, letterboxing, and 32-bit BGRA/RGBA conversion directly into full-range
-/// (0..=255) BT.709 YUV420 planes as required by MS-RDPEGFX AVC420.
-#[allow(clippy::too_many_arguments)]
-fn convert_scaled_rgba_to_full_range_yuv420(
-    src: &[u8],
-    src_w: usize,
-    src_h: usize,
-    stride: usize,
-    dst_w: usize,
-    dst_h: usize,
-    is_bgra: bool,
-    scale_map: &ScaleMapCache,
-    y_plane: &mut [u8],
-    u_plane: &mut [u8],
-    v_plane: &mut [u8],
-) -> Result<()> {
-    let src_row_bytes = src_w.saturating_mul(4);
-    let half_w = dst_w / 2;
-    let half_h = dst_h / 2;
-    if stride < src_row_bytes
-        || src.len() < stride.saturating_mul(src_h)
-        || y_plane.len() < dst_w.saturating_mul(dst_h)
-        || u_plane.len() < half_w.saturating_mul(half_h)
-        || v_plane.len() < half_w.saturating_mul(half_h)
-    {
-        anyhow::bail!("video frame or YUV plane shorter than expected dimensions");
-    }
-
-    let y_pair_len = dst_w.saturating_mul(2);
-    for ((((y_offsets, y_pair), u_row), v_row), _) in scale_map
-        .y_map
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(y_plane.chunks_exact_mut(y_pair_len))
-        .zip(u_plane.chunks_exact_mut(half_w))
-        .zip(v_plane.chunks_exact_mut(half_w))
-        .zip(0..half_h)
-    {
-        let src_row0 = y_offsets[0].and_then(|o| src.get(o..o.saturating_add(src_row_bytes)));
-        let src_row1 = y_offsets[1].and_then(|o| src.get(o..o.saturating_add(src_row_bytes)));
-        if src_row0.is_none() && src_row1.is_none() {
-            y_pair.fill(0);
-            u_row.fill(128);
-            v_row.fill(128);
-            continue;
-        }
-        let (y_row0, y_row1) = y_pair.split_at_mut(dst_w);
-
-        for ((((x_offsets, y0_out), y1_out), u_out), v_out) in scale_map
-            .x_map
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(y_row0.as_chunks_mut::<2>().0.iter_mut())
-            .zip(y_row1.as_chunks_mut::<2>().0.iter_mut())
-            .zip(u_row.iter_mut())
-            .zip(v_row.iter_mut())
-        {
-            if x_offsets[0].is_none() && x_offsets[1].is_none() {
-                *y0_out = [0, 0];
-                *y1_out = [0, 0];
-                *u_out = 128;
-                *v_out = 128;
-                continue;
-            }
-            let p00 = sample_row_rgb(src_row0, x_offsets[0], is_bgra);
-            let p01 = sample_row_rgb(src_row0, x_offsets[1], is_bgra);
-            let p10 = sample_row_rgb(src_row1, x_offsets[0], is_bgra);
-            let p11 = sample_row_rgb(src_row1, x_offsets[1], is_bgra);
-
-            *y0_out = [
-                rgb_to_y_full_bt709(p00.0, p00.1, p00.2),
-                rgb_to_y_full_bt709(p01.0, p01.1, p01.2),
-            ];
-            *y1_out = [
-                rgb_to_y_full_bt709(p10.0, p10.1, p10.2),
-                rgb_to_y_full_bt709(p11.0, p11.1, p11.2),
-            ];
-            let [u, v] = rgb_block_to_uv_full_bt709(p00, p01, p10, p11);
-            *u_out = u;
-            *v_out = v;
-        }
-    }
-
-    Ok(())
-}
-
-/// Computes a fast 128-bit fingerprint across the given YUV plane slices to skip re-encoding
-/// identical frames without holding a duplicate multi-megabyte frame buffer in RAM.
+/// Computes a fast 128-bit fingerprint across the given YUV plane slices using 4 parallel
+/// `u64` lanes (32 bytes per iteration) so LLVM can auto-vectorize duplicate-frame checks
+/// without holding a duplicate multi-megabyte frame buffer in RAM.
 fn fingerprint_slices(slices: &[&[u8]]) -> (u64, u64) {
-    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
-    let mut h2 = 0x8422_2325_cbf2_9ce4u64;
+    const P1: u64 = 0x9e37_79b1_85eb_ca87;
+    const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
+
+    let mut acc = [
+        0xcbf2_9ce4_8422_2325u64,
+        0x8422_2325_cbf2_9ce4u64,
+        0x243f_6a88_85a3_08d3u64,
+        0x1319_8a2e_0370_7344u64,
+    ];
+
     for &slice in slices {
-        let (chunks, rem) = slice.as_chunks::<8>();
-        for &chunk in chunks {
-            let word = u64::from_le_bytes(chunk);
-            h1 = (h1 ^ word).wrapping_mul(0x0100_0000_01b3);
-            h2 = h2.rotate_left(13).wrapping_add(word);
+        let (blocks, rem) = slice.as_chunks::<32>();
+        for block in blocks {
+            let [b0, b1, b2, b3] = block.as_chunks::<8>().0 else {
+                continue;
+            };
+            let w0 = u64::from_le_bytes(*b0);
+            let w1 = u64::from_le_bytes(*b1);
+            let w2 = u64::from_le_bytes(*b2);
+            let w3 = u64::from_le_bytes(*b3);
+            acc[0] = acc[0]
+                .wrapping_add(w0.wrapping_mul(P2))
+                .rotate_left(31)
+                .wrapping_mul(P1);
+            acc[1] = acc[1]
+                .wrapping_add(w1.wrapping_mul(P2))
+                .rotate_left(31)
+                .wrapping_mul(P1);
+            acc[2] = acc[2]
+                .wrapping_add(w2.wrapping_mul(P2))
+                .rotate_left(31)
+                .wrapping_mul(P1);
+            acc[3] = acc[3]
+                .wrapping_add(w3.wrapping_mul(P2))
+                .rotate_left(31)
+                .wrapping_mul(P1);
         }
-        for &byte in rem {
-            let val = u64::from(byte);
-            h1 = (h1 ^ val).wrapping_mul(0x0100_0000_01b3);
-            h2 = h2.rotate_left(7).wrapping_add(val);
+        let (words, tail) = rem.as_chunks::<8>();
+        for &word_bytes in words {
+            let w = u64::from_le_bytes(word_bytes);
+            acc[0] = (acc[0] ^ w).wrapping_mul(P1).rotate_left(27);
+        }
+        for &byte in tail {
+            acc[1] = (acc[1] ^ u64::from(byte)).wrapping_mul(P2).rotate_left(11);
         }
     }
-    (h1, h2)
-}
 
-/// Computes full-range BT.709 luma `Y` (`0..=255`) from 8-bit RGB channels.
-#[inline]
-fn rgb_to_y_full_bt709(r: i32, g: i32, b: i32) -> u8 {
-    let y = 54i32
-        .saturating_mul(r)
-        .saturating_add(183i32.saturating_mul(g))
-        .saturating_add(19i32.saturating_mul(b))
-        .saturating_add(128)
-        >> 8;
-    u8::try_from(y.clamp(0, 255)).unwrap_or(0)
+    let h1 = acc[0].rotate_left(1)
+        ^ acc[1].rotate_left(7)
+        ^ acc[2].rotate_left(12)
+        ^ acc[3].rotate_left(18);
+    let h2 =
+        acc[0].wrapping_add(acc[2]).wrapping_mul(P1) ^ acc[1].wrapping_add(acc[3]).wrapping_mul(P2);
+    (h1, h2)
 }
 
 /// Sizes the in-flight frame window from measured RTT (Bandwidth-Delay Product at 60 fps),
@@ -1098,10 +851,22 @@ mod tests {
         let mut y = vec![0u8; 4];
         let mut u = vec![0u8; 1];
         let mut v = vec![0u8; 1];
-        let mut map = ScaleMapCache::default();
-        map.update(2, 2, 2, 2, 8);
+        let mut map = ScaleMap::default();
+        map.update(
+            2,
+            2,
+            2,
+            2,
+            8,
+            ContentRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+        );
         let black = vec![0u8; 16];
-        convert_scaled_rgba_to_full_range_yuv420(
+        convert_scaled_rgba_to_full_range_i420(
             &black, 2, 2, 8, 2, 2, true, &map, &mut y, &mut u, &mut v,
         )
         .unwrap();
@@ -1110,7 +875,7 @@ mod tests {
         assert_eq!(v, [128]);
 
         let white = vec![255u8; 16];
-        convert_scaled_rgba_to_full_range_yuv420(
+        convert_scaled_rgba_to_full_range_i420(
             &white, 2, 2, 8, 2, 2, true, &map, &mut y, &mut u, &mut v,
         )
         .unwrap();

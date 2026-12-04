@@ -1,0 +1,924 @@
+// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+
+//! Runtime-dispatched AVX2 (with bit-exact scalar fallback) pixel conversion kernels
+//! for `ferrdp`.
+//!
+//! Isolates `x86_64` SIMD intrinsics here so the main `ferrdp` crate remains
+//! `#![forbid(unsafe_code)]`.
+
+#![allow(unsafe_code)]
+
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
+/// Centered content rectangle inside the destination desktop viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentRect {
+    /// Left offset in pixels inside the destination frame.
+    pub x: usize,
+    /// Top offset in pixels inside the destination frame.
+    pub y: usize,
+    /// Active content width in pixels.
+    pub width: usize,
+    /// Active content height in pixels.
+    pub height: usize,
+}
+
+/// Precomputed nearest-neighbor scaling and letterboxing lookup tables supporting
+/// branchless interior AVX2 gathering and bit-exact scalar boundary handling.
+#[derive(Default)]
+pub struct ScaleMap {
+    /// Geometry key `(src_w, src_h, dst_w, dst_h, stride, vp_x, vp_y, vp_w, vp_h)`.
+    key: (
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ),
+    /// Per-column source byte offset inside a row, or `None` for horizontal black bars.
+    x_map: Vec<Option<usize>>,
+    /// Per-row source byte offset inside the frame, or `None` for vertical black bars.
+    y_map: Vec<Option<usize>>,
+    /// First even-aligned destination column guaranteed to be inside active content.
+    interior_x_start: usize,
+    /// Exclusive end column (`interior_x_start + 8 * k`) processed by AVX2 8-column chunks.
+    interior_x_end: usize,
+    /// Byte offsets for `interior_x_start..interior_x_end` validated to fit within `src_row_bytes`.
+    interior_x_offsets: Vec<usize>,
+    /// True when `interior_x_start..interior_x_end` maps 1:1 contiguously starting at source column 0.
+    interior_contiguous: bool,
+}
+
+impl ScaleMap {
+    /// Recomputes lookup tables only when source/destination geometry, stride, or viewport changes.
+    pub fn update(
+        &mut self,
+        src_w: usize,
+        src_h: usize,
+        dst_w: usize,
+        dst_h: usize,
+        stride: usize,
+        vp: ContentRect,
+    ) {
+        let key = (
+            src_w, src_h, dst_w, dst_h, stride, vp.x, vp.y, vp.width, vp.height,
+        );
+        if self.key == key {
+            return;
+        }
+        self.key = key;
+        self.x_map.clear();
+        self.y_map.clear();
+        self.interior_x_offsets.clear();
+        self.interior_x_start = 0;
+        self.interior_x_end = 0;
+        self.interior_contiguous = false;
+
+        let x_end = vp.x.saturating_add(vp.width).min(dst_w);
+        let y_end = vp.y.saturating_add(vp.height).min(dst_h);
+
+        self.x_map.reserve(dst_w);
+        for dst_x in 0..dst_w {
+            if dst_x >= vp.x && dst_x < x_end && vp.width > 0 && src_w > 0 {
+                let wx = dst_x.saturating_sub(vp.x);
+                let src_x = wx.saturating_mul(src_w).checked_div(vp.width).unwrap_or(0);
+                self.x_map.push(Some(src_x.saturating_mul(4)));
+            } else {
+                self.x_map.push(None);
+            }
+        }
+
+        self.y_map.reserve(dst_h);
+        for dst_y in 0..dst_h {
+            if dst_y >= vp.y && dst_y < y_end && vp.height > 0 && src_h > 0 {
+                let wy = dst_y.saturating_sub(vp.y);
+                let src_y = wy.saturating_mul(src_h).checked_div(vp.height).unwrap_or(0);
+                self.y_map.push(Some(src_y.saturating_mul(stride)));
+            } else {
+                self.y_map.push(None);
+            }
+        }
+
+        let src_row_bytes = src_w.saturating_mul(4);
+        let max_valid_offset = src_row_bytes.saturating_sub(4);
+        if src_w > 0 && src_row_bytes >= 4 {
+            // Align interior SIMD span to even chroma-pair boundaries and 8-column chunks.
+            let start = vp.x.saturating_add(1) & !1;
+            let raw_end = x_end & !1;
+            let span = raw_end.saturating_sub(start);
+            let simd_len = span & !7;
+            if simd_len >= 8 {
+                let end = start.saturating_add(simd_len);
+                let mut offsets = Vec::with_capacity(simd_len);
+                let mut all_valid = true;
+                for col in start..end {
+                    let Some(Some(off)) = self.x_map.get(col).copied() else {
+                        all_valid = false;
+                        break;
+                    };
+                    if off > max_valid_offset {
+                        all_valid = false;
+                        break;
+                    }
+                    offsets.push(off);
+                }
+                if all_valid && offsets.len() == simd_len {
+                    self.interior_x_start = start;
+                    self.interior_x_end = end;
+                    self.interior_contiguous = start == 0 && vp.x == 0 && vp.width == src_w;
+                    self.interior_x_offsets = offsets;
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` when the runtime CPU supports AVX2 SIMD acceleration.
+#[must_use]
+pub fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Fuses scaling, letterboxing, and 32-bit BGRA/RGBA conversion directly into full-range
+/// (0..=255) BT.709 semi-planar NV12 (`Y` + interleaved `UV`) using AVX2 when available.
+///
+/// # Errors
+///
+/// Returns an error string if the input frame or output NV12 plane slices are too short.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_scaled_rgba_to_full_range_nv12(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    is_bgra: bool,
+    scale_map: &ScaleMap,
+    y_plane: &mut [u8],
+    uv_plane: &mut [u8],
+) -> Result<(), String> {
+    convert_nv12_impl(
+        src,
+        src_w,
+        src_h,
+        stride,
+        dst_w,
+        dst_h,
+        is_bgra,
+        scale_map,
+        y_plane,
+        uv_plane,
+        has_avx2(),
+    )
+}
+
+/// Fuses scaling, letterboxing, and 32-bit BGRA/RGBA conversion directly into full-range
+/// (0..=255) BT.709 planar I420 (`Y`, `U`, `V`) using AVX2 when available.
+///
+/// # Errors
+///
+/// Returns an error string if the input frame or output I420 plane slices are too short.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_scaled_rgba_to_full_range_i420(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    is_bgra: bool,
+    scale_map: &ScaleMap,
+    y_plane: &mut [u8],
+    u_plane: &mut [u8],
+    v_plane: &mut [u8],
+) -> Result<(), String> {
+    convert_i420_impl(
+        src,
+        src_w,
+        src_h,
+        stride,
+        dst_w,
+        dst_h,
+        is_bgra,
+        scale_map,
+        y_plane,
+        u_plane,
+        v_plane,
+        has_avx2(),
+    )
+}
+
+/// Dispatches one NV12 row pair through AVX2 for the interior span and scalar for edges.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn convert_row_pair_nv12_avx2_dispatch(
+    r0: &[u8],
+    r1: &[u8],
+    scale_map: &ScaleMap,
+    dst_w: usize,
+    is_bgra: bool,
+    y_row0: &mut [u8],
+    y_row1: &mut [u8],
+    uv_row: &mut [u8],
+) {
+    let i_start = scale_map.interior_x_start;
+    let i_end = scale_map.interior_x_end;
+    if i_start > 0
+        && let (Some(x_pre), Some(y0_pre), Some(y1_pre), Some(uv_pre)) = (
+            scale_map.x_map.get(..i_start),
+            y_row0.get_mut(..i_start),
+            y_row1.get_mut(..i_start),
+            uv_row.get_mut(..i_start),
+        )
+    {
+        convert_row_pair_nv12_scalar(Some(r0), Some(r1), x_pre, is_bgra, y0_pre, y1_pre, uv_pre);
+    }
+    if let (Some(y0_mid), Some(y1_mid), Some(uv_mid)) = (
+        y_row0.get_mut(i_start..i_end),
+        y_row1.get_mut(i_start..i_end),
+        uv_row.get_mut(i_start..i_end),
+    ) {
+        // SAFETY: caller verified AVX2 support; `ScaleMap::update` validated all offsets in
+        // `interior_x_i32` are `>= 0` and `+ 4 <= src_row_bytes == r0.len()`; output slices
+        // match `interior_x_i32.len()`.
+        unsafe {
+            avx2::convert_row_pair_nv12_avx2(
+                r0,
+                r1,
+                &scale_map.interior_x_offsets,
+                scale_map.interior_contiguous,
+                is_bgra,
+                y0_mid,
+                y1_mid,
+                uv_mid,
+            );
+        }
+    }
+    if i_end < dst_w
+        && let (Some(x_post), Some(y0_post), Some(y1_post), Some(uv_post)) = (
+            scale_map.x_map.get(i_end..dst_w),
+            y_row0.get_mut(i_end..dst_w),
+            y_row1.get_mut(i_end..dst_w),
+            uv_row.get_mut(i_end..dst_w),
+        )
+    {
+        convert_row_pair_nv12_scalar(
+            Some(r0),
+            Some(r1),
+            x_post,
+            is_bgra,
+            y0_post,
+            y1_post,
+            uv_post,
+        );
+    }
+}
+
+/// Dispatches one I420 row pair through AVX2 for the interior span and scalar for edges.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn convert_row_pair_i420_avx2_dispatch(
+    r0: &[u8],
+    r1: &[u8],
+    scale_map: &ScaleMap,
+    dst_w: usize,
+    is_bgra: bool,
+    y_row0: &mut [u8],
+    y_row1: &mut [u8],
+    u_row: &mut [u8],
+    v_row: &mut [u8],
+) {
+    let i_start = scale_map.interior_x_start;
+    let i_end = scale_map.interior_x_end;
+    let c_start = i_start / 2;
+    let c_end = i_end / 2;
+    let half_w = dst_w / 2;
+    if i_start > 0
+        && let (Some(x_pre), Some(y0_pre), Some(y1_pre), Some(u_pre), Some(v_pre)) = (
+            scale_map.x_map.get(..i_start),
+            y_row0.get_mut(..i_start),
+            y_row1.get_mut(..i_start),
+            u_row.get_mut(..c_start),
+            v_row.get_mut(..c_start),
+        )
+    {
+        convert_row_pair_i420_scalar(
+            Some(r0),
+            Some(r1),
+            x_pre,
+            is_bgra,
+            y0_pre,
+            y1_pre,
+            u_pre,
+            v_pre,
+        );
+    }
+    if let (Some(y0_mid), Some(y1_mid), Some(u_mid), Some(v_mid)) = (
+        y_row0.get_mut(i_start..i_end),
+        y_row1.get_mut(i_start..i_end),
+        u_row.get_mut(c_start..c_end),
+        v_row.get_mut(c_start..c_end),
+    ) {
+        // SAFETY: caller verified AVX2 support; `ScaleMap::update` validated all offsets in
+        // `interior_x_i32` are `>= 0` and `+ 4 <= src_row_bytes == r0.len()`; output slices
+        // match `interior_x_i32.len()` (luma) and half that (chroma).
+        unsafe {
+            avx2::convert_row_pair_i420_avx2(
+                r0,
+                r1,
+                &scale_map.interior_x_offsets,
+                scale_map.interior_contiguous,
+                is_bgra,
+                y0_mid,
+                y1_mid,
+                u_mid,
+                v_mid,
+            );
+        }
+    }
+    if i_end < dst_w
+        && let (Some(x_post), Some(y0_post), Some(y1_post), Some(u_post), Some(v_post)) = (
+            scale_map.x_map.get(i_end..dst_w),
+            y_row0.get_mut(i_end..dst_w),
+            y_row1.get_mut(i_end..dst_w),
+            u_row.get_mut(c_end..half_w),
+            v_row.get_mut(c_end..half_w),
+        )
+    {
+        convert_row_pair_i420_scalar(
+            Some(r0),
+            Some(r1),
+            x_post,
+            is_bgra,
+            y0_post,
+            y1_post,
+            u_post,
+            v_post,
+        );
+    }
+}
+
+/// Internal NV12 converter with explicit `use_avx2` flag for bit-exact testing against scalar.
+#[allow(clippy::too_many_arguments)]
+fn convert_nv12_impl(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    is_bgra: bool,
+    scale_map: &ScaleMap,
+    y_plane: &mut [u8],
+    uv_plane: &mut [u8],
+    use_avx2: bool,
+) -> Result<(), String> {
+    let src_row_bytes = src_w.saturating_mul(4);
+    let half_h = dst_h / 2;
+    if stride < src_row_bytes
+        || src.len() < stride.saturating_mul(src_h)
+        || y_plane.len() < dst_w.saturating_mul(dst_h)
+        || uv_plane.len() < dst_w.saturating_mul(half_h)
+        || scale_map.x_map.len() < dst_w
+        || scale_map.y_map.len() < dst_h
+    {
+        return Err("video frame or NV12 plane shorter than expected dimensions".to_owned());
+    }
+
+    let y_pair_len = dst_w.saturating_mul(2);
+    let has_interior = use_avx2 && !scale_map.interior_x_offsets.is_empty();
+
+    for (((y_offsets, y_pair), uv_row), _) in scale_map
+        .y_map
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(y_plane.chunks_exact_mut(y_pair_len))
+        .zip(uv_plane.chunks_exact_mut(dst_w))
+        .zip(0..half_h)
+    {
+        let src_row0 = y_offsets[0].and_then(|o| src.get(o..o.saturating_add(src_row_bytes)));
+        let src_row1 = y_offsets[1].and_then(|o| src.get(o..o.saturating_add(src_row_bytes)));
+        if src_row0.is_none() && src_row1.is_none() {
+            y_pair.fill(0);
+            uv_row.fill(128);
+            continue;
+        }
+        let (y_row0, y_row1) = y_pair.split_at_mut(dst_w);
+
+        #[cfg(target_arch = "x86_64")]
+        if has_interior
+            && let (Some(r0), Some(r1)) = (src_row0, src_row1)
+            && (!scale_map.interior_contiguous
+                || r0.len() >= scale_map.interior_x_end.saturating_mul(4))
+        {
+            convert_row_pair_nv12_avx2_dispatch(
+                r0, r1, scale_map, dst_w, is_bgra, y_row0, y_row1, uv_row,
+            );
+            continue;
+        }
+
+        let _ = has_interior;
+        if let Some(x_full) = scale_map.x_map.get(..dst_w) {
+            convert_row_pair_nv12_scalar(
+                src_row0, src_row1, x_full, is_bgra, y_row0, y_row1, uv_row,
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Internal I420 converter with explicit `use_avx2` flag for bit-exact testing against scalar.
+#[allow(clippy::too_many_arguments)]
+fn convert_i420_impl(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    is_bgra: bool,
+    scale_map: &ScaleMap,
+    y_plane: &mut [u8],
+    u_plane: &mut [u8],
+    v_plane: &mut [u8],
+    use_avx2: bool,
+) -> Result<(), String> {
+    let src_row_bytes = src_w.saturating_mul(4);
+    let half_w = dst_w / 2;
+    let half_h = dst_h / 2;
+    if stride < src_row_bytes
+        || src.len() < stride.saturating_mul(src_h)
+        || y_plane.len() < dst_w.saturating_mul(dst_h)
+        || u_plane.len() < half_w.saturating_mul(half_h)
+        || v_plane.len() < half_w.saturating_mul(half_h)
+        || scale_map.x_map.len() < dst_w
+        || scale_map.y_map.len() < dst_h
+    {
+        return Err("video frame or I420 plane shorter than expected dimensions".to_owned());
+    }
+
+    let y_pair_len = dst_w.saturating_mul(2);
+    let has_interior = use_avx2 && !scale_map.interior_x_offsets.is_empty();
+
+    for ((((y_offsets, y_pair), u_row), v_row), _) in scale_map
+        .y_map
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(y_plane.chunks_exact_mut(y_pair_len))
+        .zip(u_plane.chunks_exact_mut(half_w))
+        .zip(v_plane.chunks_exact_mut(half_w))
+        .zip(0..half_h)
+    {
+        let src_row0 = y_offsets[0].and_then(|o| src.get(o..o.saturating_add(src_row_bytes)));
+        let src_row1 = y_offsets[1].and_then(|o| src.get(o..o.saturating_add(src_row_bytes)));
+        if src_row0.is_none() && src_row1.is_none() {
+            y_pair.fill(0);
+            u_row.fill(128);
+            v_row.fill(128);
+            continue;
+        }
+        let (y_row0, y_row1) = y_pair.split_at_mut(dst_w);
+
+        #[cfg(target_arch = "x86_64")]
+        if has_interior
+            && let (Some(r0), Some(r1)) = (src_row0, src_row1)
+            && (!scale_map.interior_contiguous
+                || r0.len() >= scale_map.interior_x_end.saturating_mul(4))
+        {
+            convert_row_pair_i420_avx2_dispatch(
+                r0, r1, scale_map, dst_w, is_bgra, y_row0, y_row1, u_row, v_row,
+            );
+            continue;
+        }
+
+        let _ = has_interior;
+        if let Some(x_full) = scale_map.x_map.get(..dst_w) {
+            convert_row_pair_i420_scalar(
+                src_row0, src_row1, x_full, is_bgra, y_row0, y_row1, u_row, v_row,
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Scalar fallback converting one pair of destination rows into NV12 (`Y0`, `Y1`, interleaved `UV`).
+fn convert_row_pair_nv12_scalar(
+    src_row0: Option<&[u8]>,
+    src_row1: Option<&[u8]>,
+    x_map: &[Option<usize>],
+    is_bgra: bool,
+    y_row0: &mut [u8],
+    y_row1: &mut [u8],
+    uv_row: &mut [u8],
+) {
+    for (((x_offsets, y0_out), y1_out), uv_out) in x_map
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(y_row0.as_chunks_mut::<2>().0.iter_mut())
+        .zip(y_row1.as_chunks_mut::<2>().0.iter_mut())
+        .zip(uv_row.as_chunks_mut::<2>().0.iter_mut())
+    {
+        if x_offsets[0].is_none() && x_offsets[1].is_none() {
+            *y0_out = [0, 0];
+            *y1_out = [0, 0];
+            *uv_out = [128, 128];
+            continue;
+        }
+        let p00 = sample_row_rgb(src_row0, x_offsets[0], is_bgra);
+        let p01 = sample_row_rgb(src_row0, x_offsets[1], is_bgra);
+        let p10 = sample_row_rgb(src_row1, x_offsets[0], is_bgra);
+        let p11 = sample_row_rgb(src_row1, x_offsets[1], is_bgra);
+
+        *y0_out = [
+            rgb_to_y_full_bt709(p00.0, p00.1, p00.2),
+            rgb_to_y_full_bt709(p01.0, p01.1, p01.2),
+        ];
+        *y1_out = [
+            rgb_to_y_full_bt709(p10.0, p10.1, p10.2),
+            rgb_to_y_full_bt709(p11.0, p11.1, p11.2),
+        ];
+        *uv_out = rgb_block_to_uv_full_bt709(p00, p01, p10, p11);
+    }
+}
+
+/// Scalar fallback converting one pair of destination rows into planar I420 (`Y0`, `Y1`, `U`, `V`).
+#[allow(clippy::too_many_arguments)]
+fn convert_row_pair_i420_scalar(
+    src_row0: Option<&[u8]>,
+    src_row1: Option<&[u8]>,
+    x_map: &[Option<usize>],
+    is_bgra: bool,
+    y_row0: &mut [u8],
+    y_row1: &mut [u8],
+    u_row: &mut [u8],
+    v_row: &mut [u8],
+) {
+    for ((((x_offsets, y0_out), y1_out), u_out), v_out) in x_map
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(y_row0.as_chunks_mut::<2>().0.iter_mut())
+        .zip(y_row1.as_chunks_mut::<2>().0.iter_mut())
+        .zip(u_row.iter_mut())
+        .zip(v_row.iter_mut())
+    {
+        if x_offsets[0].is_none() && x_offsets[1].is_none() {
+            *y0_out = [0, 0];
+            *y1_out = [0, 0];
+            *u_out = 128;
+            *v_out = 128;
+            continue;
+        }
+        let p00 = sample_row_rgb(src_row0, x_offsets[0], is_bgra);
+        let p01 = sample_row_rgb(src_row0, x_offsets[1], is_bgra);
+        let p10 = sample_row_rgb(src_row1, x_offsets[0], is_bgra);
+        let p11 = sample_row_rgb(src_row1, x_offsets[1], is_bgra);
+
+        *y0_out = [
+            rgb_to_y_full_bt709(p00.0, p00.1, p00.2),
+            rgb_to_y_full_bt709(p01.0, p01.1, p01.2),
+        ];
+        *y1_out = [
+            rgb_to_y_full_bt709(p10.0, p10.1, p10.2),
+            rgb_to_y_full_bt709(p11.0, p11.1, p11.2),
+        ];
+        let [u, v] = rgb_block_to_uv_full_bt709(p00, p01, p10, p11);
+        *u_out = u;
+        *v_out = v;
+    }
+}
+
+/// Extracts `(r, g, b)` channels as `i32` from a 4-byte BGRA or RGBA pixel.
+#[inline]
+fn extract_rgb(px: &[u8], is_bgra: bool) -> (i32, i32, i32) {
+    let [c0, c1, c2, _] = px else {
+        return (0, 0, 0);
+    };
+    if is_bgra {
+        (i32::from(*c2), i32::from(*c1), i32::from(*c0))
+    } else {
+        (i32::from(*c0), i32::from(*c1), i32::from(*c2))
+    }
+}
+
+/// Reads one RGB pixel from `src_row` at an optional byte offset (`None` yields black bar RGB).
+#[inline]
+fn sample_row_rgb(src_row: Option<&[u8]>, x_off: Option<usize>, is_bgra: bool) -> (i32, i32, i32) {
+    let (Some(row), Some(off)) = (src_row, x_off) else {
+        return (0, 0, 0);
+    };
+    let Some(px) = row.get(off..off.saturating_add(4)) else {
+        return (0, 0, 0);
+    };
+    extract_rgb(px, is_bgra)
+}
+
+/// Computes full-range BT.709 luma `Y` (`0..=255`) from 8-bit RGB channels.
+#[inline]
+fn rgb_to_y_full_bt709(r: i32, g: i32, b: i32) -> u8 {
+    let y = 54i32
+        .saturating_mul(r)
+        .saturating_add(183i32.saturating_mul(g))
+        .saturating_add(19i32.saturating_mul(b))
+        .saturating_add(128)
+        >> 8;
+    u8::try_from(y.clamp(0, 255)).unwrap_or(0)
+}
+
+/// Computes averaged full-range BT.709 chroma `[u, v]` (`0..=255`) from a 2x2 block of RGB pixels.
+#[inline]
+fn rgb_block_to_uv_full_bt709(
+    p00: (i32, i32, i32),
+    p01: (i32, i32, i32),
+    p10: (i32, i32, i32),
+    p11: (i32, i32, i32),
+) -> [u8; 2] {
+    let r_avg = p00
+        .0
+        .saturating_add(p01.0)
+        .saturating_add(p10.0)
+        .saturating_add(p11.0)
+        .saturating_add(2)
+        >> 2;
+    let g_avg = p00
+        .1
+        .saturating_add(p01.1)
+        .saturating_add(p10.1)
+        .saturating_add(p11.1)
+        .saturating_add(2)
+        >> 2;
+    let b_avg = p00
+        .2
+        .saturating_add(p01.2)
+        .saturating_add(p10.2)
+        .saturating_add(p11.2)
+        .saturating_add(2)
+        >> 2;
+
+    let u_val = (-29i32)
+        .saturating_mul(r_avg)
+        .saturating_sub(99i32.saturating_mul(g_avg))
+        .saturating_add(128i32.saturating_mul(b_avg))
+        .saturating_add(128)
+        >> 8;
+    let v_val = 128i32
+        .saturating_mul(r_avg)
+        .saturating_sub(116i32.saturating_mul(g_avg))
+        .saturating_sub(12i32.saturating_mul(b_avg))
+        .saturating_add(128)
+        >> 8;
+
+    [
+        u8::try_from(u_val.saturating_add(128).clamp(0, 255)).unwrap_or(128),
+        u8::try_from(v_val.saturating_add(128).clamp(0, 255)).unwrap_or(128),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    fn make_pattern(w: usize, h: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
+        for (idx, px) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = idx.checked_rem(w).unwrap_or(0);
+            let y = idx.checked_div(w).unwrap_or(0);
+            px[0] = u8::try_from((x.saturating_mul(7).saturating_add(y.saturating_mul(3))) & 0xff)
+                .unwrap_or(0);
+            px[1] = u8::try_from((x.saturating_mul(13).saturating_add(y.saturating_mul(5))) & 0xff)
+                .unwrap_or(0);
+            px[2] =
+                u8::try_from((x.saturating_mul(19).saturating_add(y.saturating_mul(11))) & 0xff)
+                    .unwrap_or(0);
+            px[3] = 255;
+        }
+        buf
+    }
+
+    fn assert_case_matches_scalar(
+        src_w: usize,
+        src_h: usize,
+        dst_w: usize,
+        dst_h: usize,
+        vp: ContentRect,
+        is_bgra: bool,
+    ) {
+        let stride = src_w.saturating_mul(4);
+        let src = make_pattern(src_w, src_h);
+        let mut map = ScaleMap::default();
+        map.update(src_w, src_h, dst_w, dst_h, stride, vp);
+
+        let mut luma_simd = vec![0u8; dst_w.saturating_mul(dst_h)];
+        let mut chroma_nv12_simd = vec![0u8; dst_w.saturating_mul(dst_h / 2)];
+        let mut luma_scalar = vec![0u8; dst_w.saturating_mul(dst_h)];
+        let mut chroma_nv12_scalar = vec![0u8; dst_w.saturating_mul(dst_h / 2)];
+
+        assert!(
+            convert_nv12_impl(
+                &src,
+                src_w,
+                src_h,
+                stride,
+                dst_w,
+                dst_h,
+                is_bgra,
+                &map,
+                &mut luma_simd,
+                &mut chroma_nv12_simd,
+                has_avx2(),
+            )
+            .is_ok()
+        );
+        assert!(
+            convert_nv12_impl(
+                &src,
+                src_w,
+                src_h,
+                stride,
+                dst_w,
+                dst_h,
+                is_bgra,
+                &map,
+                &mut luma_scalar,
+                &mut chroma_nv12_scalar,
+                false,
+            )
+            .is_ok()
+        );
+        assert_eq!(luma_simd, luma_scalar, "NV12 Y mismatch");
+        assert_eq!(chroma_nv12_simd, chroma_nv12_scalar, "NV12 UV mismatch");
+
+        let chroma = (dst_w / 2).saturating_mul(dst_h / 2);
+        let mut blue_simd = vec![0u8; chroma];
+        let mut red_simd = vec![0u8; chroma];
+        let mut blue_scalar = vec![0u8; chroma];
+        let mut red_scalar = vec![0u8; chroma];
+        assert!(
+            convert_i420_impl(
+                &src,
+                src_w,
+                src_h,
+                stride,
+                dst_w,
+                dst_h,
+                is_bgra,
+                &map,
+                &mut luma_simd,
+                &mut blue_simd,
+                &mut red_simd,
+                has_avx2(),
+            )
+            .is_ok()
+        );
+        assert!(
+            convert_i420_impl(
+                &src,
+                src_w,
+                src_h,
+                stride,
+                dst_w,
+                dst_h,
+                is_bgra,
+                &map,
+                &mut luma_scalar,
+                &mut blue_scalar,
+                &mut red_scalar,
+                false,
+            )
+            .is_ok()
+        );
+        assert_eq!(luma_simd, luma_scalar, "I420 Y mismatch");
+        assert_eq!(blue_simd, blue_scalar, "I420 U mismatch");
+        assert_eq!(red_simd, red_scalar, "I420 V mismatch");
+    }
+
+    #[test]
+    fn avx2_matches_scalar_bit_for_bit_across_geometries() {
+        let cases = [
+            (
+                320usize,
+                180usize,
+                240usize,
+                136usize,
+                ContentRect {
+                    x: 0,
+                    y: 0,
+                    width: 240,
+                    height: 136,
+                },
+            ),
+            (
+                128,
+                64,
+                128,
+                64,
+                ContentRect {
+                    x: 0,
+                    y: 0,
+                    width: 128,
+                    height: 64,
+                },
+            ),
+            (
+                45,
+                29,
+                64,
+                40,
+                ContentRect {
+                    x: 5,
+                    y: 3,
+                    width: 53,
+                    height: 33,
+                },
+            ),
+        ];
+
+        for (src_w, src_h, dst_w, dst_h, vp) in cases {
+            for is_bgra in [true, false] {
+                assert_case_matches_scalar(src_w, src_h, dst_w, dst_h, vp, is_bgra);
+            }
+        }
+    }
+
+    #[test]
+    fn benchmark_1080p_nv12_avx2_vs_scalar() {
+        let iters = if cfg!(debug_assertions) { 1u32 } else { 30u32 };
+        for (label, src_w, src_h) in [
+            ("2560x1440->1920x1080", 2560usize, 1440usize),
+            ("1920x1080->1920x1080", 1920usize, 1080usize),
+        ] {
+            let dst_w = 1920usize;
+            let dst_h = 1080usize;
+            let stride = src_w.saturating_mul(4);
+            let src = make_pattern(src_w, src_h);
+            let mut map = ScaleMap::default();
+            map.update(
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                stride,
+                ContentRect {
+                    x: 0,
+                    y: 0,
+                    width: dst_w,
+                    height: dst_h,
+                },
+            );
+            let mut y = vec![0u8; dst_w.saturating_mul(dst_h)];
+            let mut uv = vec![0u8; dst_w.saturating_mul(dst_h / 2)];
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let _ = convert_nv12_impl(
+                    &src, src_w, src_h, stride, dst_w, dst_h, true, &map, &mut y, &mut uv, false,
+                );
+            }
+            let scalar_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let _ = convert_nv12_impl(
+                    &src,
+                    src_w,
+                    src_h,
+                    stride,
+                    dst_w,
+                    dst_h,
+                    true,
+                    &map,
+                    &mut y,
+                    &mut uv,
+                    has_avx2(),
+                );
+            }
+            let avx2_ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+            eprintln!(
+                "pixel-simd {label} (avx2={}): scalar={scalar_ms:.3} ms/frame, simd={avx2_ms:.3} ms/frame ({:.2}x)",
+                has_avx2(),
+                scalar_ms / avx2_ms.max(0.0001),
+            );
+        }
+    }
+}

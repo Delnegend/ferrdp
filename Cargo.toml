@@ -34,6 +34,7 @@ openh264 = "0.9"
 pam-client2 = "0.5"
 pipewire = "0.9"
 pipewire-sys = "0.9"
+pixel-simd = { path = "crates/pixel-simd" }
 pkg-config = "0.3"
 pw-cursor = { path = "crates/pw-cursor" }
 rcgen = "0.14"

@@ -1045,6 +1045,7 @@ dependencies = [
  "openh264",
  "pam-client2",
  "pipewire",
+ "pixel-simd",
  "pw-cursor",
  "rcgen",
  "reis",
@@ -2635,6 +2636,10 @@ dependencies = [
  "libspa-sys",
  "system-deps",
 ]
+
+[[package]]
+name = "pixel-simd"
+version = "0.1.0"
 
 [[package]]
 name = "pkcs1"

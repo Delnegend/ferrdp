@@ -26,6 +26,7 @@ oo7.workspace = true
 openh264.workspace = true
 pam-client2.workspace = true
 pipewire.workspace = true
+pixel-simd.workspace = true
 pw-cursor.workspace = true
 rcgen.workspace = true
 reis.workspace = true
