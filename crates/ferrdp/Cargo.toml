@@ -1,0 +1,38 @@
+[package]
+name = "ferrdp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust Wayland RDP server with H.264 EGFX, PipeWire audio, native cursors, and KDE krdpserverrc compatibility"
+
+[dependencies]
+anyhow.workspace = true
+ashpd.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+ironrdp-cliprdr.workspace = true
+ironrdp-displaycontrol.workspace = true
+ironrdp-dvc.workspace = true
+ironrdp-egfx.workspace = true
+ironrdp-graphics.workspace = true
+ironrdp-pdu.workspace = true
+ironrdp-rdpsnd.workspace = true
+ironrdp-server.workspace = true
+ironrdp-svc.workspace = true
+libspa.workspace = true
+oo7.workspace = true
+openh264.workspace = true
+pam-client2.workspace = true
+pipewire.workspace = true
+pw-cursor.workspace = true
+rcgen.workspace = true
+reis.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

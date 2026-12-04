@@ -1,11 +1,12 @@
 [package]
 name = "pw-cursor"
-version = "0.1.0"
-edition = "2024"
-license = "LGPL-2.1-only OR LGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal PipeWire SPA_META_Cursor buffer metadata reader for ferrdp"
 
 [dependencies]
-libspa = "0.9"
-libspa-sys = "0.9"
-pipewire = "0.9"
-pipewire-sys = "0.9"
+libspa.workspace = true
+libspa-sys.workspace = true
+pipewire.workspace = true
+pipewire-sys.workspace = true

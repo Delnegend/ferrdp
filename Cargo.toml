@@ -1,11 +1,14 @@
-[package]
-name = "ferrdp"
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+default-members = ["crates/ferrdp"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "LGPL-2.1-only OR LGPL-3.0-only"
-description = "Pure-Rust Wayland RDP server with H.264 EGFX, PipeWire audio, native cursors, and KDE krdpserverrc compatibility"
 
-[dependencies]
+[workspace.dependencies]
 anyhow = "1"
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "remote_desktop"] }
 async-trait = "0.1"
@@ -22,20 +25,20 @@ ironrdp-rdpsnd = "0.9"
 ironrdp-server = { version = "0.13", features = ["helper", "egfx"] }
 ironrdp-svc = "0.8"
 libspa = "0.9"
+libspa-sys = "0.9"
 oo7 = { version = "0.7", default-features = false, features = ["tokio", "native_crypto"] }
 openh264 = "0.9"
 pam-client2 = "0.5"
 pipewire = "0.9"
+pipewire-sys = "0.9"
 pw-cursor = { path = "crates/pw-cursor" }
 rcgen = "0.14"
 reis = { version = "0.7", features = ["tokio"] }
+tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zbus = { version = "6", default-features = false, features = ["tokio"] }
-
-[dev-dependencies]
-tempfile = "3"
 
 [patch.crates-io]
 ironrdp-pdu = { path = "patches/ironrdp-pdu" }
