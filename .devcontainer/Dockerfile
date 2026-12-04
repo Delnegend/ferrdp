@@ -10,6 +10,7 @@ RUN dnf -y install \
         clippy \
         gcc-c++ \
         git \
+        libva-devel \
         make \
         nasm \
         openssh-clients \
@@ -19,7 +20,8 @@ RUN dnf -y install \
         rust \
         rust-analyzer \
         rustfmt \
-        sudo && \
+        sudo \
+        zlib-ng-compat-devel && \
     dnf clean all
 
 RUN groupadd -g 1000 dev && \
