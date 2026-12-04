@@ -1,0 +1,28 @@
+$schema: "https://raw.githubusercontent.com/Delnegend/stencil/main/README.schema.json"
+name: ferrdp
+repo: Delnegend/ferrdp
+tagline: Pure-Rust Wayland RDP server with H.264 EGFX video, PipeWire audio, native Linux cursors, and KDE krdpserverrc compatibility.
+badges:
+  ci: false
+  release: false
+  license: false
+quick_start: |
+  Requires Wayland with XDG Desktop Portal, PipeWire, and build dependencies (`pipewire-devel`, `clang-devel`, `pam-devel`, `nasm`), or use `.devcontainer/`.
+
+  ```bash
+  # 1. Build the release binary
+  cargo build --release
+
+  # 2. Verify resolved settings (reads ferrdprc or KDE krdpserverrc)
+  ./target/release/ferrdp --check-config
+
+  # 3. Start the RDP server
+  RUST_LOG=ferrdp=info,ironrdp_server=info ./target/release/ferrdp
+  ```
+highlights:
+  - H.264 EGFX video streaming with full-range BT.709 color, aspect-preserving letterboxing, and automatic bitmap/RFX fallback (`--no-h264`).
+  - Desktop audio redirection over `rdpsnd` captured directly from PipeWire (`--no-audio` to disable).
+  - Native Linux cursors (`SPA_META_Cursor`), pure-Rust Wayland EIS input (`reis`), and Wayland clipboard sync (`cliprdr`).
+  - Drop-in compatibility with KDE Plasma's `krdpserverrc`, `krdp-serverstaterc`, certificates, and Secret Service (`KRDP`) credentials, with Hybrid/NLA and PAM authentication.
+license:
+  type: false

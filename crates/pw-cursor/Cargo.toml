@@ -10,3 +10,6 @@ libspa.workspace = true
 libspa-sys.workspace = true
 pipewire.workspace = true
 pipewire-sys.workspace = true
+
+[lints]
+workspace = true
