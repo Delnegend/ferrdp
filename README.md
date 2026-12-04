@@ -12,7 +12,7 @@
 
 ## Quick Start
 
-Requires Wayland with XDG Desktop Portal, PipeWire, and build dependencies (`pipewire-devel`, `clang-devel`, `pam-devel`, `nasm`), or use `.devcontainer/`.
+Requires Wayland with XDG Desktop Portal, PipeWire, and build dependencies (`pipewire-devel`, `clang-devel`, `libva-devel`, `pam-devel`, `nasm`), or use `.devcontainer/`.
 
 ```bash
 # 1. Build the release binary
@@ -27,7 +27,7 @@ RUST_LOG=ferrdp=info,ironrdp_server=info ./target/release/ferrdp
 
 ## Highlights
 
-- H.264 EGFX video streaming with full-range BT.709 color, aspect-preserving letterboxing, and automatic bitmap/RFX fallback (`--no-h264`).
+- Hardware-accelerated VA-API H.264 EGFX video streaming (automatic `OpenH264` software fallback) with full-range BT.709 color, aspect-preserving letterboxing, and bitmap/RFX fallback (`--no-h264`).
 - Desktop audio redirection over `rdpsnd` captured directly from PipeWire (`--no-audio` to disable).
 - Native Linux cursors (`SPA_META_Cursor`), pure-Rust Wayland EIS input (`reis`), and Wayland clipboard sync (`cliprdr`).
 - Drop-in compatibility with KDE Plasma's `krdpserverrc`, `krdp-serverstaterc`, certificates, and Secret Service (`KRDP`) credentials, with Hybrid/NLA and PAM authentication.
