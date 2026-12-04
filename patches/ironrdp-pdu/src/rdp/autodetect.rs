@@ -384,7 +384,7 @@ impl<'de> Decode<'de> for AutoDetectRequest {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_size!(in: src, size: HEADER_MIN_SIZE);
 
-        // headerLength consumed but not validated — the requestType determines the layout.
+        // headerLength consumed but not validated - the requestType determines the layout.
         let _header_length = src.read_u8();
 
         let header_type_id = src.read_u8();
@@ -632,7 +632,7 @@ impl<'de> Decode<'de> for AutoDetectResponse {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_size!(in: src, size: HEADER_MIN_SIZE);
 
-        // headerLength consumed but not validated — the response_type determines the layout.
+        // headerLength consumed but not validated - the response_type determines the layout.
         let _header_length = src.read_u8();
 
         let header_type_id = src.read_u8();

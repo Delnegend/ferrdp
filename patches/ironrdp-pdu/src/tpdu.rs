@@ -50,7 +50,7 @@ impl From<TpduCode> for u8 {
 ///
 /// TPDUs are defined in:
 ///
-/// - <http://www.itu.int/rec/T-REC-X.224-199511-I/> — X.224: Information technology - Open Systems
+/// - <http://www.itu.int/rec/T-REC-X.224-199511-I/> - X.224: Information technology - Open Systems
 ///   Interconnection - Protocol for providing the connection-mode transport service
 /// - RDP uses only TPDUs of class 0, the "simple class" defined in section 8 of X.224
 ///
@@ -88,11 +88,11 @@ pub struct TpduHeader {
     /// parameters, but excluding the length indicator field and user data, if any.
     ///
     /// ```diagram
-    /// ———————————————————————————————————————————————
+    /// -----------------------------------------------
     /// | LI | Fixed part | Variable part | User data |
-    /// |————|————————————|———————————————|———————————|
-    /// |    | <—————————— LI ——————————> |           |
-    /// | <—————————— Header ———————————> |           |
+    /// |----|------------|---------------|-----------|
+    /// |    | <---------- LI ----------> |           |
+    /// | <---------- Header -----------> |           |
     /// ```
     pub li: u8,
     /// TPDU code, used to define the structure of the remaining header.

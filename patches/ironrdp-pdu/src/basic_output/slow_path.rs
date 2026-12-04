@@ -6,8 +6,8 @@
 // to their fast-path counterparts.
 //
 // References:
-//   [MS-RDPBCGR] 2.2.9.1.1.3   — Slow-Path Graphics Update
-//   [MS-RDPBCGR] 2.2.9.1.1.4   — Slow-Path Pointer Update
+//   [MS-RDPBCGR] 2.2.9.1.1.3   - Slow-Path Graphics Update
+//   [MS-RDPBCGR] 2.2.9.1.1.4   - Slow-Path Pointer Update
 
 use ironrdp_core::{Decode as _, DecodeResult, ReadCursor, ensure_size, invalid_field_err};
 
@@ -82,9 +82,9 @@ pub enum PointerMessageType {
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u32)]
 pub enum SystemPointerType {
-    /// SYSPTR_NULL — hide the pointer
+    /// SYSPTR_NULL - hide the pointer
     Null = 0x0000_0000,
-    /// SYSPTR_DEFAULT — show the OS default pointer
+    /// SYSPTR_DEFAULT - show the OS default pointer
     Default = 0x0000_7F00,
 }
 

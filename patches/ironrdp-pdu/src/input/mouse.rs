@@ -81,7 +81,7 @@ impl<'de> Decode<'de> for MousePdu {
         // 9-bit value, not an independent "negate this magnitude" flag. So a byte
         // of 0xFF with WHEEL_NEGATIVE set means -1, not -255. This must mirror
         // `encode` above, which already produces a proper two's-complement byte
-        // via a truncating cast (`self.number_of_wheel_rotation_units as u8`) —
+        // via a truncating cast (`self.number_of_wheel_rotation_units as u8`) -
         // without this, `decode(encode(x))` does not round-trip for x < 0.
         let number_of_wheel_rotation_units = if flags.contains(PointerFlags::WHEEL_NEGATIVE) {
             i16::from(wheel_rotations_bits) - 0x100
@@ -140,7 +140,7 @@ mod tests {
         // (sign-magnitude) instead of -1 (two's complement, matching encode).
         //
         // The wire field is 9-bit two's complement, so its representable domain
-        // is [-256, 255] (wider than i8, narrower than i16) — iterate that exact
+        // is [-256, 255] (wider than i8, narrower than i16) - iterate that exact
         // range rather than i8::MIN..=i8::MAX so this test documents (and checks)
         // the real contract, not an arbitrary subset of it.
         for value in -256i16..=255i16 {

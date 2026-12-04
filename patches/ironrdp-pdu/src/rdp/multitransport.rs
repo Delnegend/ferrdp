@@ -59,7 +59,7 @@ impl RequestedProtocol {
 /// echoed by the client in the tunnel creation request over the new
 /// transport, binding the two connections together.
 ///
-/// A server may send up to two of these — one for reliable and one for
+/// A server may send up to two of these - one for reliable and one for
 /// lossy UDP.
 ///
 /// Defined in [\[MS-RDPBCGR\] 2.2.15.1].
@@ -164,7 +164,7 @@ impl MultitransportResponsePdu {
         + 4 /* requestId */
         + 4 /* hrResponse */;
 
-    /// `S_OK` — multitransport connection established.
+    /// `S_OK` - multitransport connection established.
     ///
     /// Per [\[MS-RDPBCGR\] 2.2.15.2], this MUST only be sent to servers that
     /// advertised `SOFTSYNC_TCP_TO_UDP` in the GCC `MultiTransportChannelData`.
@@ -172,7 +172,7 @@ impl MultitransportResponsePdu {
     /// [\[MS-RDPBCGR\] 2.2.15.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/44044233-e498-46f8-8e16-1ffa595a8e8b
     pub const S_OK: u32 = 0x0000_0000;
 
-    /// `E_ABORT` — client was unable to establish the multitransport connection.
+    /// `E_ABORT` - client was unable to establish the multitransport connection.
     pub const E_ABORT: u32 = 0x8000_4004;
 
     /// Create a success response for the given request ID.
