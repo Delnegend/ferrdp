@@ -1,0 +1,11 @@
+# Rust build artifacts
+/target/
+
+# Reference upstream C++ KRdp implementation and early FFI prototype
+/references/
+
+# Local caches and editor files
+.cache/
+*.swp
+*.swo
+.DS_Store

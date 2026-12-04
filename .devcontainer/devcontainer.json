@@ -1,0 +1,32 @@
+{
+	"name": "ferrdp",
+	"build": {
+		"dockerfile": "Dockerfile"
+	},
+	"containerUser": "dev",
+	"remoteUser": "dev",
+	"mounts": [
+		"source=${localEnv:SSH_AUTH_SOCK},target=/ssh-agent,type=bind"
+	],
+	"containerEnv": {
+		"SSH_AUTH_SOCK": "/ssh-agent"
+	},
+	"runArgs": [
+		"--hostname=ferrdp",
+		"--security-opt",
+		"label=disable",
+		"--userns=keep-id",
+		"-v",
+		"krdp-cargo-cache:/home/dev/.cargo"
+	],
+	"customizations": {
+		"vscode": {
+			"extensions": [
+				"rust-lang.rust-analyzer"
+			],
+			"settings": {
+				"terminal.integrated.defaultProfile.linux": "bash"
+			}
+		}
+	}
+}
