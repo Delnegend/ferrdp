@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::cursor::CursorCache;
-use crate::egfx::{EgfxH264Submitter, EgfxWakeEvent, SubmitOutcome};
+use crate::egfx::{EgfxH264Submitter, EgfxWakeEvent, RawVideoFrame, SubmitOutcome};
 use crate::eis::PointerMappingState;
 
 /// Ensures `pipewire::init()` is invoked once per process for video capture.
@@ -140,17 +140,21 @@ impl Drop for PipeWireVideoCapture {
     }
 }
 
-/// Latest scaled desktop frame retained for event-driven EGFX readiness/ACK flushes.
+/// Latest deferred raw frame retained only while EGFX is negotiating or backpressured.
 struct CachedFrame {
-    /// Frame width in pixels.
-    width: u16,
-    /// Frame height in pixels.
-    height: u16,
+    /// Captured `PipeWire` source width in pixels.
+    src_width: u16,
+    /// Captured `PipeWire` source height in pixels.
+    src_height: u16,
+    /// Client-negotiated target output width in pixels.
+    dst_width: u16,
+    /// Client-negotiated target output height in pixels.
+    dst_height: u16,
     /// Pixel format matching `data`.
     pixel_format: PixelFormat,
-    /// Row stride in bytes.
+    /// Source row stride in bytes.
     stride: usize,
-    /// Tightly packed or strided 32-bit pixel buffer.
+    /// Copied source pixel bytes retained until EGFX wakes and sends the frame.
     data: Vec<u8>,
 }
 
@@ -158,10 +162,36 @@ struct CachedFrame {
 struct SharedCaptureState {
     /// Optional H.264 EGFX submitter when H.264 is enabled.
     egfx: Option<EgfxH264Submitter>,
-    /// Most recently captured frame ready to flush once EGFX opens or ACKs.
-    last_frame: Option<CachedFrame>,
+    /// Deferred raw frame cached only while EGFX is negotiating or backpressured.
+    cached_frame: Option<CachedFrame>,
     /// Set when a frame was deferred due to EGFX negotiation or backpressure.
     pending_egfx_frame: bool,
+}
+
+impl SharedCaptureState {
+    /// Stores `raw` into the deferred frame cache, reusing an existing buffer when possible.
+    fn cache_deferred(&mut self, raw: &RawVideoFrame<'_>) {
+        if let Some(existing) = self.cached_frame.as_mut() {
+            existing.src_width = raw.src_width;
+            existing.src_height = raw.src_height;
+            existing.dst_width = raw.dst_width;
+            existing.dst_height = raw.dst_height;
+            existing.pixel_format = raw.pixel_format;
+            existing.stride = raw.stride;
+            existing.data.clear();
+            existing.data.extend_from_slice(raw.bytes);
+        } else {
+            self.cached_frame = Some(CachedFrame {
+                src_width: raw.src_width,
+                src_height: raw.src_height,
+                dst_width: raw.dst_width,
+                dst_height: raw.dst_height,
+                pixel_format: raw.pixel_format,
+                stride: raw.stride,
+                data: raw.bytes.to_vec(),
+            });
+        }
+    }
 }
 
 /// Per-stream listener state stored inside the `PipeWire` video callback context.
@@ -429,58 +459,36 @@ fn update_pointer_viewport(
     }
 }
 
-/// Caches the prepared frame and submits it via EGFX H.264 or legacy bitmap fallback.
-fn submit_prepared_frame(
-    state: &VideoListenerState,
-    width: NonZeroU16,
-    height: NonZeroU16,
-    out_slice: &[u8],
-    out_stride: usize,
+/// Sends a legacy bitmap update, letterboxing into `scaled_buf` only when source and target sizes differ.
+fn emit_bitmap_fallback(
+    updates_tx: &mpsc::Sender<DisplayUpdate>,
+    raw: &RawVideoFrame<'_>,
+    scaled_buf: &mut Vec<u8>,
 ) {
-    let Some(nz_stride) = NonZeroUsize::new(out_stride) else {
-        return;
-    };
-
-    let mut shared = state.shared.borrow_mut();
-    shared.last_frame = Some(CachedFrame {
-        width: width.get(),
-        height: height.get(),
-        pixel_format: state.pixel_format,
-        stride: out_stride,
-        data: out_slice.to_vec(),
-    });
-
-    let ts_ms = elapsed_ms_u32(state.started_at);
-    if let Some(egfx) = shared.egfx.as_mut() {
-        match egfx.submit_frame(
-            width.get(),
-            height.get(),
-            state.pixel_format,
-            out_slice,
-            out_stride,
-            ts_ms,
-        ) {
-            SubmitOutcome::Sent => {
-                shared.pending_egfx_frame = false;
-                return;
-            }
-            SubmitOutcome::Deferred => {
-                shared.pending_egfx_frame = true;
-                return;
-            }
-            SubmitOutcome::FallbackToBitmap => {
-                shared.pending_egfx_frame = false;
-            }
-        }
-    }
-    drop(shared);
-
+    let (out_slice, out_stride): (&[u8], usize) =
+        if raw.dst_width == raw.src_width && raw.dst_height == raw.src_height {
+            (raw.bytes, raw.stride)
+        } else {
+            scale_rgba_letterbox(
+                raw.bytes,
+                usize::from(raw.src_width),
+                usize::from(raw.src_height),
+                raw.stride,
+                usize::from(raw.dst_width),
+                usize::from(raw.dst_height),
+                scaled_buf,
+            );
+            (
+                scaled_buf.as_slice(),
+                usize::from(raw.dst_width).saturating_mul(4),
+            )
+        };
     send_bitmap_update(
-        &state.updates_tx,
-        width.get(),
-        height.get(),
-        state.pixel_format,
-        nz_stride.get(),
+        updates_tx,
+        raw.dst_width,
+        raw.dst_height,
+        raw.pixel_format,
+        out_stride,
         out_slice,
     );
 }
@@ -528,43 +536,55 @@ fn handle_process_buffer(stream: &pw::stream::Stream, state: &mut VideoListenerS
         } else {
             state.height
         };
-        let (Some(width), Some(height)) = (NonZeroU16::new(dst_w), NonZeroU16::new(dst_h)) else {
+        if dst_w == 0 || dst_h == 0 {
             return;
+        }
+
+        let vp = compute_letterbox_rect(
+            usize::from(state.width),
+            usize::from(state.height),
+            usize::from(dst_w),
+            usize::from(dst_h),
+        );
+        update_pointer_viewport(&state.pointer_mapping, dst_w, dst_h, vp);
+
+        let raw = RawVideoFrame {
+            src_width: state.width,
+            src_height: state.height,
+            dst_width: dst_w,
+            dst_height: dst_h,
+            pixel_format: state.pixel_format,
+            bytes: src_slice,
+            stride,
         };
 
-        let (out_slice, out_stride): (&[u8], usize) =
-            if dst_w == state.width && dst_h == state.height {
-                update_pointer_viewport(
-                    &state.pointer_mapping,
-                    dst_w,
-                    dst_h,
-                    ViewportRect {
-                        x: 0,
-                        y: 0,
-                        width: usize::from(dst_w),
-                        height: usize::from(dst_h),
-                    },
-                );
-                (src_slice, stride)
-            } else {
-                let vp = scale_rgba_letterbox(
-                    src_slice,
-                    usize::from(state.width),
-                    usize::from(state.height),
-                    stride,
-                    usize::from(dst_w),
-                    usize::from(dst_h),
-                    &mut state.scaled_buf,
-                );
-                update_pointer_viewport(&state.pointer_mapping, dst_w, dst_h, vp);
-                (&state.scaled_buf, usize::from(dst_w).saturating_mul(4))
-            };
+        let ts_ms = elapsed_ms_u32(state.started_at);
+        let mut shared = state.shared.borrow_mut();
+        if let Some(egfx) = shared.egfx.as_mut() {
+            match egfx.submit_frame(&raw, ts_ms) {
+                SubmitOutcome::Sent => {
+                    shared.pending_egfx_frame = false;
+                    shared.cached_frame = None;
+                    return;
+                }
+                SubmitOutcome::Deferred => {
+                    shared.pending_egfx_frame = true;
+                    shared.cache_deferred(&raw);
+                    return;
+                }
+                SubmitOutcome::FallbackToBitmap => {
+                    shared.pending_egfx_frame = false;
+                    shared.cached_frame = None;
+                }
+            }
+        }
+        drop(shared);
 
-        submit_prepared_frame(state, width, height, out_slice, out_stride);
+        emit_bitmap_fallback(&state.updates_tx, &raw, &mut state.scaled_buf);
     });
 }
 
-/// Drains lock-free EGFX wake notifications and flushes the latest cached frame if needed.
+/// Drains lock-free EGFX wake notifications and flushes the latest deferred frame if needed.
 fn handle_egfx_wake(
     reader: &UnixDatagram,
     wake_flags: &AtomicU8,
@@ -585,33 +605,53 @@ fn handle_egfx_wake(
     if !should_flush {
         return;
     }
-    let Some(frame) = state.last_frame.as_ref() else {
-        return;
-    };
-    let width = frame.width;
-    let height = frame.height;
-    let pixel_format = frame.pixel_format;
-    let stride = frame.stride;
-    let data = frame.data.clone();
-    let ts_ms = elapsed_ms_u32(started_at);
 
-    let outcome = state
-        .egfx
-        .as_mut()
-        .map(|egfx| egfx.submit_frame(width, height, pixel_format, &data, stride, ts_ms));
+    let ts_ms = elapsed_ms_u32(started_at);
+    let outcome = {
+        let SharedCaptureState {
+            egfx, cached_frame, ..
+        } = &mut *state;
+        let (Some(submitter), Some(frame)) = (egfx.as_mut(), cached_frame.as_ref()) else {
+            return;
+        };
+        let raw = RawVideoFrame {
+            src_width: frame.src_width,
+            src_height: frame.src_height,
+            dst_width: frame.dst_width,
+            dst_height: frame.dst_height,
+            pixel_format: frame.pixel_format,
+            bytes: &frame.data,
+            stride: frame.stride,
+        };
+        submitter.submit_frame(&raw, ts_ms)
+    };
+
     match outcome {
-        Some(SubmitOutcome::Sent) => {
+        SubmitOutcome::Sent => {
             state.pending_egfx_frame = false;
+            state.cached_frame = None;
         }
-        Some(SubmitOutcome::Deferred) => {
+        SubmitOutcome::Deferred => {
             state.pending_egfx_frame = true;
         }
-        Some(SubmitOutcome::FallbackToBitmap) => {
+        SubmitOutcome::FallbackToBitmap => {
             state.pending_egfx_frame = false;
+            let fallback = state.cached_frame.take();
             drop(state);
-            send_bitmap_update(updates_tx, width, height, pixel_format, stride, &data);
+            if let Some(frame) = fallback {
+                let raw = RawVideoFrame {
+                    src_width: frame.src_width,
+                    src_height: frame.src_height,
+                    dst_width: frame.dst_width,
+                    dst_height: frame.dst_height,
+                    pixel_format: frame.pixel_format,
+                    bytes: &frame.data,
+                    stride: frame.stride,
+                };
+                let mut scaled_buf = Vec::new();
+                emit_bitmap_fallback(updates_tx, &raw, &mut scaled_buf);
+            }
         }
-        None => {}
     }
 }
 
@@ -691,7 +731,7 @@ fn run_video_capture_loop(
     let started_at = Instant::now();
     let shared = Rc::new(RefCell::new(SharedCaptureState {
         egfx,
-        last_frame: None,
+        cached_frame: None,
         pending_egfx_frame: false,
     }));
 
@@ -843,15 +883,27 @@ pub fn scale_rgba_letterbox(
 ) -> ViewportRect {
     let dst_stride = dst_w.saturating_mul(4);
     dst.resize(dst_stride.saturating_mul(dst_h), 0);
-    // Fill opaque black bars (B=0, G=0, R=0, A=255).
-    for px in dst.as_chunks_mut::<4>().0 {
-        *px = [0, 0, 0, 255];
-    }
 
     let vp = compute_letterbox_rect(src_w, src_h, dst_w, dst_h);
+    let has_bars = vp.x > 0 || vp.y > 0 || vp.width < dst_w || vp.height < dst_h;
+    if has_bars || src_w == 0 || src_h == 0 || vp.width == 0 || vp.height == 0 {
+        // Fill opaque black bars (B=0, G=0, R=0, A=255) only when letterbox edges exist.
+        for px in dst.as_chunks_mut::<4>().0 {
+            *px = [0, 0, 0, 255];
+        }
+    }
     if src_w == 0 || src_h == 0 || vp.width == 0 || vp.height == 0 || dst_stride == 0 {
         return vp;
     }
+
+    let x_map: Vec<usize> = (0..vp.width)
+        .map(|wx| {
+            wx.saturating_mul(src_w)
+                .checked_div(vp.width)
+                .unwrap_or(0)
+                .saturating_mul(4)
+        })
+        .collect();
 
     for (wy, dst_row) in dst
         .chunks_exact_mut(dst_stride)
@@ -861,16 +913,11 @@ pub fn scale_rgba_letterbox(
     {
         let src_y = wy.saturating_mul(src_h).checked_div(vp.height).unwrap_or(0);
         let src_row_offset = src_y.saturating_mul(src_stride);
-        for (wx, out_px) in dst_row
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .skip(vp.x)
-            .take(vp.width)
-            .enumerate()
+        for (&src_x_off, out_px) in x_map
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut().skip(vp.x))
         {
-            let src_x = wx.saturating_mul(src_w).checked_div(vp.width).unwrap_or(0);
-            let src_offset = src_row_offset.saturating_add(src_x.saturating_mul(4));
+            let src_offset = src_row_offset.saturating_add(src_x_off);
             if let Some(in_px) = src.get(src_offset..src_offset.saturating_add(4)) {
                 out_px.copy_from_slice(in_px);
             }

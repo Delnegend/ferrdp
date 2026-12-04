@@ -15,12 +15,14 @@ use ironrdp_server::{
 use ironrdp_svc::ChannelFlags;
 use openh264::OpenH264API;
 use openh264::encoder::{
-    BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Level, Profile, RateControlMode,
-    SpsPpsStrategy, UsageType, VuiConfig,
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Level, Profile,
+    RateControlMode, SpsPpsStrategy, UsageType, VuiConfig,
 };
 use openh264::formats::YUVSlices;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+
+use crate::video::compute_letterbox_rect;
 
 /// Event-driven wakeup signals sent from the EGFX DVC handler to the `PipeWire` capture loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +225,75 @@ impl GraphicsPipelineHandler for FerrdpGfxHandler {
     }
 }
 
+/// Borrowed raw 32-bit desktop frame passed directly from `PipeWire` capture into EGFX.
+pub struct RawVideoFrame<'a> {
+    /// Captured `PipeWire` source frame width in pixels.
+    pub src_width: u16,
+    /// Captured `PipeWire` source frame height in pixels.
+    pub src_height: u16,
+    /// Client-negotiated target output width in pixels.
+    pub dst_width: u16,
+    /// Client-negotiated target output height in pixels.
+    pub dst_height: u16,
+    /// Source pixel layout (`BgrX32`, `BgrA32`, `RgbX32`, or `RgbA32`).
+    pub pixel_format: PixelFormat,
+    /// Mapped source pixel bytes covering at least `stride * src_height`.
+    pub bytes: &'a [u8],
+    /// Source row stride in bytes.
+    pub stride: usize,
+}
+
+/// Precomputed nearest-neighbor letterbox lookup tables mapping destination coordinates
+/// directly into source byte offsets without per-pixel division.
+#[derive(Default)]
+struct ScaleMapCache {
+    /// Geometry key `(src_w, src_h, dst_w, dst_h, stride)` that generated `x_map` and `y_map`.
+    key: (usize, usize, usize, usize, usize),
+    /// Per-column source byte offset inside a row, or `None` for horizontal black bars.
+    x_map: Vec<Option<usize>>,
+    /// Per-row source byte offset inside the frame, or `None` for vertical black bars.
+    y_map: Vec<Option<usize>>,
+}
+
+impl ScaleMapCache {
+    /// Recomputes `x_map` and `y_map` only when source/destination geometry or stride changes.
+    fn update(&mut self, src_w: usize, src_h: usize, dst_w: usize, dst_h: usize, stride: usize) {
+        let key = (src_w, src_h, dst_w, dst_h, stride);
+        if self.key == key {
+            return;
+        }
+        self.key = key;
+        self.x_map.clear();
+        self.y_map.clear();
+
+        let vp = compute_letterbox_rect(src_w, src_h, dst_w, dst_h);
+        let x_end = vp.x.saturating_add(vp.width);
+        let y_end = vp.y.saturating_add(vp.height);
+
+        self.x_map.reserve(dst_w);
+        for dst_x in 0..dst_w {
+            if dst_x >= vp.x && dst_x < x_end && vp.width > 0 {
+                let wx = dst_x.saturating_sub(vp.x);
+                let src_x = wx.saturating_mul(src_w).checked_div(vp.width).unwrap_or(0);
+                self.x_map.push(Some(src_x.saturating_mul(4)));
+            } else {
+                self.x_map.push(None);
+            }
+        }
+
+        self.y_map.reserve(dst_h);
+        for dst_y in 0..dst_h {
+            if dst_y >= vp.y && dst_y < y_end && vp.height > 0 {
+                let wy = dst_y.saturating_sub(vp.y);
+                let src_y = wy.saturating_mul(src_h).checked_div(vp.height).unwrap_or(0);
+                self.y_map.push(Some(src_y.saturating_mul(stride)));
+            } else {
+                self.y_map.push(None);
+            }
+        }
+    }
+}
+
 /// Encodes raw BGRA/RGBA desktop frames to H.264 Annex-B bitstreams using `OpenH264`
 /// and submits them over `ironrdp-egfx` (`AVC420`) when a client has negotiated EGFX.
 pub struct EgfxH264Submitter {
@@ -234,6 +305,10 @@ pub struct EgfxH264Submitter {
     encoder: Option<Encoder>,
     /// Dimensions `(width, height)` currently configured on `encoder`.
     encoded_size: (u16, u16),
+    /// Cached scaling and letterboxing coordinate lookup tables.
+    scale_map: ScaleMapCache,
+    /// 128-bit fingerprint of the last encoded YUV frame for duplicate-frame skipping.
+    last_frame_hash: Option<(u64, u64)>,
     /// Reusable full-range Y plane buffer.
     y_plane: Vec<u8>,
     /// Reusable subsampled U plane buffer.
@@ -264,6 +339,8 @@ impl EgfxH264Submitter {
             quality: quality.min(100),
             encoder: None,
             encoded_size: (0, 0),
+            scale_map: ScaleMapCache::default(),
+            last_frame_hash: None,
             y_plane: Vec::new(),
             u_plane: Vec::new(),
             v_plane: Vec::new(),
@@ -366,26 +443,19 @@ impl EgfxH264Submitter {
         })
     }
 
-    /// Submits a desktop frame over EGFX H.264 AVC420.
+    /// Submits a raw desktop frame over EGFX H.264 AVC420, fusing scaling, letterboxing,
+    /// and BGRA-to-YUV420 conversion directly into the encoder planes.
     ///
     /// While EGFX is negotiating or backpressured, returns [`SubmitOutcome::Deferred`] so
     /// the caller never interleaves legacy `FastPath` bitmaps with EGFX startup.
-    pub fn submit_frame(
-        &mut self,
-        width: u16,
-        height: u16,
-        pixel_format: PixelFormat,
-        frame_bytes: &[u8],
-        stride: usize,
-        timestamp_ms: u32,
-    ) -> SubmitOutcome {
+    pub fn submit_frame(&mut self, frame: &RawVideoFrame<'_>, timestamp_ms: u32) -> SubmitOutcome {
         if !self.shared.is_ready() {
             return SubmitOutcome::Deferred;
         }
 
         // H.264 4:2:0 requires even dimensions >= 2x2.
-        let enc_w = width & !1;
-        let enc_h = height & !1;
+        let enc_w = frame.dst_width & !1;
+        let enc_h = frame.dst_height & !1;
         if enc_w < 2 || enc_h < 2 {
             return SubmitOutcome::FallbackToBitmap;
         }
@@ -395,15 +465,9 @@ impl EgfxH264Submitter {
             Err(outcome) => return outcome,
         };
 
-        let h264_bytes = match self.encode_frame_h264(
-            enc_w,
-            enc_h,
-            pixel_format,
-            frame_bytes,
-            stride,
-            prep.needs_keyframe,
-        ) {
-            Ok(bytes) if !bytes.is_empty() => bytes,
+        let h264_bytes = match self.encode_frame_h264(frame, enc_w, enc_h, prep.needs_keyframe) {
+            Ok(Some(bytes)) if !bytes.is_empty() => bytes,
+            Ok(None) => return SubmitOutcome::Sent,
             Ok(_) => return SubmitOutcome::Deferred,
             Err(err) => {
                 warn!(error = %err, "OpenH264 frame encoding failed; falling back to bitmap");
@@ -457,60 +521,82 @@ impl EgfxH264Submitter {
         }
     }
 
-    /// Converts `frame_bytes` to full-range BT.709 YUV420 and encodes an H.264 Annex-B bitstream.
+    /// Ensures the `OpenH264` encoder and YUV420 buffers match `(enc_w, enc_h)`.
+    fn ensure_encoder(&mut self, enc_w: u16, enc_h: u16) -> Result<()> {
+        if self.encoder.is_some() && self.encoded_size == (enc_w, enc_h) {
+            return Ok(());
+        }
+        // Use strict H.264 Baseline Profile with full-range BT.709 VUI (matching KDE
+        // KRdp's H264Baseline + ColorRange::Full), low complexity for minimal CPU usage,
+        // and infinite GOP (0) since RDP runs over lossless TCP.
+        let config = EncoderConfig::new()
+            .bitrate(BitRate::from_bps(quality_to_bitrate_bps(self.quality)))
+            .max_frame_rate(FrameRate::from_hz(60.0))
+            .usage_type(UsageType::CameraVideoRealTime)
+            .rate_control_mode(RateControlMode::Bufferbased)
+            .profile(Profile::Baseline)
+            .level(Level::Level_5_1)
+            .vui(VuiConfig::bt709_full())
+            .sps_pps_strategy(SpsPpsStrategy::ConstantId)
+            .intra_frame_period(IntraFramePeriod::from_num_frames(0))
+            .complexity(Complexity::Low)
+            .long_term_reference(false)
+            .adaptive_quantization(false)
+            .background_detection(false)
+            .skip_frames(false)
+            .debug(false);
+        let encoder = Encoder::with_api_config(OpenH264API::from_source(), config)
+            .context("initializing OpenH264 encoder")?;
+        self.encoder = Some(encoder);
+        self.encoded_size = (enc_w, enc_h);
+        self.last_frame_hash = None;
+        let w = usize::from(enc_w);
+        let h = usize::from(enc_h);
+        let chroma_len = (w / 2).saturating_mul(h / 2);
+        self.y_plane.resize(w.saturating_mul(h), 0);
+        self.u_plane.resize(chroma_len, 128);
+        self.v_plane.resize(chroma_len, 128);
+        Ok(())
+    }
+
+    /// Scales, letterboxes, and converts `frame` to full-range BT.709 YUV420 and encodes
+    /// an H.264 Annex-B bitstream, returning `Ok(None)` when the frame is unchanged.
     fn encode_frame_h264(
         &mut self,
-        width: u16,
-        height: u16,
-        pixel_format: PixelFormat,
-        frame_bytes: &[u8],
-        stride: usize,
+        frame: &RawVideoFrame<'_>,
+        enc_w: u16,
+        enc_h: u16,
         force_keyframe: bool,
-    ) -> Result<Vec<u8>> {
-        if self.encoder.is_none() || self.encoded_size != (width, height) {
-            // Use strict H.264 Baseline Profile with full-range BT.709 VUI (matching KDE
-            // KRdp's H264Baseline + ColorRange::Full) so Windows Media Foundation / DXVA
-            // decoders in mstsc and Windows App decode frames reliably without washout.
-            let config = EncoderConfig::new()
-                .bitrate(BitRate::from_bps(quality_to_bitrate_bps(self.quality)))
-                .max_frame_rate(FrameRate::from_hz(60.0))
-                .usage_type(UsageType::CameraVideoRealTime)
-                .rate_control_mode(RateControlMode::Bufferbased)
-                .profile(Profile::Baseline)
-                .level(Level::Level_5_1)
-                .vui(VuiConfig::bt709_full())
-                .sps_pps_strategy(SpsPpsStrategy::ConstantId)
-                .intra_frame_period(IntraFramePeriod::from_num_frames(60))
-                .long_term_reference(false)
-                .adaptive_quantization(false)
-                .background_detection(false)
-                .skip_frames(false)
-                .debug(false);
-            let encoder = Encoder::with_api_config(OpenH264API::from_source(), config)
-                .context("initializing OpenH264 encoder")?;
-            self.encoder = Some(encoder);
-            self.encoded_size = (width, height);
-            let w = usize::from(width);
-            let h = usize::from(height);
-            let chroma_len = (w / 2).saturating_mul(h / 2);
-            self.y_plane.resize(w.saturating_mul(h), 0);
-            self.u_plane.resize(chroma_len, 128);
-            self.v_plane.resize(chroma_len, 128);
-        }
+    ) -> Result<Option<Vec<u8>>> {
+        self.ensure_encoder(enc_w, enc_h)?;
 
-        let w = usize::from(width);
-        let h = usize::from(height);
-        let is_bgra = matches!(pixel_format, PixelFormat::BgrX32 | PixelFormat::BgrA32);
-        convert_rgba_to_full_range_yuv420(
-            frame_bytes,
+        let src_w = usize::from(frame.src_width);
+        let src_h = usize::from(frame.src_height);
+        let w = usize::from(enc_w);
+        let h = usize::from(enc_h);
+        let is_bgra = matches!(
+            frame.pixel_format,
+            PixelFormat::BgrX32 | PixelFormat::BgrA32
+        );
+        self.scale_map.update(src_w, src_h, w, h, frame.stride);
+        convert_scaled_rgba_to_full_range_yuv420(
+            frame.bytes,
+            src_w,
+            src_h,
+            frame.stride,
             w,
             h,
-            stride,
             is_bgra,
+            &self.scale_map,
             &mut self.y_plane,
             &mut self.u_plane,
             &mut self.v_plane,
         )?;
+
+        let frame_hash = fingerprint_yuv(&self.y_plane, &self.u_plane, &self.v_plane);
+        if !force_keyframe && self.last_frame_hash == Some(frame_hash) {
+            return Ok(None);
+        }
 
         let yuv = YUVSlices::new(
             (&self.y_plane, &self.u_plane, &self.v_plane),
@@ -523,7 +609,8 @@ impl EgfxH264Submitter {
             encoder.force_intra_frame();
         }
         let bitstream = encoder.encode(&yuv).context("encoding H.264 frame")?;
-        Ok(bitstream.to_vec())
+        self.last_frame_hash = Some(frame_hash);
+        Ok(Some(bitstream.to_vec()))
     }
 }
 
@@ -540,70 +627,88 @@ fn extract_rgb(px: &[u8], is_bgra: bool) -> (i32, i32, i32) {
     }
 }
 
-/// Converts a 32-bit BGRA/RGBA frame directly into full-range (0..=255) BT.709 YUV420
-/// planes as required by MS-RDPEGFX AVC420 (preventing limited-range 16..235 washout).
+/// Reads one RGB pixel from `src_row` at an optional byte offset (`None` yields black bar RGB).
+#[inline]
+fn sample_row_rgb(src_row: Option<&[u8]>, x_off: Option<usize>, is_bgra: bool) -> (i32, i32, i32) {
+    let (Some(row), Some(off)) = (src_row, x_off) else {
+        return (0, 0, 0);
+    };
+    let Some(px) = row.get(off..off.saturating_add(4)) else {
+        return (0, 0, 0);
+    };
+    extract_rgb(px, is_bgra)
+}
+
+/// Fuses scaling, letterboxing, and 32-bit BGRA/RGBA conversion directly into full-range
+/// (0..=255) BT.709 YUV420 planes as required by MS-RDPEGFX AVC420.
 #[allow(clippy::too_many_arguments)]
-fn convert_rgba_to_full_range_yuv420(
+fn convert_scaled_rgba_to_full_range_yuv420(
     src: &[u8],
-    width: usize,
-    height: usize,
+    src_w: usize,
+    src_h: usize,
     stride: usize,
+    dst_w: usize,
+    dst_h: usize,
     is_bgra: bool,
+    scale_map: &ScaleMapCache,
     y_plane: &mut [u8],
     u_plane: &mut [u8],
     v_plane: &mut [u8],
 ) -> Result<()> {
-    let row_bytes = width.saturating_mul(4);
-    let half_w = width / 2;
-    let half_h = height / 2;
-    if stride < row_bytes
-        || src.len() < stride.saturating_mul(height)
-        || y_plane.len() < width.saturating_mul(height)
+    let src_row_bytes = src_w.saturating_mul(4);
+    let half_w = dst_w / 2;
+    let half_h = dst_h / 2;
+    if stride < src_row_bytes
+        || src.len() < stride.saturating_mul(src_h)
+        || y_plane.len() < dst_w.saturating_mul(dst_h)
         || u_plane.len() < half_w.saturating_mul(half_h)
         || v_plane.len() < half_w.saturating_mul(half_h)
     {
         anyhow::bail!("video frame or YUV plane shorter than expected dimensions");
     }
 
-    let y_pair_len = width.saturating_mul(2);
-    for (by, ((y_pair, u_row), v_row)) in y_plane
-        .chunks_exact_mut(y_pair_len)
+    let y_pair_len = dst_w.saturating_mul(2);
+    for ((((y_offsets, y_pair), u_row), v_row), _) in scale_map
+        .y_map
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(y_plane.chunks_exact_mut(y_pair_len))
         .zip(u_plane.chunks_exact_mut(half_w))
         .zip(v_plane.chunks_exact_mut(half_w))
-        .take(half_h)
-        .enumerate()
+        .zip(0..half_h)
     {
-        let y0 = by.saturating_mul(2);
-        let y1 = y0.saturating_add(1);
-        let row0_start = y0.saturating_mul(stride);
-        let row1_start = y1.saturating_mul(stride);
-        let Some(src_row0) = src.get(row0_start..row0_start.saturating_add(row_bytes)) else {
-            anyhow::bail!("source row 0 out of bounds");
-        };
-        let Some(src_row1) = src.get(row1_start..row1_start.saturating_add(row_bytes)) else {
-            anyhow::bail!("source row 1 out of bounds");
-        };
-        let (y_row0, y_row1) = y_pair.split_at_mut(width);
+        let src_row0 = y_offsets[0].and_then(|o| src.get(o..o.saturating_add(src_row_bytes)));
+        let src_row1 = y_offsets[1].and_then(|o| src.get(o..o.saturating_add(src_row_bytes)));
+        if src_row0.is_none() && src_row1.is_none() {
+            y_pair.fill(0);
+            u_row.fill(128);
+            v_row.fill(128);
+            continue;
+        }
+        let (y_row0, y_row1) = y_pair.split_at_mut(dst_w);
 
-        for (((((s0, s1), y0_out), y1_out), u_out), v_out) in src_row0
-            .as_chunks::<8>()
+        for ((((x_offsets, y0_out), y1_out), u_out), v_out) in scale_map
+            .x_map
+            .as_chunks::<2>()
             .0
             .iter()
-            .zip(src_row1.as_chunks::<8>().0.iter())
             .zip(y_row0.as_chunks_mut::<2>().0.iter_mut())
             .zip(y_row1.as_chunks_mut::<2>().0.iter_mut())
             .zip(u_row.iter_mut())
             .zip(v_row.iter_mut())
         {
-            let (Some(p00), Some(p01), Some(p10), Some(p11)) =
-                (s0.get(0..4), s0.get(4..8), s1.get(0..4), s1.get(4..8))
-            else {
+            if x_offsets[0].is_none() && x_offsets[1].is_none() {
+                *y0_out = [0, 0];
+                *y1_out = [0, 0];
+                *u_out = 128;
+                *v_out = 128;
                 continue;
-            };
-            let (r00, g00, b00) = extract_rgb(p00, is_bgra);
-            let (r01, g01, b01) = extract_rgb(p01, is_bgra);
-            let (r10, g10, b10) = extract_rgb(p10, is_bgra);
-            let (r11, g11, b11) = extract_rgb(p11, is_bgra);
+            }
+            let (r00, g00, b00) = sample_row_rgb(src_row0, x_offsets[0], is_bgra);
+            let (r01, g01, b01) = sample_row_rgb(src_row0, x_offsets[1], is_bgra);
+            let (r10, g10, b10) = sample_row_rgb(src_row1, x_offsets[0], is_bgra);
+            let (r11, g11, b11) = sample_row_rgb(src_row1, x_offsets[1], is_bgra);
 
             *y0_out = [
                 rgb_to_y_full_bt709(r00, g00, b00),
@@ -652,6 +757,27 @@ fn convert_rgba_to_full_range_yuv420(
     }
 
     Ok(())
+}
+
+/// Computes a fast 128-bit fingerprint across the Y, U, and V planes to skip re-encoding
+/// identical frames without holding a duplicate multi-megabyte frame buffer in RAM.
+fn fingerprint_yuv(y_plane: &[u8], u_plane: &[u8], v_plane: &[u8]) -> (u64, u64) {
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0x8422_2325_cbf2_9ce4u64;
+    for slice in [y_plane, u_plane, v_plane] {
+        let (chunks, rem) = slice.as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_le_bytes(chunk);
+            h1 = (h1 ^ word).wrapping_mul(0x0100_0000_01b3);
+            h2 = h2.rotate_left(13).wrapping_add(word);
+        }
+        for &byte in rem {
+            let val = u64::from(byte);
+            h1 = (h1 ^ val).wrapping_mul(0x0100_0000_01b3);
+            h2 = h2.rotate_left(7).wrapping_add(val);
+        }
+    }
+    (h1, h2)
 }
 
 /// Computes full-range BT.709 luma `Y` (`0..=255`) from 8-bit RGB channels.
@@ -720,21 +846,29 @@ mod tests {
         let mut y = vec![0u8; 4];
         let mut u = vec![0u8; 1];
         let mut v = vec![0u8; 1];
+        let mut map = ScaleMapCache::default();
+        map.update(2, 2, 2, 2, 8);
         let black = vec![0u8; 16];
-        convert_rgba_to_full_range_yuv420(&black, 2, 2, 8, true, &mut y, &mut u, &mut v).unwrap();
+        convert_scaled_rgba_to_full_range_yuv420(
+            &black, 2, 2, 8, 2, 2, true, &map, &mut y, &mut u, &mut v,
+        )
+        .unwrap();
         assert_eq!(y, [0, 0, 0, 0]);
         assert_eq!(u, [128]);
         assert_eq!(v, [128]);
 
         let white = vec![255u8; 16];
-        convert_rgba_to_full_range_yuv420(&white, 2, 2, 8, true, &mut y, &mut u, &mut v).unwrap();
+        convert_scaled_rgba_to_full_range_yuv420(
+            &white, 2, 2, 8, 2, 2, true, &map, &mut y, &mut u, &mut v,
+        )
+        .unwrap();
         assert_eq!(y, [255, 255, 255, 255]);
         assert_eq!(u, [128]);
         assert_eq!(v, [128]);
     }
 
     #[test]
-    fn encodes_bgra_frame_to_annex_b_h264() {
+    fn encodes_bgra_frame_to_annex_b_h264_and_skips_duplicates() {
         let mut submitter = EgfxH264Submitter::new(SharedEgfxState::new(), 75);
         let width = 64u16;
         let height = 64u16;
@@ -747,12 +881,29 @@ mod tests {
             px[3] = 255;
         }
 
+        let raw = RawVideoFrame {
+            src_width: width,
+            src_height: height,
+            dst_width: width,
+            dst_height: height,
+            pixel_format: PixelFormat::BgrX32,
+            bytes: &frame,
+            stride,
+        };
         let encoded = submitter
-            .encode_frame_h264(width, height, PixelFormat::BgrX32, &frame, stride, true)
-            .expect("OpenH264 should encode 64x64 frame");
+            .encode_frame_h264(&raw, width, height, true)
+            .expect("OpenH264 should encode 64x64 frame")
+            .expect("keyframe should emit bitstream");
         assert!(
             encoded.starts_with(&[0, 0, 0, 1]) || encoded.starts_with(&[0, 0, 1]),
             "expected Annex-B H.264 NAL start code"
+        );
+        // Identical non-keyframe should be skipped cleanly.
+        assert_eq!(
+            submitter
+                .encode_frame_h264(&raw, width, height, false)
+                .unwrap(),
+            None
         );
     }
 }
