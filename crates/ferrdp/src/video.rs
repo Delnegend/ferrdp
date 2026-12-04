@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 
+use std::cell::RefCell;
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::os::fd::OwnedFd;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
@@ -19,13 +21,14 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::cursor::CursorCache;
-use crate::egfx::EgfxH264Submitter;
+use crate::egfx::{EgfxH264Submitter, EgfxWakeEvent, SubmitOutcome};
 use crate::eis::PointerMappingState;
 
 static PW_VIDEO_INIT: Once = Once::new();
 
 enum VideoControl {
     Stop,
+    Egfx(EgfxWakeEvent),
 }
 
 /// Captures raw RGBA/BGRA frames from a PipeWire screencast node on a dedicated
@@ -47,7 +50,15 @@ impl PipeWireVideoCapture {
     ) -> Result<Self> {
         PW_VIDEO_INIT.call_once(pw::init);
 
-        let (stop_tx, stop_rx) = pw::channel::channel::<VideoControl>();
+        let (control_tx, control_rx) = pw::channel::channel::<VideoControl>();
+        if let Some(ref submitter) = egfx {
+            let wake_tx = Mutex::new(control_tx.clone());
+            submitter.set_wake_callback(Some(Arc::new(move |evt| {
+                if let Ok(tx) = wake_tx.lock() {
+                    let _ = tx.send(VideoControl::Egfx(evt));
+                }
+            })));
+        }
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let thread = thread::Builder::new()
@@ -61,7 +72,7 @@ impl PipeWireVideoCapture {
                     suppressed,
                     pointer_mapping,
                     egfx,
-                    stop_rx,
+                    control_rx,
                     ready_tx,
                 );
             })
@@ -69,7 +80,7 @@ impl PipeWireVideoCapture {
 
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
-                stop_tx,
+                stop_tx: control_tx,
                 thread: Some(thread),
             }),
             Ok(Err(err)) => {
@@ -105,19 +116,51 @@ struct CachedFrame {
     data: Vec<u8>,
 }
 
+struct SharedCaptureState {
+    egfx: Option<EgfxH264Submitter>,
+    last_frame: Option<CachedFrame>,
+    pending_egfx_frame: bool,
+}
+
 struct VideoListenerState {
     updates_tx: mpsc::Sender<DisplayUpdate>,
     target_size: Arc<RwLock<DesktopSize>>,
     suppressed: Arc<AtomicBool>,
     pointer_mapping: Arc<RwLock<PointerMappingState>>,
-    egfx: Arc<Mutex<Option<EgfxH264Submitter>>>,
-    last_frame: Arc<Mutex<Option<CachedFrame>>>,
+    shared: Rc<RefCell<SharedCaptureState>>,
     cursor_cache: CursorCache,
     started_at: Instant,
     width: u16,
     height: u16,
     pixel_format: PixelFormat,
     scaled_buf: Vec<u8>,
+}
+
+fn send_bitmap_update(
+    updates_tx: &mpsc::Sender<DisplayUpdate>,
+    width: u16,
+    height: u16,
+    pixel_format: PixelFormat,
+    stride: usize,
+    pixels: &[u8],
+) {
+    let (Some(w), Some(h), Some(nz_stride)) = (
+        NonZeroU16::new(width),
+        NonZeroU16::new(height),
+        NonZeroUsize::new(stride),
+    ) else {
+        return;
+    };
+    let update = DisplayUpdate::Bitmap(BitmapUpdate {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+        format: pixel_format,
+        data: Bytes::copy_from_slice(pixels),
+        stride: nz_stride,
+    });
+    let _ = updates_tx.try_send(update);
 }
 
 fn spa_video_to_pixel_format(fmt: VideoFormat) -> Option<PixelFormat> {
@@ -271,16 +314,18 @@ fn run_video_capture_loop(
     };
 
     let started_at = Instant::now();
-    let egfx_arc = Arc::new(Mutex::new(egfx));
-    let last_frame_arc: Arc<Mutex<Option<CachedFrame>>> = Arc::new(Mutex::new(None));
+    let shared = Rc::new(RefCell::new(SharedCaptureState {
+        egfx,
+        last_frame: None,
+        pending_egfx_frame: false,
+    }));
 
     let state = VideoListenerState {
-        updates_tx,
+        updates_tx: updates_tx.clone(),
         target_size,
         suppressed: Arc::clone(&suppressed),
         pointer_mapping,
-        egfx: Arc::clone(&egfx_arc),
-        last_frame: Arc::clone(&last_frame_arc),
+        shared: Rc::clone(&shared),
         cursor_cache: CursorCache::new(),
         started_at,
         width: 0,
@@ -458,49 +503,48 @@ fn run_video_capture_loop(
                     return;
                 };
 
-                if let Ok(mut cached) = state.last_frame.lock() {
-                    *cached = Some(CachedFrame {
-                        width: dst_w,
-                        height: dst_h,
-                        pixel_format: state.pixel_format,
-                        stride: out_stride,
-                        data: out_slice.to_vec(),
-                    });
-                }
+                let mut shared = state.shared.borrow_mut();
+                shared.last_frame = Some(CachedFrame {
+                    width: dst_w,
+                    height: dst_h,
+                    pixel_format: state.pixel_format,
+                    stride: out_stride,
+                    data: out_slice.to_vec(),
+                });
 
                 let ts_ms = (state.started_at.elapsed().as_millis() & 0xFFFF_FFFF) as u32;
-                let sent_via_egfx = state
-                    .egfx
-                    .lock()
-                    .ok()
-                    .and_then(|mut guard| {
-                        guard.as_mut().map(|egfx| {
-                            egfx.try_submit_frame(
-                                dst_w,
-                                dst_h,
-                                state.pixel_format,
-                                out_slice,
-                                out_stride,
-                                ts_ms,
-                            )
-                        })
-                    })
-                    .unwrap_or(false);
-                if sent_via_egfx {
-                    return;
+                if let Some(egfx) = shared.egfx.as_mut() {
+                    match egfx.submit_frame(
+                        dst_w,
+                        dst_h,
+                        state.pixel_format,
+                        out_slice,
+                        out_stride,
+                        ts_ms,
+                    ) {
+                        SubmitOutcome::Sent => {
+                            shared.pending_egfx_frame = false;
+                            return;
+                        }
+                        SubmitOutcome::Deferred => {
+                            shared.pending_egfx_frame = true;
+                            return;
+                        }
+                        SubmitOutcome::FallbackToBitmap => {
+                            shared.pending_egfx_frame = false;
+                        }
+                    }
                 }
+                drop(shared);
 
-                let frame_bytes = Bytes::copy_from_slice(out_slice);
-                let update = DisplayUpdate::Bitmap(BitmapUpdate {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                    format: state.pixel_format,
-                    data: frame_bytes,
-                    stride: nz_stride,
-                });
-                let _ = state.updates_tx.try_send(update);
+                send_bitmap_update(
+                    &state.updates_tx,
+                    width.get(),
+                    height.get(),
+                    state.pixel_format,
+                    nz_stride.get(),
+                    out_slice,
+                );
             });
         })
         .register()
@@ -535,57 +579,73 @@ fn run_video_capture_loop(
         return;
     }
 
-    // Flush the cached frame as soon as EGFX finishes negotiation so damage-driven
-    // Wayland compositors don't leave newly connected clients on a black screen.
-    let timer_egfx = Arc::clone(&egfx_arc);
-    let timer_frame = Arc::clone(&last_frame_arc);
-    let timer_suppressed = Arc::clone(&suppressed);
-    let egfx_kick_timer = mainloop.loop_().add_timer(move |_| {
-        if timer_suppressed.load(Ordering::Relaxed) {
-            return;
-        }
-        let Ok(mut egfx_guard) = timer_egfx.lock() else {
-            return;
-        };
-        let Some(egfx) = egfx_guard.as_mut() else {
-            return;
-        };
-        if !egfx.needs_kick() {
-            return;
-        }
-        let Ok(frame_guard) = timer_frame.lock() else {
-            return;
-        };
-        let Some(cached) = frame_guard.as_ref() else {
-            return;
-        };
-        let ts_ms = (started_at.elapsed().as_millis() & 0xFFFF_FFFF) as u32;
-        egfx.try_submit_frame(
-            cached.width,
-            cached.height,
-            cached.pixel_format,
-            &cached.data,
-            cached.stride,
-            ts_ms,
-        );
-    });
-    let _ = egfx_kick_timer.update_timer(
-        Some(Duration::from_millis(100)),
-        Some(Duration::from_millis(100)),
-    );
-
     let mainloop_weak = mainloop.downgrade();
-    let _stop_attached = stop_rx.attach(mainloop.loop_(), move |msg| match msg {
+    let ctrl_shared = Rc::clone(&shared);
+    let ctrl_suppressed = Arc::clone(&suppressed);
+    let ctrl_updates_tx = updates_tx;
+    let _ctrl_attached = stop_rx.attach(mainloop.loop_(), move |msg| match msg {
         VideoControl::Stop => {
             debug!("Stopping PipeWire video capture loop");
             if let Some(ml) = mainloop_weak.upgrade() {
                 ml.quit();
             }
         }
+        VideoControl::Egfx(evt) => {
+            if ctrl_suppressed.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut state = ctrl_shared.borrow_mut();
+            let should_flush = match evt {
+                EgfxWakeEvent::Ready => true,
+                EgfxWakeEvent::FrameAcked => state.pending_egfx_frame,
+            };
+            if !should_flush {
+                return;
+            }
+            let Some(frame) = state.last_frame.as_ref() else {
+                return;
+            };
+            let width = frame.width;
+            let height = frame.height;
+            let pixel_format = frame.pixel_format;
+            let stride = frame.stride;
+            let data = frame.data.clone();
+            let ts_ms = (started_at.elapsed().as_millis() & 0xFFFF_FFFF) as u32;
+
+            let outcome = state
+                .egfx
+                .as_mut()
+                .map(|egfx| egfx.submit_frame(width, height, pixel_format, &data, stride, ts_ms));
+            match outcome {
+                Some(SubmitOutcome::Sent) => {
+                    state.pending_egfx_frame = false;
+                }
+                Some(SubmitOutcome::Deferred) => {
+                    state.pending_egfx_frame = true;
+                }
+                Some(SubmitOutcome::FallbackToBitmap) => {
+                    state.pending_egfx_frame = false;
+                    drop(state);
+                    send_bitmap_update(
+                        &ctrl_updates_tx,
+                        width,
+                        height,
+                        pixel_format,
+                        stride,
+                        &data,
+                    );
+                }
+                None => {}
+            }
+        }
     });
 
     let _ = ready_tx.send(Ok(()));
     mainloop.run();
+
+    if let Some(ref submitter) = shared.borrow().egfx {
+        submitter.set_wake_callback(None);
+    }
 }
 
 /// Centered aspect-preserving content rectangle inside the client desktop viewport.

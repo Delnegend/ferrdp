@@ -2,7 +2,6 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ironrdp_dvc::encode_dvc_messages;
@@ -23,20 +22,27 @@ use openh264::formats::YUVSlices;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-/// Settle delay after `on_ready()` so `CapabilitiesConfirm` is flushed to TCP and
-/// processed by the client before `ResetGraphics` + `CreateSurface` arrive.
-const EGFX_READY_SETTLE: Duration = Duration::from_millis(80);
+/// Event-driven wakeup signals sent from the EGFX DVC handler to the PipeWire capture loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgfxWakeEvent {
+    /// EGFX capability negotiation completed (or reset on re-advertisement).
+    Ready,
+    /// Client acknowledged a frame, freeing in-flight capacity.
+    FrameAcked,
+}
 
-/// Interval before retrying full EGFX surface setup + IDR keyframe when the client
-/// has not yet acknowledged its first frame.
-const EGFX_INITIAL_RETRY_INTERVAL: Duration = Duration::from_millis(600);
+/// Outcome of attempting to submit a desktop frame through the EGFX H.264 pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    /// Frame was encoded and sent over EGFX.
+    Sent,
+    /// EGFX owns the display, but is waiting for capability negotiation or backpressure ACK.
+    Deferred,
+    /// Client negotiated EGFX without H.264 AVC420; fall back to legacy bitmap/RFX updates.
+    FallbackToBitmap,
+}
 
-/// Maximum unacknowledged startup retries before stopping periodic kicks.
-const EGFX_MAX_INITIAL_RETRIES: u64 = 6;
-
-/// If backpressure remains stuck with no ACK for this long, reset the EGFX surface
-/// and frame tracker to break any stall/deadlock.
-const EGFX_BACKPRESSURE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+type WakeCallback = Arc<dyn Fn(EgfxWakeEvent) + Send + Sync>;
 
 /// Shared handle connecting `FerrdpGfxFactory` (per-connection EGFX DVC server)
 /// with the PipeWire video capture loop so frames can be encoded to H.264 AVC420
@@ -44,19 +50,16 @@ const EGFX_BACKPRESSURE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub struct SharedEgfxState {
     inner: Arc<Mutex<EgfxSlot>>,
-    avc420_ready: Arc<AtomicBool>,
+    egfx_ready: Arc<AtomicBool>,
     acked_frames: Arc<AtomicU64>,
-    sent_unacked_kicks: Arc<AtomicU64>,
 }
 
 struct EgfxSlot {
     server: Option<GfxServerHandle>,
     sender: Option<mpsc::UnboundedSender<ServerEvent>>,
+    wake: Option<WakeCallback>,
     surface_id: Option<u16>,
     surface_size: (u16, u16),
-    ready_after: Option<Instant>,
-    last_frame_sent_at: Option<Instant>,
-    last_ack_at: Option<Instant>,
 }
 
 impl SharedEgfxState {
@@ -65,70 +68,38 @@ impl SharedEgfxState {
             inner: Arc::new(Mutex::new(EgfxSlot {
                 server: None,
                 sender: None,
+                wake: None,
                 surface_id: None,
                 surface_size: (0, 0),
-                ready_after: None,
-                last_frame_sent_at: None,
-                last_ack_at: None,
             })),
-            avc420_ready: Arc::new(AtomicBool::new(false)),
+            egfx_ready: Arc::new(AtomicBool::new(false)),
             acked_frames: Arc::new(AtomicU64::new(0)),
-            sent_unacked_kicks: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    pub fn is_avc420_ready(&self) -> bool {
-        self.avc420_ready.load(Ordering::Acquire)
+    pub fn is_ready(&self) -> bool {
+        self.egfx_ready.load(Ordering::Acquire)
     }
 
-    /// Returns `true` when EGFX is past the post-`CapabilitiesConfirm` settle window
-    /// and needs either its initial frame, an unacked startup retry, or backpressure recovery.
-    pub fn needs_kick(&self) -> bool {
-        if !self.is_avc420_ready() {
-            return false;
+    /// Registers a wake callback invoked whenever EGFX becomes ready or receives a frame ACK.
+    pub fn set_wake_callback(&self, wake: Option<WakeCallback>) {
+        if let Ok(mut slot) = self.inner.lock() {
+            slot.wake = wake;
         }
-        let now = Instant::now();
-        let Ok(slot) = self.inner.lock() else {
-            return false;
-        };
-        if slot.ready_after.is_some_and(|t| now < t) {
-            return false;
-        }
-        if slot.surface_id.is_none() {
-            return true;
-        }
-        if self.acked_frames.load(Ordering::Acquire) == 0 {
-            let retries = self.sent_unacked_kicks.load(Ordering::Acquire);
-            if retries < EGFX_MAX_INITIAL_RETRIES
-                && slot
-                    .last_frame_sent_at
-                    .is_none_or(|t| now.duration_since(t) >= EGFX_INITIAL_RETRY_INTERVAL)
-            {
-                return true;
-            }
-            return false;
-        }
-        // Recover from backpressure deadlock if no ACK arrived for > 2s while frames are in flight.
-        if let Some(srv) = &slot.server
-            && let Ok(gfx) = srv.lock()
-            && gfx.should_backpressure()
-        {
-            let reference = slot.last_ack_at.or(slot.last_frame_sent_at);
-            return reference
-                .is_some_and(|t| now.duration_since(t) >= EGFX_BACKPRESSURE_RECOVERY_TIMEOUT);
-        }
-        false
     }
 
-    fn reset_surface_state(&self, ready_after: Option<Instant>) {
+    fn notify(&self, event: EgfxWakeEvent) {
+        let cb = self.inner.lock().ok().and_then(|slot| slot.wake.clone());
+        if let Some(wake) = cb {
+            wake(event);
+        }
+    }
+
+    fn reset_surface_state(&self) {
         self.acked_frames.store(0, Ordering::Release);
-        self.sent_unacked_kicks.store(0, Ordering::Release);
         if let Ok(mut slot) = self.inner.lock() {
             slot.surface_id = None;
             slot.surface_size = (0, 0);
-            slot.ready_after = ready_after;
-            slot.last_frame_sent_at = None;
-            slot.last_ack_at = None;
         }
     }
 
@@ -139,16 +110,12 @@ impl SharedEgfxState {
     }
 
     fn attach_server(&self, handle: GfxServerHandle) {
-        self.avc420_ready.store(false, Ordering::Release);
+        self.egfx_ready.store(false, Ordering::Release);
         self.acked_frames.store(0, Ordering::Release);
-        self.sent_unacked_kicks.store(0, Ordering::Release);
         if let Ok(mut slot) = self.inner.lock() {
             slot.server = Some(handle);
             slot.surface_id = None;
             slot.surface_size = (0, 0);
-            slot.ready_after = None;
-            slot.last_frame_sent_at = None;
-            slot.last_ack_at = None;
         }
     }
 }
@@ -201,22 +168,15 @@ impl GraphicsPipelineHandler for FerrdpGfxHandler {
     }
 
     fn on_ready(&mut self, negotiated: &CapabilitySet) {
-        // Wait briefly before sending ResetGraphics/CreateSurface so ironrdp-server
-        // finishes flushing CapabilitiesConfirm to TCP and the client enters EGFX mode.
-        self.shared
-            .reset_surface_state(Some(Instant::now() + EGFX_READY_SETTLE));
+        // Clear surface state on initial setup and on capability re-advertisement so
+        // the next submission sends ResetGraphics + CreateSurface + MapSurfaceToOutput + IDR.
+        self.shared.reset_surface_state();
         info!(?negotiated, "EGFX Graphics Pipeline ready (H.264 AVC420)");
-        self.shared.avc420_ready.store(true, Ordering::Release);
-    }
-
-    fn max_frames_in_flight(&self) -> u32 {
-        5
+        self.shared.egfx_ready.store(true, Ordering::Release);
+        self.shared.notify(EgfxWakeEvent::Ready);
     }
 
     fn on_frame_ack(&mut self, frame_id: u32, queue_depth: u32, total_frames_decoded: u32) {
-        if let Ok(mut slot) = self.shared.inner.lock() {
-            slot.last_ack_at = Some(Instant::now());
-        }
         let prev = self.shared.acked_frames.fetch_add(1, Ordering::AcqRel);
         if prev == 0 {
             info!(
@@ -229,6 +189,7 @@ impl GraphicsPipelineHandler for FerrdpGfxHandler {
                 queue_depth, total_frames_decoded, "EGFX FrameAcknowledge"
             );
         }
+        self.shared.notify(EgfxWakeEvent::FrameAcked);
     }
 
     fn on_qoe_metrics(&mut self, metrics: QoeMetrics) {
@@ -237,8 +198,8 @@ impl GraphicsPipelineHandler for FerrdpGfxHandler {
 
     fn on_close(&mut self) {
         debug!("EGFX Graphics Pipeline closed");
-        self.shared.avc420_ready.store(false, Ordering::Release);
-        self.shared.reset_surface_state(None);
+        self.shared.egfx_ready.store(false, Ordering::Release);
+        self.shared.reset_surface_state();
     }
 }
 
@@ -267,16 +228,15 @@ impl EgfxH264Submitter {
         }
     }
 
-    pub fn needs_kick(&self) -> bool {
-        self.shared.needs_kick()
+    pub fn set_wake_callback(&self, wake: Option<WakeCallback>) {
+        self.shared.set_wake_callback(wake);
     }
 
-    /// Attempts to encode and submit `frame` over EGFX H.264 AVC420.
+    /// Submits a desktop frame over EGFX H.264 AVC420.
     ///
-    /// Returns `true` if EGFX handled the frame (sent or intentionally dropped for
-    /// flow control), or `false` if EGFX/AVC420 is not active and the caller should
-    /// fall back to `ironrdp-server`'s legacy bitmap/RFX path.
-    pub fn try_submit_frame(
+    /// While EGFX is negotiating or backpressured, returns [`SubmitOutcome::Deferred`] so
+    /// the caller never interleaves legacy FastPath bitmaps with EGFX startup.
+    pub fn submit_frame(
         &mut self,
         width: u16,
         height: u16,
@@ -284,84 +244,56 @@ impl EgfxH264Submitter {
         frame_bytes: &[u8],
         stride: usize,
         timestamp_ms: u32,
-    ) -> bool {
-        if !self.shared.is_avc420_ready() {
-            return false;
+    ) -> SubmitOutcome {
+        if !self.shared.is_ready() {
+            return SubmitOutcome::Deferred;
         }
 
         // H.264 4:2:0 requires even dimensions >= 2x2.
         let enc_w = width & !1;
         let enc_h = height & !1;
         if enc_w < 2 || enc_h < 2 {
-            return false;
+            return SubmitOutcome::FallbackToBitmap;
         }
 
-        let now = Instant::now();
-        let (gfx_handle, sender, mut surface_id, prev_size, ready_after, last_sent, last_ack) = {
+        let (gfx_handle, sender, mut surface_id, prev_size) = {
             let Ok(slot) = self.shared.inner.lock() else {
-                return false;
+                return SubmitOutcome::Deferred;
             };
             let (Some(srv), Some(tx)) = (slot.server.clone(), slot.sender.clone()) else {
-                return false;
+                return SubmitOutcome::Deferred;
             };
-            (
-                srv,
-                tx,
-                slot.surface_id,
-                slot.surface_size,
-                slot.ready_after,
-                slot.last_frame_sent_at,
-                slot.last_ack_at,
-            )
+            (srv, tx, slot.surface_id, slot.surface_size)
         };
 
-        // Hold frames during the brief settle window after CapabilitiesConfirm so
-        // ResetGraphics never races ahead of CapabilitiesConfirm on the client.
-        if ready_after.is_some_and(|t| now < t) {
-            return true;
-        }
-
-        let acked = self.shared.acked_frames.load(Ordering::Acquire);
-        let unacked_retry = acked == 0
-            && surface_id.is_some()
-            && last_sent.is_some_and(|t| now.duration_since(t) >= EGFX_INITIAL_RETRY_INTERVAL);
-
-        // Pre-flight check on EGFX readiness, AVC420 support, and backpressure.
+        // Pre-flight check on EGFX readiness, AVC420 support, dynamic BDP window, and backpressure.
         let (channel_id, needs_keyframe, setup_dvc_messages) = {
             let Ok(mut gfx) = gfx_handle.lock() else {
-                return false;
+                return SubmitOutcome::Deferred;
             };
-            if !gfx.is_ready() || !gfx.supports_avc420() {
-                return false;
+            if !gfx.is_ready() {
+                return SubmitOutcome::Deferred;
+            }
+            if !gfx.supports_avc420() {
+                return SubmitOutcome::FallbackToBitmap;
             }
             let Some(cid) = gfx.channel_id() else {
-                return false;
+                return SubmitOutcome::Deferred;
             };
 
-            let backpressure_stalled = gfx.should_backpressure()
-                && last_ack
-                    .or(last_sent)
-                    .is_some_and(|t| now.duration_since(t) >= EGFX_BACKPRESSURE_RECOVERY_TIMEOUT);
-
-            if gfx.should_backpressure() && !unacked_retry && !backpressure_stalled {
-                return true;
+            if let Some(qoe) = gfx.qoe_snapshot()
+                && qoe.total_rtt_samples > 0
+            {
+                gfx.set_max_frames_in_flight(compute_bdp_window(qoe.avg_rtt_ms));
             }
 
-            let mut keyframe = acked == 0;
-            let mut setup_msgs = Vec::new();
-            let needs_surface_reset = surface_id.is_none()
-                || prev_size != (enc_w, enc_h)
-                || unacked_retry
-                || backpressure_stalled;
+            if gfx.should_backpressure() {
+                return SubmitOutcome::Deferred;
+            }
 
-            if needs_surface_reset {
-                if unacked_retry || backpressure_stalled {
-                    debug!(
-                        unacked_retry,
-                        backpressure_stalled,
-                        "Resetting EGFX surface and frame tracker to recover stream"
-                    );
-                }
+            let mut keyframe = false;
+            let mut setup_msgs = Vec::new();
+            if surface_id.is_none() || prev_size != (enc_w, enc_h) {
                 let primary_monitor = Monitor {
                     left: 0,
                     top: 0,
@@ -369,10 +301,9 @@ impl EgfxH264Submitter {
                     bottom: i32::from(enc_h) - 1,
                     flags: MonitorFlags::PRIMARY,
                 };
-                // Also clears FrameTracker unacknowledged frames so backpressure cannot deadlock.
                 gfx.resize_with_monitors(enc_w, enc_h, vec![primary_monitor]);
                 let Some(new_sid) = gfx.create_surface(enc_w, enc_h) else {
-                    return false;
+                    return SubmitOutcome::Deferred;
                 };
                 gfx.map_surface_to_output(new_sid, 0, 0);
                 // Flush ResetGraphics + CreateSurface + MapSurfaceToOutput ahead of the H.264 payload.
@@ -398,7 +329,7 @@ impl EgfxH264Submitter {
         }
 
         let Some(sid) = surface_id else {
-            return false;
+            return SubmitOutcome::Deferred;
         };
 
         let h264_bytes = match self.encode_frame_h264(
@@ -410,43 +341,37 @@ impl EgfxH264Submitter {
             needs_keyframe,
         ) {
             Ok(bytes) if !bytes.is_empty() => bytes,
-            Ok(_) => return true,
+            Ok(_) => return SubmitOutcome::Deferred,
             Err(err) => {
                 warn!(error = %err, "OpenH264 frame encoding failed; falling back to bitmap");
-                return false;
+                return SubmitOutcome::FallbackToBitmap;
             }
         };
 
         let region = Avc420Region::full_frame(enc_w, enc_h, quality_to_qp(self.quality));
         let dvc_messages = {
             let Ok(mut gfx) = gfx_handle.lock() else {
-                return false;
+                return SubmitOutcome::Deferred;
             };
             if !gfx.is_ready() || !gfx.supports_avc420() {
-                return false;
+                return SubmitOutcome::Deferred;
             }
             if gfx
                 .send_avc420_frame(sid, &h264_bytes, &[region], timestamp_ms)
                 .is_none()
             {
-                return true;
+                return SubmitOutcome::Deferred;
             }
             gfx.drain_output()
         };
 
         if dvc_messages.is_empty() {
-            return true;
+            return SubmitOutcome::Deferred;
         }
 
         match encode_dvc_messages(channel_id, dvc_messages, ChannelFlags::SHOW_PROTOCOL) {
             Ok(messages) => {
-                if let Ok(mut slot) = self.shared.inner.lock() {
-                    slot.last_frame_sent_at = Some(Instant::now());
-                }
                 if needs_keyframe {
-                    self.shared
-                        .sent_unacked_kicks
-                        .fetch_add(1, Ordering::AcqRel);
                     info!(
                         surface_id = sid,
                         width = enc_w,
@@ -458,11 +383,11 @@ impl EgfxH264Submitter {
                 let _ = sender.send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
                     messages,
                 }));
-                true
+                SubmitOutcome::Sent
             }
             Err(err) => {
                 warn!(error = %err, "Failed encoding EGFX DVC messages");
-                false
+                SubmitOutcome::FallbackToBitmap
             }
         }
     }
@@ -612,6 +537,15 @@ fn rgb_to_y_full_bt709(r: i32, g: i32, b: i32) -> u8 {
     ((54 * r + 183 * g + 19 * b + 128) >> 8).clamp(0, 255) as u8
 }
 
+/// Sizes the in-flight frame window from measured RTT (Bandwidth-Delay Product at 60 fps),
+/// floored at 2 frames to avoid stop-and-wait stalls and capped at 16 frames.
+pub fn compute_bdp_window(avg_rtt_ms: f32) -> u32 {
+    if !avg_rtt_ms.is_finite() || avg_rtt_ms <= 0.0 {
+        return 2;
+    }
+    ((avg_rtt_ms * 0.06).ceil() as u32).clamp(2, 16)
+}
+
 /// Maps quality (0..=100) to an OpenH264 target bitrate (1 Mbps .. 20 Mbps).
 pub fn quality_to_bitrate_bps(quality: u8) -> u32 {
     let q = u32::from(quality.min(100));
@@ -627,6 +561,15 @@ pub fn quality_to_qp(quality: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_in_flight_window_from_measured_rtt() {
+        assert_eq!(compute_bdp_window(0.0), 2);
+        assert_eq!(compute_bdp_window(2.0), 2);
+        assert_eq!(compute_bdp_window(40.0), 3);
+        assert_eq!(compute_bdp_window(100.0), 6);
+        assert_eq!(compute_bdp_window(500.0), 16);
+    }
 
     #[test]
     fn maps_quality_to_bitrate_and_qp() {
