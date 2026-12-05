@@ -30,6 +30,7 @@ pixel-simd.workspace = true
 pw-cursor.workspace = true
 rcgen.workspace = true
 reis.workspace = true
+socket2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

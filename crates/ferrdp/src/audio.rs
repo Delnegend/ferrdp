@@ -19,11 +19,42 @@ use tracing::{debug, info, warn};
 /// Ensures `pipewire::init()` is called once per process for audio capture.
 static PW_INIT: Once = Once::new();
 
-/// Default audio packet duration sent over `rdpsnd` (20 ms = 960 frames at 48 kHz).
-pub const DEFAULT_PACKET_MS: u32 = 20;
+/// Default target `PipeWire` audio capture latency in milliseconds (`5 ms` -> `256` frames at 48 kHz).
+pub const DEFAULT_AUDIO_LATENCY_MS: u32 = 5;
 
-/// Number of consecutive silent packets to emit before gating idle silence (~240 ms tail).
-const SILENCE_TAIL_PACKETS: u32 = 12;
+/// Upper bound on a single emitted PCM packet duration in milliseconds (`20 ms`) when
+/// splitting unusually large `PipeWire` buffers.
+const MAX_PACKET_MS: u32 = 20;
+
+/// Duration of consecutive digital silence emitted before gating idle audio (`160 ms` tail).
+const SILENCE_TAIL_MS: u32 = 160;
+
+/// Resolves the requested audio capture latency in milliseconds from `FERRDP_AUDIO_LATENCY_MS`
+/// (clamped to `3..=40 ms`), defaulting to [`DEFAULT_AUDIO_LATENCY_MS`].
+fn resolve_audio_latency_ms() -> u32 {
+    std::env::var("FERRDP_AUDIO_LATENCY_MS")
+        .ok()
+        .and_then(|val| val.trim().parse::<u32>().ok())
+        .map_or(DEFAULT_AUDIO_LATENCY_MS, |ms| ms.clamp(3, 40))
+}
+
+/// Snaps the desired capture duration (`target_ms`) at `sample_rate` to the nearest
+/// power-of-two `PipeWire` quantum in `128..=2048` frames so `PipeWire` schedules cleanly
+/// without extra buffering.
+pub fn preferred_quantum_frames(sample_rate: u32, target_ms: u32) -> usize {
+    let raw = u64::from(sample_rate)
+        .saturating_mul(u64::from(target_ms.max(1)))
+        .checked_div(1000)
+        .unwrap_or(256);
+    let clamped = usize::try_from(raw).unwrap_or(256).clamp(128, 2048);
+    let upper = clamped.next_power_of_two().min(2048);
+    let lower = (upper / 2).max(128);
+    if upper.saturating_sub(clamped) <= clamped.saturating_sub(lower) {
+        upper
+    } else {
+        lower
+    }
+}
 
 /// Negotiated uncompressed PCM audio format parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,41 +93,44 @@ impl PcmConfig {
     }
 }
 
-/// Accumulates arbitrary-sized `PipeWire` PCM chunks into steady fixed-duration
-/// packets with monotonic timestamps and idle silence gating.
+/// Forwards frame-aligned `PipeWire` PCM callbacks directly into `rdpsnd` packets without
+/// re-chunking delay, capping oversized buffers and gating extended digital silence.
 pub struct PcmChunker {
     /// Active PCM sample rate, channels, and bit depth.
     config: PcmConfig,
-    /// Number of PCM frames per emitted `rdpsnd` wave packet.
-    packet_frames: usize,
-    /// Number of bytes per emitted `rdpsnd` wave packet.
-    packet_bytes: usize,
-    /// Buffered leftover PCM bytes awaiting a full packet boundary.
+    /// Maximum number of bytes emitted in a single `rdpsnd` wave packet.
+    max_packet_bytes: usize,
+    /// Number of consecutive silent frames emitted before gating idle silence.
+    silence_tail_frames: usize,
+    /// Leftover partial-frame bytes (`< bytes_per_frame`, typically empty).
     pending: Vec<u8>,
     /// Cumulative PCM frames emitted or gated for timestamp calculation.
     total_frames_processed: u64,
-    /// Count of consecutive all-zero packets seen since the last non-silent packet.
-    consecutive_silent_packets: u32,
+    /// Count of consecutive silent frames emitted since the last non-silent packet.
+    silent_frames_emitted: usize,
 }
 
 impl PcmChunker {
-    /// Creates a new [`PcmChunker`] targeting `packet_ms` milliseconds per packet.
-    pub fn new(config: PcmConfig, packet_ms: u32) -> Self {
-        let packet_frames = config.frames_for_ms(packet_ms).max(1);
-        let packet_bytes = packet_frames.saturating_mul(config.bytes_per_frame());
+    /// Creates a new low-latency pass-through [`PcmChunker`] capping single waves at `max_packet_ms`.
+    pub fn new(config: PcmConfig, max_packet_ms: u32) -> Self {
+        let frame_bytes = config.bytes_per_frame().max(1);
+        let max_frames = config.frames_for_ms(max_packet_ms).max(1);
+        let max_packet_bytes = max_frames.saturating_mul(frame_bytes);
+        let silence_tail_frames = config.frames_for_ms(SILENCE_TAIL_MS).max(1);
         Self {
             config,
-            packet_frames,
-            packet_bytes,
-            pending: Vec::with_capacity(packet_bytes.saturating_mul(2)),
+            max_packet_bytes,
+            silence_tail_frames,
+            pending: Vec::with_capacity(frame_bytes),
             total_frames_processed: 0,
-            consecutive_silent_packets: SILENCE_TAIL_PACKETS,
+            silent_frames_emitted: silence_tail_frames,
         }
     }
 
-    /// Appends raw PCM bytes and invokes `emit` for each complete non-gated packet.
+    /// Emits frame-aligned PCM bytes immediately with monotonic timestamps and time-based
+    /// silence gating, buffering only sub-frame leftovers (`< bytes_per_frame`).
     pub fn push_bytes(&mut self, bytes: &[u8], mut emit: impl FnMut(&[u8], u32)) {
-        if bytes.is_empty() || self.packet_bytes == 0 {
+        if bytes.is_empty() || self.max_packet_bytes == 0 {
             return;
         }
 
@@ -104,41 +138,51 @@ impl PcmChunker {
         if frame_bytes == 0 {
             return;
         }
-        let aligned_len = bytes
-            .len()
-            .saturating_sub(bytes.len().checked_rem(frame_bytes).unwrap_or(0));
-        let Some(aligned) = bytes.get(..aligned_len) else {
-            return;
-        };
-        self.pending.extend_from_slice(aligned);
 
-        let mut consumed = 0usize;
-        while self.pending.len().saturating_sub(consumed) >= self.packet_bytes {
-            let chunk_end = consumed.saturating_add(self.packet_bytes);
-            let Some(chunk) = self.pending.get(consumed..chunk_end) else {
-                break;
-            };
+        // Fast zero-copy path: PipeWire callbacks are already frame-aligned.
+        if self.pending.is_empty() && bytes.len().is_multiple_of(frame_bytes) {
+            self.emit_aligned_slice(bytes, frame_bytes, &mut emit);
+            return;
+        }
+
+        self.pending.extend_from_slice(bytes);
+        let rem = self.pending.len().checked_rem(frame_bytes).unwrap_or(0);
+        let aligned_len = self.pending.len().saturating_sub(rem);
+        if aligned_len > 0 {
+            let aligned_copy = self.pending.get(..aligned_len).map(<[u8]>::to_vec);
+            if let Some(buf) = aligned_copy {
+                self.emit_aligned_slice(&buf, frame_bytes, &mut emit);
+            }
+            self.pending.drain(..aligned_len);
+        }
+    }
+
+    /// Emits a frame-aligned PCM slice in chunks no larger than `max_packet_bytes`.
+    fn emit_aligned_slice(
+        &mut self,
+        aligned: &[u8],
+        frame_bytes: usize,
+        emit: &mut impl FnMut(&[u8], u32),
+    ) {
+        for chunk in aligned.chunks(self.max_packet_bytes) {
+            let frames = chunk.len().checked_div(frame_bytes).unwrap_or(0);
+            if frames == 0 {
+                continue;
+            }
             let timestamp_ms = self.current_timestamp_ms();
             self.total_frames_processed = self
                 .total_frames_processed
-                .saturating_add(u64::try_from(self.packet_frames).unwrap_or(u64::MAX));
+                .saturating_add(u64::try_from(frames).unwrap_or(u64::MAX));
 
             if chunk.iter().all(|&b| b == 0) {
-                if self.consecutive_silent_packets < SILENCE_TAIL_PACKETS {
-                    self.consecutive_silent_packets =
-                        self.consecutive_silent_packets.saturating_add(1);
+                if self.silent_frames_emitted < self.silence_tail_frames {
+                    self.silent_frames_emitted = self.silent_frames_emitted.saturating_add(frames);
                     emit(chunk, timestamp_ms);
                 }
             } else {
-                self.consecutive_silent_packets = 0;
+                self.silent_frames_emitted = 0;
                 emit(chunk, timestamp_ms);
             }
-
-            consumed = chunk_end;
-        }
-
-        if consumed > 0 {
-            self.pending.drain(..consumed);
         }
     }
 
@@ -268,6 +312,7 @@ impl RdpsndServerHandler for PipeWireSoundHandler {
         &mut self,
         common: &'a [NegotiatedFormat],
     ) -> Option<&'a NegotiatedFormat> {
+        debug!(formats = ?common, "Negotiated common rdpsnd audio formats with client");
         // `common` is already ordered by our `get_formats` preference.
         common.first()
     }
@@ -295,13 +340,15 @@ impl RdpsndServerHandler for PipeWireSoundHandler {
 
         PW_INIT.call_once(pw::init);
 
+        let target_latency_ms = resolve_audio_latency_ms();
+        let quantum_frames = preferred_quantum_frames(config.sample_rate, target_latency_ms);
         let (stop_tx, stop_rx) = pw::channel::channel::<ControlMessage>();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let thread = thread::Builder::new()
             .name("ferrdp_audio_pw".to_string())
             .spawn(move || {
-                run_audio_capture_loop(config, sender, stop_rx, &ready_tx);
+                run_audio_capture_loop(config, quantum_frames, sender, stop_rx, &ready_tx);
             })
             .map_err(|e| -> Box<dyn RdpsndError> {
                 Box::new(AudioInitError(format!(
@@ -315,7 +362,9 @@ impl RdpsndServerHandler for PipeWireSoundHandler {
                     sample_rate = config.sample_rate,
                     channels = config.channels,
                     bits = config.bits_per_sample,
-                    "Started PipeWire rdpsnd audio capture"
+                    quantum_frames,
+                    target_latency_ms,
+                    "Started low-latency PipeWire rdpsnd audio capture"
                 );
                 self.running = Some(RunningCapture { stop_tx, thread });
                 Ok(())
@@ -420,6 +469,7 @@ fn process_audio_buffer(stream: &pw::stream::Stream, state: &mut ListenerState) 
 /// Runs the dedicated `PipeWire` sink-monitor capture loop until [`ControlMessage::Stop`].
 fn run_audio_capture_loop(
     config: PcmConfig,
+    quantum_frames: usize,
     sender: mpsc::UnboundedSender<ServerEvent>,
     stop_rx: pw::channel::Receiver<ControlMessage>,
     ready_tx: &std::sync::mpsc::SyncSender<Result<(), String>>,
@@ -446,8 +496,7 @@ fn run_audio_capture_loop(
         }
     };
 
-    let latency_frames = config.frames_for_ms(DEFAULT_PACKET_MS);
-    let latency_prop = format!("{latency_frames}/{}", config.sample_rate);
+    let latency_prop = format!("{quantum_frames}/{}", config.sample_rate);
     let props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CATEGORY => "Capture",
@@ -468,7 +517,7 @@ fn run_audio_capture_loop(
     };
 
     let state = ListenerState {
-        chunker: PcmChunker::new(config, DEFAULT_PACKET_MS),
+        chunker: PcmChunker::new(config, MAX_PACKET_MS),
         sender,
     };
     let _listener = match stream
@@ -526,23 +575,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chunker_splits_20ms_packets_and_gates_silence() {
+    fn snaps_target_latency_to_power_of_two_quantum() {
+        assert_eq!(preferred_quantum_frames(48_000, 5), 256);
+        assert_eq!(preferred_quantum_frames(48_000, 10), 512);
+        assert_eq!(preferred_quantum_frames(48_000, 20), 1024);
+        assert_eq!(preferred_quantum_frames(44_100, 5), 256);
+    }
+
+    #[test]
+    fn passes_through_small_callbacks_immediately_and_gates_silence() {
         let cfg = PcmConfig {
             sample_rate: 48_000,
             channels: 2,
             bits_per_sample: 16,
         };
-        let mut chunker = PcmChunker::new(cfg, DEFAULT_PACKET_MS);
+        let mut chunker = PcmChunker::new(cfg, MAX_PACKET_MS);
         let mut emitted = Vec::new();
+        // 256 stereo 16-bit frames = 1024 bytes (~5.33 ms at 48 kHz).
+        let quantum_bytes = 256 * 4;
 
-        // Initial silence is gated.
-        chunker.push_bytes(&vec![0u8; 3840 * 2], |pkt, ts| {
+        // Initial silence is gated immediately.
+        chunker.push_bytes(&vec![0u8; quantum_bytes * 2], |pkt, ts| {
             emitted.push((pkt.len(), ts));
         });
         assert_eq!(emitted, Vec::<(usize, u32)>::new());
 
-        // Non-zero audio emits immediately at its monotonic timestamp.
-        chunker.push_bytes(&vec![0x11u8; 3840], |pkt, ts| emitted.push((pkt.len(), ts)));
-        assert_eq!(emitted, vec![(3840, 40)]);
+        // A single 5.33 ms non-zero callback emits immediately without waiting for 20 ms.
+        chunker.push_bytes(&vec![0x11u8; quantum_bytes], |pkt, ts| {
+            emitted.push((pkt.len(), ts));
+        });
+        assert_eq!(emitted, vec![(quantum_bytes, 10)]);
     }
 }

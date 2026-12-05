@@ -39,6 +39,7 @@ pkg-config = "0.3"
 pw-cursor = { path = "crates/pw-cursor" }
 rcgen = "0.14"
 reis = { version = "0.7", features = ["tokio"] }
+socket2 = "0.6"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"

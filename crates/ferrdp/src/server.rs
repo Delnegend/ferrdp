@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use ironrdp_server::{Credentials, RdpServer, TlsIdentityCtx};
+use socket2::SockRef;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, LocalSet};
@@ -23,6 +24,10 @@ use crate::tls::load_or_generate_tls;
 
 /// Maximum number of queued TCP connections on the listening socket.
 const LISTENER_BACKLOG: u32 = 128;
+
+/// Kernel `TCP_NOTSENT_LOWAT` threshold (32 KiB) preventing video frame bursts from
+/// piling up in the kernel TCP send queue ahead of low-latency audio packets.
+const TCP_NOTSENT_LOWAT_BYTES: u32 = 32 * 1024;
 
 /// Shared immutable server state cloned into each per-connection task.
 #[derive(Clone)]
@@ -151,6 +156,18 @@ fn bind_tcp_listener(addr: SocketAddr) -> Result<TcpListener> {
         .context("starting RDP TCP listener")
 }
 
+/// Configures low-latency TCP options (`TCP_NODELAY` and `TCP_NOTSENT_LOWAT`) on an
+/// accepted client connection so audio waves are not trapped behind queued video bursts.
+fn configure_client_socket(stream: &TcpStream) {
+    if let Err(err) = stream.set_nodelay(true) {
+        debug!(error = %err, "Failed setting TCP_NODELAY on client socket");
+    }
+    let sock = SockRef::from(stream);
+    if let Err(err) = sock.set_tcp_notsent_lowat(TCP_NOTSENT_LOWAT_BYTES) {
+        debug!(error = %err, "Failed setting TCP_NOTSENT_LOWAT on client socket");
+    }
+}
+
 /// Runs an isolated `RdpServer` instance for a single accepted TCP client and tears
 /// down its portal, `PipeWire`, and EIS resources once the connection ends.
 #[allow(clippy::future_not_send)]
@@ -160,7 +177,7 @@ async fn handle_connection(
     ctx: ConnectionContext,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let _ = stream.set_nodelay(true);
+    configure_client_socket(&stream);
     info!(
         peer = %peer,
         mode = ctx.config.mode.as_str(),
@@ -272,5 +289,25 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {}
         () = sigterm => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn configures_low_latency_tcp_options_on_client_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let _client = client.unwrap();
+        let (server_stream, _) = accepted.unwrap();
+
+        configure_client_socket(&server_stream);
+
+        assert!(server_stream.nodelay().unwrap());
+        let sock = SockRef::from(&server_stream);
+        assert_eq!(sock.tcp_notsent_lowat().unwrap(), TCP_NOTSENT_LOWAT_BYTES);
     }
 }
