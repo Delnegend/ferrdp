@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use ironrdp_rdpsnd::pdu::{AudioFormat, WaveFormat};
 use ironrdp_rdpsnd::server::{
@@ -105,8 +106,6 @@ pub struct PcmChunker {
     silence_tail_frames: usize,
     /// Leftover partial-frame bytes (`< bytes_per_frame`, typically empty).
     pending: Vec<u8>,
-    /// Cumulative PCM frames emitted or gated for timestamp calculation.
-    total_frames_processed: u64,
     /// Count of consecutive silent frames emitted since the last non-silent packet.
     silent_frames_emitted: usize,
 }
@@ -122,14 +121,18 @@ impl PcmChunker {
             max_packet_bytes,
             silence_tail_frames,
             pending: Vec::with_capacity(frame_bytes),
-            total_frames_processed: 0,
             silent_frames_emitted: silence_tail_frames,
         }
     }
 
-    /// Emits frame-aligned PCM bytes immediately with monotonic timestamps and time-based
-    /// silence gating, buffering only sub-frame leftovers (`< bytes_per_frame`).
-    pub fn push_bytes(&mut self, bytes: &[u8], mut emit: impl FnMut(&[u8], u32)) {
+    /// Emits frame-aligned PCM bytes immediately with wall-clock timestamps (`base_timestamp_ms`)
+    /// and time-based silence gating, buffering only sub-frame leftovers (`< bytes_per_frame`).
+    pub fn push_bytes(
+        &mut self,
+        bytes: &[u8],
+        base_timestamp_ms: u32,
+        mut emit: impl FnMut(&[u8], u32),
+    ) {
         if bytes.is_empty() || self.max_packet_bytes == 0 {
             return;
         }
@@ -141,7 +144,7 @@ impl PcmChunker {
 
         // Fast zero-copy path: PipeWire callbacks are already frame-aligned.
         if self.pending.is_empty() && bytes.len().is_multiple_of(frame_bytes) {
-            self.emit_aligned_slice(bytes, frame_bytes, &mut emit);
+            self.emit_aligned_slice(bytes, frame_bytes, base_timestamp_ms, &mut emit);
             return;
         }
 
@@ -151,7 +154,7 @@ impl PcmChunker {
         if aligned_len > 0 {
             let aligned_copy = self.pending.get(..aligned_len).map(<[u8]>::to_vec);
             if let Some(buf) = aligned_copy {
-                self.emit_aligned_slice(&buf, frame_bytes, &mut emit);
+                self.emit_aligned_slice(&buf, frame_bytes, base_timestamp_ms, &mut emit);
             }
             self.pending.drain(..aligned_len);
         }
@@ -162,17 +165,22 @@ impl PcmChunker {
         &mut self,
         aligned: &[u8],
         frame_bytes: usize,
+        base_timestamp_ms: u32,
         emit: &mut impl FnMut(&[u8], u32),
     ) {
+        let mut offset_frames = 0u64;
         for chunk in aligned.chunks(self.max_packet_bytes) {
             let frames = chunk.len().checked_div(frame_bytes).unwrap_or(0);
             if frames == 0 {
                 continue;
             }
-            let timestamp_ms = self.current_timestamp_ms();
-            self.total_frames_processed = self
-                .total_frames_processed
-                .saturating_add(u64::try_from(frames).unwrap_or(u64::MAX));
+            let delta_ms = offset_frames
+                .saturating_mul(1000)
+                .checked_div(u64::from(self.config.sample_rate))
+                .unwrap_or(0);
+            let timestamp_ms =
+                base_timestamp_ms.wrapping_add(u32::try_from(delta_ms & 0xFFFF_FFFF).unwrap_or(0));
+            offset_frames = offset_frames.saturating_add(u64::try_from(frames).unwrap_or(u64::MAX));
 
             if chunk.iter().all(|&b| b == 0) {
                 if self.silent_frames_emitted < self.silence_tail_frames {
@@ -184,16 +192,6 @@ impl PcmChunker {
                 emit(chunk, timestamp_ms);
             }
         }
-    }
-
-    /// Computes the wrapping 32-bit `rdpsnd` timestamp in milliseconds for the next packet.
-    fn current_timestamp_ms(&self) -> u32 {
-        let ms = self
-            .total_frames_processed
-            .saturating_mul(1000)
-            .checked_div(u64::from(self.config.sample_rate))
-            .unwrap_or(0);
-        u32::try_from(ms & 0xFFFF_FFFF).unwrap_or(0)
     }
 }
 
@@ -275,14 +273,29 @@ impl fmt::Debug for PipeWireSoundHandler {
 
 impl PipeWireSoundHandler {
     /// Creates a new `rdpsnd` handler advertising standard 16-bit PCM formats.
+    ///
+    /// Prefers `44.1 kHz` stereo first because classic Windows `mstsc.exe` plays back on a
+    /// native `44.1 kHz` audio endpoint without resampling (advertising `48 kHz` first causes
+    /// ~8% slowdown and lower pitch). Set `FERRDP_AUDIO_RATE=48000` to prefer `48 kHz`.
     fn new(sender: Option<mpsc::UnboundedSender<ServerEvent>>) -> Self {
-        Self {
-            formats: vec![
+        let prefer_48k = std::env::var("FERRDP_AUDIO_RATE").is_ok_and(|v| v.trim() == "48000");
+        let formats = if prefer_48k {
+            vec![
                 pcm_audio_format(2, 48_000, 16),
                 pcm_audio_format(2, 44_100, 16),
                 pcm_audio_format(1, 48_000, 16),
                 pcm_audio_format(1, 44_100, 16),
-            ],
+            ]
+        } else {
+            vec![
+                pcm_audio_format(2, 44_100, 16),
+                pcm_audio_format(2, 48_000, 16),
+                pcm_audio_format(1, 44_100, 16),
+                pcm_audio_format(1, 48_000, 16),
+            ]
+        };
+        Self {
+            formats,
             sender,
             running: None,
         }
@@ -405,6 +418,8 @@ struct ListenerState {
     chunker: PcmChunker,
     /// Server event channel receiving `RdpsndServerMessage::Wave` packets.
     sender: mpsc::UnboundedSender<ServerEvent>,
+    /// Monotonic capture start instant for true wall-clock `dwAudioTimeStamp` values.
+    started_at: Instant,
     /// Whether the first captured callback's frame count has been logged.
     logged_first_callback: bool,
 }
@@ -508,7 +523,8 @@ fn process_audio_buffer(stream: &pw::stream::Stream, state: &mut ListenerState) 
             "First PipeWire audio callback received"
         );
     }
-    state.chunker.push_bytes(pcm, |pkt, ts_ms| {
+    let now_ms = u32::try_from(state.started_at.elapsed().as_millis() & 0xFFFF_FFFF).unwrap_or(0);
+    state.chunker.push_bytes(pcm, now_ms, |pkt, ts_ms| {
         if state
             .sender
             .send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(
@@ -576,6 +592,7 @@ fn run_audio_capture_loop(
         config,
         chunker: PcmChunker::new(config, MAX_PACKET_FRAMES),
         sender,
+        started_at: Instant::now(),
         logged_first_callback: false,
     };
     let _listener = match stream
@@ -656,17 +673,17 @@ mod tests {
         let q1024_bytes = 1024 * 4;
 
         // Initial silence is gated immediately.
-        chunker.push_bytes(&vec![0u8; q512_bytes * 2], |pkt, ts| {
+        chunker.push_bytes(&vec![0u8; q512_bytes * 2], 0, |pkt, ts| {
             emitted.push((pkt.len(), ts));
         });
         assert_eq!(emitted, Vec::<(usize, u32)>::new());
 
         // 512-frame callback emits as one packet without re-chunking wait.
-        chunker.push_bytes(&vec![0x11u8; q512_bytes], |pkt, ts| {
+        chunker.push_bytes(&vec![0x11u8; q512_bytes], 21, |pkt, ts| {
             emitted.push((pkt.len(), ts));
         });
         // 1024-frame callback emits intact as a single 4096-byte packet (no 3840+256 runt split).
-        chunker.push_bytes(&vec![0x22u8; q1024_bytes], |pkt, ts| {
+        chunker.push_bytes(&vec![0x22u8; q1024_bytes], 32, |pkt, ts| {
             emitted.push((pkt.len(), ts));
         });
         assert_eq!(emitted, vec![(q512_bytes, 21), (q1024_bytes, 32)]);
