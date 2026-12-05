@@ -25,9 +25,9 @@ use crate::tls::load_or_generate_tls;
 /// Maximum number of queued TCP connections on the listening socket.
 const LISTENER_BACKLOG: u32 = 128;
 
-/// Kernel `TCP_NOTSENT_LOWAT` threshold (32 KiB) preventing video frame bursts from
-/// piling up in the kernel TCP send queue ahead of low-latency audio packets.
-const TCP_NOTSENT_LOWAT_BYTES: u32 = 32 * 1024;
+/// Kernel `TCP_NOTSENT_LOWAT` threshold (128 KiB) preventing multi-megabyte video bursts
+/// from piling up in the kernel TCP send queue ahead of audio without stalling normal P-frames.
+const TCP_NOTSENT_LOWAT_BYTES: u32 = 128 * 1024;
 
 /// Shared immutable server state cloned into each per-connection task.
 #[derive(Clone)]

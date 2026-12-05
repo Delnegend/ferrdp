@@ -19,12 +19,13 @@ use tracing::{debug, info, warn};
 /// Ensures `pipewire::init()` is called once per process for audio capture.
 static PW_INIT: Once = Once::new();
 
-/// Default target `PipeWire` audio capture latency in milliseconds (`5 ms` -> `256` frames at 48 kHz).
-pub const DEFAULT_AUDIO_LATENCY_MS: u32 = 5;
+/// Default target `PipeWire` audio capture latency in milliseconds (`10 ms` -> `512` frames at 48 kHz).
+pub const DEFAULT_AUDIO_LATENCY_MS: u32 = 10;
 
-/// Upper bound on a single emitted PCM packet duration in milliseconds (`20 ms`) when
-/// splitting unusually large `PipeWire` buffers.
-const MAX_PACKET_MS: u32 = 20;
+/// Upper bound on a single emitted PCM wave in frames (`2048` frames = `42.7 ms` at 48 kHz),
+/// matching `PipeWire`'s standard max quantum so normal `256`/`512`/`1024`/`2048`-frame
+/// callbacks are never sliced into tiny runt packets (e.g. `1024 -> 960 + 64`).
+const MAX_PACKET_FRAMES: usize = 2048;
 
 /// Duration of consecutive digital silence emitted before gating idle audio (`160 ms` tail).
 const SILENCE_TAIL_MS: u32 = 160;
@@ -111,11 +112,10 @@ pub struct PcmChunker {
 }
 
 impl PcmChunker {
-    /// Creates a new low-latency pass-through [`PcmChunker`] capping single waves at `max_packet_ms`.
-    pub fn new(config: PcmConfig, max_packet_ms: u32) -> Self {
+    /// Creates a new low-latency pass-through [`PcmChunker`] capping single waves at `max_frames`.
+    pub fn new(config: PcmConfig, max_frames: usize) -> Self {
         let frame_bytes = config.bytes_per_frame().max(1);
-        let max_frames = config.frames_for_ms(max_packet_ms).max(1);
-        let max_packet_bytes = max_frames.saturating_mul(frame_bytes);
+        let max_packet_bytes = max_frames.max(1).saturating_mul(frame_bytes);
         let silence_tail_frames = config.frames_for_ms(SILENCE_TAIL_MS).max(1);
         Self {
             config,
@@ -399,10 +399,14 @@ impl Drop for PipeWireSoundHandler {
 
 /// State stored inside the `PipeWire` audio stream process callback.
 struct ListenerState {
+    /// Target RDP negotiated PCM format used to detect `PipeWire` format/rate mismatches.
+    config: PcmConfig,
     /// Fixed-duration packet chunker and silence gate.
     chunker: PcmChunker,
     /// Server event channel receiving `RdpsndServerMessage::Wave` packets.
     sender: mpsc::UnboundedSender<ServerEvent>,
+    /// Whether the first captured callback's frame count has been logged.
+    logged_first_callback: bool,
 }
 
 /// Serializes the negotiated S16LE PCM format pod for `PipeWire` stream connection.
@@ -424,6 +428,47 @@ fn build_audio_format_pod(config: PcmConfig) -> Result<Vec<u8>, String> {
     )
     .map(|(cursor, _)| cursor.into_inner())
     .map_err(|e| format!("serializing PipeWire audio format pod: {e:?}"))
+}
+
+/// Logs the negotiated `PipeWire` audio format and warns if it differs from `rdpsnd`.
+fn handle_audio_param_changed(
+    _stream: &pw::stream::Stream,
+    state: &mut ListenerState,
+    id: u32,
+    param: Option<&Pod>,
+) {
+    if id != libspa::param::ParamType::Format.as_raw() {
+        return;
+    }
+    let Some(pod) = param else {
+        return;
+    };
+    let mut info = AudioInfoRaw::new();
+    if info.parse(pod).is_ok() {
+        let pw_rate = info.rate();
+        let pw_channels = info.channels();
+        let pw_format = info.format();
+        if pw_rate != state.config.sample_rate
+            || pw_channels != u32::from(state.config.channels)
+            || pw_format != SpaAudioFormat::S16LE
+        {
+            warn!(
+                pw_rate,
+                pw_channels,
+                ?pw_format,
+                rdp_rate = state.config.sample_rate,
+                rdp_channels = state.config.channels,
+                "PipeWire audio format differs from negotiated rdpsnd format"
+            );
+        } else {
+            debug!(
+                pw_rate,
+                pw_channels,
+                ?pw_format,
+                "PipeWire audio stream format confirmed"
+            );
+        }
+    }
 }
 
 /// Handles a single `PipeWire` audio process callback, pushing aligned PCM slices into `state`.
@@ -452,6 +497,17 @@ fn process_audio_buffer(stream: &pw::stream::Stream, state: &mut ListenerState) 
     let Some(pcm) = slice.get(offset..end) else {
         return;
     };
+    if !state.logged_first_callback {
+        state.logged_first_callback = true;
+        let frame_bytes = state.config.bytes_per_frame().max(1);
+        let frames = pcm.len().checked_div(frame_bytes).unwrap_or(0);
+        info!(
+            bytes = pcm.len(),
+            frames,
+            sample_rate = state.config.sample_rate,
+            "First PipeWire audio callback received"
+        );
+    }
     state.chunker.push_bytes(pcm, |pkt, ts_ms| {
         if state
             .sender
@@ -517,11 +573,14 @@ fn run_audio_capture_loop(
     };
 
     let state = ListenerState {
-        chunker: PcmChunker::new(config, MAX_PACKET_MS),
+        config,
+        chunker: PcmChunker::new(config, MAX_PACKET_FRAMES),
         sender,
+        logged_first_callback: false,
     };
     let _listener = match stream
         .add_local_listener_with_user_data(state)
+        .param_changed(handle_audio_param_changed)
         .process(process_audio_buffer)
         .register()
     {
@@ -583,27 +642,33 @@ mod tests {
     }
 
     #[test]
-    fn passes_through_small_callbacks_immediately_and_gates_silence() {
+    fn passes_through_small_and_1024_frame_callbacks_without_runt_splits() {
         let cfg = PcmConfig {
             sample_rate: 48_000,
             channels: 2,
             bits_per_sample: 16,
         };
-        let mut chunker = PcmChunker::new(cfg, MAX_PACKET_MS);
+        let mut chunker = PcmChunker::new(cfg, MAX_PACKET_FRAMES);
         let mut emitted = Vec::new();
-        // 256 stereo 16-bit frames = 1024 bytes (~5.33 ms at 48 kHz).
-        let quantum_bytes = 256 * 4;
+        // 512 stereo 16-bit frames = 2048 bytes (~10.67 ms at 48 kHz).
+        let q512_bytes = 512 * 4;
+        // 1024 stereo 16-bit frames = 4096 bytes (~21.33 ms at 48 kHz).
+        let q1024_bytes = 1024 * 4;
 
         // Initial silence is gated immediately.
-        chunker.push_bytes(&vec![0u8; quantum_bytes * 2], |pkt, ts| {
+        chunker.push_bytes(&vec![0u8; q512_bytes * 2], |pkt, ts| {
             emitted.push((pkt.len(), ts));
         });
         assert_eq!(emitted, Vec::<(usize, u32)>::new());
 
-        // A single 5.33 ms non-zero callback emits immediately without waiting for 20 ms.
-        chunker.push_bytes(&vec![0x11u8; quantum_bytes], |pkt, ts| {
+        // 512-frame callback emits as one packet without re-chunking wait.
+        chunker.push_bytes(&vec![0x11u8; q512_bytes], |pkt, ts| {
             emitted.push((pkt.len(), ts));
         });
-        assert_eq!(emitted, vec![(quantum_bytes, 10)]);
+        // 1024-frame callback emits intact as a single 4096-byte packet (no 3840+256 runt split).
+        chunker.push_bytes(&vec![0x22u8; q1024_bytes], |pkt, ts| {
+            emitted.push((pkt.len(), ts));
+        });
+        assert_eq!(emitted, vec![(q512_bytes, 21), (q1024_bytes, 32)]);
     }
 }
