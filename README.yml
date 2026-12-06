@@ -3,7 +3,7 @@ name: ferrdp
 repo: Delnegend/ferrdp
 tagline: Pure-Rust Wayland RDP server with H.264 EGFX video, PipeWire audio, native Linux cursors, and KDE krdpserverrc compatibility.
 badges:
-  ci: false
+  ci: true
   release: false
   license: true
 quick_start: |
