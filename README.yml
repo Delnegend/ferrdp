@@ -5,7 +5,7 @@ tagline: Pure-Rust Wayland RDP server with H.264 EGFX video, PipeWire audio, nat
 badges:
   ci: false
   release: false
-  license: false
+  license: true
 quick_start: |
   Requires Wayland with XDG Desktop Portal, PipeWire, and build dependencies (`pipewire-devel`, `clang-devel`, `libva-devel`, `pam-devel`, `nasm`), or use `.devcontainer/`.
 
@@ -29,4 +29,6 @@ upstream:
   url: https://invent.kde.org/plasma/krdp
   relationship: port
 license:
-  type: false
+  type: custom
+  file: LICENSE
+  name: LGPL-2.1-only OR LGPL-3.0-only
