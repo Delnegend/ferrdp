@@ -1,0 +1,78 @@
+# Time-bounded OSV quarantine for transitive dependencies pinned by upstream
+# crates (`ironrdp-server 0.13`, `picky 7.0.0-rc.25`, `sspi 0.21`, `futures-util`)
+# that cannot be upgraded independently without upstream releases.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2023-0089"
+ignoreUntil = 2027-03-06
+reason = "Transitive unmaintained atomic-polyfill 1.0.3 via sspi -> winscard -> iso7816 -> heapless 0.7; awaiting upstream sspi/iso7816 upgrade"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0620"
+ignoreUntil = 2027-03-06
+reason = "Transitive curve25519-dalek 5.0.0-rc.1 via ironrdp-connector -> picky 7.0.0-rc.25 -> ed25519-dalek; awaiting upstream picky/ironrdp release"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0574"
+ignoreUntil = 2027-03-06
+reason = "Transitive heapless 0.7.17 via sspi -> winscard -> iso7816 (smartcard path unused); awaiting upstream sspi/iso7816 upgrade to heapless 0.9"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0575"
+ignoreUntil = 2027-03-06
+reason = "Transitive heapless 0.7.17 via sspi -> winscard -> iso7816 (smartcard path unused); awaiting upstream sspi/iso7816 upgrade to heapless 0.9"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0576"
+ignoreUntil = 2027-03-06
+reason = "Transitive heapless 0.7.17 via sspi -> winscard -> iso7816 (smartcard path unused); awaiting upstream sspi/iso7816 upgrade to heapless 0.9"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0577"
+ignoreUntil = 2027-03-06
+reason = "Transitive heapless 0.7.17 via sspi -> winscard -> iso7816 (smartcard path unused); awaiting upstream sspi/iso7816 upgrade to heapless 0.9"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0578"
+ignoreUntil = 2027-03-06
+reason = "Transitive heapless 0.7.17 via sspi -> winscard -> iso7816 (smartcard path unused); awaiting upstream sspi/iso7816 upgrade to heapless 0.9"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0579"
+ignoreUntil = 2027-03-06
+reason = "Transitive heapless 0.7.17 via sspi -> winscard -> iso7816 (smartcard path unused); awaiting upstream sspi/iso7816 upgrade to heapless 0.9"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0580"
+ignoreUntil = 2027-03-06
+reason = "Transitive heapless 0.7.17 via sspi -> winscard -> iso7816 (smartcard path unused); awaiting upstream sspi/iso7816 upgrade to heapless 0.9"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0581"
+ignoreUntil = 2027-03-06
+reason = "Transitive heapless 0.7.17 via sspi -> winscard -> iso7816 (smartcard path unused); awaiting upstream sspi/iso7816 upgrade to heapless 0.9"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0582"
+ignoreUntil = 2027-03-06
+reason = "Transitive heapless 0.7.17 via sspi -> winscard -> iso7816 (smartcard path unused); awaiting upstream sspi/iso7816 upgrade to heapless 0.9"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0441"
+ignoreUntil = 2027-03-06
+reason = "Transitive unmaintained pin-utils 0.1.1 via upstream async crates; no upstream replacement yet"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2023-0071"
+ignoreUntil = 2027-03-06
+reason = "Transitive rsa 0.10.0-rc.18 (Marvin attack) pinned by ironrdp-connector -> picky 7.0.0-rc.25; awaiting upstream picky/rsa 0.10 final release"
+
+[[IgnoredVulns]]
+id = "GHSA-c38w-74pg-36hr"
+ignoreUntil = 2027-03-06
+reason = "Alias of RUSTSEC-2023-0071 on transitive rsa 0.10.0-rc.18 pinned by picky 7.0.0-rc.25"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0134"
+ignoreUntil = 2027-03-06
+reason = "Transitive unmaintained rustls-pemfile 2.2.0 via ironrdp-server 0.13; awaiting upstream ironrdp-server migration to rustls-pki-types"
