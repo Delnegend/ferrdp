@@ -32,6 +32,10 @@ RUST_LOG=ferrdp=info,ironrdp_server=info ./target/release/ferrdp
 - Native Linux cursors (`SPA_META_Cursor`), pure-Rust Wayland EIS input (`reis`), and Wayland clipboard sync (`cliprdr`).
 - Drop-in compatibility with KDE Plasma's `krdpserverrc`, `krdp-serverstaterc`, certificates, and Secret Service (`KRDP`) credentials, with Hybrid/NLA and PAM authentication.
 
+## Upstream
+
+This project is a port of [krdpserver](<https://invent.kde.org/plasma/krdp>).
+
 ## License
 
 UNLICENSED: internal lab tool.

@@ -24,5 +24,9 @@ highlights:
   - Desktop audio redirection over `rdpsnd` captured directly from PipeWire (`--no-audio` to disable).
   - Native Linux cursors (`SPA_META_Cursor`), pure-Rust Wayland EIS input (`reis`), and Wayland clipboard sync (`cliprdr`).
   - Drop-in compatibility with KDE Plasma's `krdpserverrc`, `krdp-serverstaterc`, certificates, and Secret Service (`KRDP`) credentials, with Hybrid/NLA and PAM authentication.
+upstream:
+  name: krdpserver
+  url: https://invent.kde.org/plasma/krdp
+  relationship: port
 license:
   type: false
