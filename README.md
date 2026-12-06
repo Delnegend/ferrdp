@@ -5,6 +5,7 @@
 **Pure-Rust Wayland RDP server with H.264 EGFX video, PipeWire audio, native Linux cursors, and KDE krdpserverrc compatibility.**
 
 [![CI](https://badgers.space/github/checks/Delnegend/ferrdp/main?corner_radius=0&label=build)](https://github.com/Delnegend/ferrdp/actions)
+[![Release](https://badgers.space/github/release/Delnegend/ferrdp?corner_radius=0&color=ea7233)](https://github.com/Delnegend/ferrdp/releases)
 [![LGPL\-2\.1\-only OR LGPL\-3\.0\-only](https://badgers.space/badge/license/LGPL-2.1-only%20OR%20LGPL-3.0-only/007ec6?corner_radius=0)](LICENSE)
 
 </div>

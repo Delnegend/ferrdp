@@ -4,7 +4,7 @@ repo: Delnegend/ferrdp
 tagline: Pure-Rust Wayland RDP server with H.264 EGFX video, PipeWire audio, native Linux cursors, and KDE krdpserverrc compatibility.
 badges:
   ci: true
-  release: false
+  release: true
   license: true
 quick_start: |
   Requires Wayland with XDG Desktop Portal, PipeWire, and build dependencies (`pipewire-devel`, `clang-devel`, `libva-devel`, `pam-devel`, `nasm`), or use `.devcontainer/`.
