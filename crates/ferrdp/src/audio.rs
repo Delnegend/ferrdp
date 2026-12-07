@@ -1615,4 +1615,56 @@ mod tests {
         assert!(matches!(ev1, ServerEvent::Drdynvc(ref msgs) if !msgs.is_empty()));
         assert!(matches!(ev2, ServerEvent::Drdynvc(ref msgs) if !msgs.is_empty()));
     }
+
+    #[test]
+    fn audio_coordinator_prefers_dvc_over_static_rdpsnd_without_duplicate_streams() {
+        fn spawn_mock_capture() -> RunningCapture {
+            let (stop_tx, _stop_rx) = pw::channel::channel::<ControlMessage>();
+            let thread = thread::spawn(|| {});
+            RunningCapture { stop_tx, thread }
+        }
+
+        let coord = AudioCoordinator::new();
+        assert!(!coord.is_dynamic_active());
+
+        assert!(coord.install(AudioTransport::Static, spawn_mock_capture()));
+        assert!(!coord.is_dynamic_active());
+        assert_eq!(
+            coord.inner.lock().unwrap().owner,
+            Some(AudioTransport::Static)
+        );
+
+        // Dynamic AUDIO_PLAYBACK_DVC supersedes static rdpsnd and takes sole ownership.
+        assert!(coord.install(AudioTransport::Dynamic, spawn_mock_capture()));
+        assert!(coord.is_dynamic_active());
+        assert_eq!(
+            coord.inner.lock().unwrap().owner,
+            Some(AudioTransport::Dynamic)
+        );
+
+        // Late static rdpsnd start cannot steal ownership from active AUDIO_PLAYBACK_DVC.
+        assert!(!coord.install(AudioTransport::Static, spawn_mock_capture()));
+        assert!(coord.is_dynamic_active());
+
+        // Stopping Static must not disrupt Dynamic ownership.
+        coord.stop_if_owner(AudioTransport::Static);
+        assert!(coord.is_dynamic_active());
+        assert!(coord.inner.lock().unwrap().capture.is_some());
+
+        // Stopping Dynamic releases ownership and drops the capture handle cleanly.
+        coord.stop_if_owner(AudioTransport::Dynamic);
+        assert!(!coord.is_dynamic_active());
+        assert!(coord.inner.lock().unwrap().capture.is_none());
+    }
+
+    #[test]
+    fn audio_playback_dvc_factory_registers_channel_in_drdynvc_server() {
+        let factory = AudioPlaybackDvcFactory::new(AudioCoordinator::new());
+        let dvc = factory.attach_dvc(DrdynvcServer::new());
+        let debug_repr = format!("{dvc:?}");
+        assert!(
+            debug_repr.contains(AUDIO_PLAYBACK_DVC_NAME),
+            "DrdynvcServer must advertise {AUDIO_PLAYBACK_DVC_NAME}, got: {debug_repr}"
+        );
+    }
 }
