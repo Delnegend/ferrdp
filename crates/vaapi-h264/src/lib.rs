@@ -160,6 +160,8 @@ struct FrameSubmitParams {
     poc: i32,
     /// H.264 `idr_pic_id` (used only when `is_idr` is true).
     idr_pic_id: u16,
+    /// Per-frame `slice_qp_delta` relative to PPS `pic_init_qp`.
+    slice_qp_delta: i8,
 }
 
 impl VaapiH264Encoder {
@@ -222,6 +224,21 @@ impl VaapiH264Encoder {
         uv_plane: &[u8],
         force_keyframe: bool,
     ) -> Result<Vec<u8>, String> {
+        self.encode_nv12_with_qp(y_plane, uv_plane, force_keyframe, None)
+    }
+
+    /// Encodes one NV12 frame with an optional per-frame quantization parameter override (`18..=42`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the input slices are too short or any VA-API operation fails.
+    pub fn encode_nv12_with_qp(
+        &mut self,
+        y_plane: &[u8],
+        uv_plane: &[u8],
+        force_keyframe: bool,
+        target_qp: Option<u8>,
+    ) -> Result<Vec<u8>, String> {
         let w = usize::from(self.width);
         let h = usize::from(self.height);
         let expected_y = w.saturating_mul(h);
@@ -248,6 +265,10 @@ impl VaapiH264Encoder {
             (self.last_frame_num.wrapping_add(1) & 0x0f, next_poc, 0u16)
         };
 
+        let clamped_qp = target_qp.map_or(self.qp, |q| q.clamp(18, 42));
+        let slice_qp_delta =
+            i8::try_from(i16::from(clamped_qp).saturating_sub(i16::from(self.qp))).unwrap_or(0);
+
         let curr_slot = if is_idr {
             0
         } else {
@@ -260,6 +281,7 @@ impl VaapiH264Encoder {
             frame_num,
             poc,
             idr_pic_id,
+            slice_qp_delta,
         };
         self.submit_and_sync_frame(&params)?;
 
@@ -298,7 +320,7 @@ impl VaapiH264Encoder {
                     params.frame_num,
                     params.idr_pic_id,
                     poc_lsb,
-                    0,
+                    params.slice_qp_delta,
                 );
                 self.push_packed_header(
                     &mut temp_buffers,
@@ -908,7 +930,7 @@ impl VaapiH264Encoder {
                 va_reserved: [0; 4],
             };
         }
-        slice_param.slice_qp_delta = 0;
+        slice_param.slice_qp_delta = params.slice_qp_delta;
         slice_param.disable_deblocking_filter_idc = 0;
         slice_param.slice_alpha_c0_offset_div2 = 0;
         slice_param.slice_beta_offset_div2 = 0;

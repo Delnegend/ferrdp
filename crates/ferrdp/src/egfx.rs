@@ -20,7 +20,8 @@ use openh264::encoder::{
 };
 use openh264::formats::YUVSlices;
 use pixel_simd::{
-    ContentRect, ScaleMap, convert_scaled_rgba_to_full_range_i420,
+    Avc444I420Mut, Avc444Nv12Mut, ContentRect, ScaleMap, convert_scaled_rgba_to_avc444_i420,
+    convert_scaled_rgba_to_avc444_nv12, convert_scaled_rgba_to_full_range_i420,
     convert_scaled_rgba_to_full_range_nv12,
 };
 use tokio::sync::mpsc;
@@ -256,20 +257,98 @@ enum H264EncoderBackend {
     OpenH264(Box<Encoder>),
 }
 
+/// Encoded H.264 frame payload emitted by [`EgfxH264Submitter`].
+enum EncodedEgfxPayload {
+    /// Single-stream H.264 4:2:0 (`AVC420`) Annex-B bitstream.
+    Avc420(Vec<u8>),
+    /// Dual-stream H.264 4:4:4 (`AVC444`) Annex-B bitstreams `(luma, chroma)`.
+    Avc444 {
+        /// Primary 4:2:0 luma + averaged chroma stream.
+        luma: Vec<u8>,
+        /// Auxiliary 4:2:0 high-frequency chroma refinement stream.
+        chroma: Vec<u8>,
+    },
+}
+
+/// Adaptive quantization controller adjusting QP dynamically from EGFX RTT and backpressure.
+struct AdaptiveQpController {
+    /// Baseline QP derived from the user's configured `quality` (`18..=40`).
+    base_qp: u8,
+    /// Active quantization parameter (`base_qp..=min(base_qp + 10, 38)`).
+    current_qp: u8,
+    /// Whether runtime adaptive quality adjustment is enabled (`!static_quality`).
+    enabled: bool,
+    /// Previous `QoeSnapshot::backpressure_count` used to detect newly dropped/delayed frames.
+    last_backpressure_count: u64,
+    /// Consecutive smooth frames observed before stepping QP back down toward `base_qp`.
+    smooth_streak: u32,
+}
+
+impl AdaptiveQpController {
+    /// Creates an adaptive QP controller initialized at `base_qp`.
+    const fn new(base_qp: u8, enabled: bool) -> Self {
+        Self {
+            base_qp,
+            current_qp: base_qp,
+            enabled,
+            last_backpressure_count: 0,
+            smooth_streak: 0,
+        }
+    }
+
+    /// Returns the currently active quantization parameter.
+    const fn current_qp(&self) -> u8 {
+        self.current_qp
+    }
+
+    /// Updates `current_qp` from measured `avg_rtt_ms` and cumulative `backpressure_count`.
+    fn observe(&mut self, avg_rtt_ms: f32, backpressure_count: u64) -> u8 {
+        if !self.enabled {
+            return self.base_qp;
+        }
+        let max_qp = self.base_qp.saturating_add(10).min(38);
+        let had_backpressure = backpressure_count > self.last_backpressure_count;
+        self.last_backpressure_count = backpressure_count;
+
+        if had_backpressure || (avg_rtt_ms.is_finite() && avg_rtt_ms > 80.0) {
+            self.smooth_streak = 0;
+            self.current_qp = self.current_qp.saturating_add(2).min(max_qp);
+        } else if avg_rtt_ms.is_finite() && avg_rtt_ms < 35.0 && self.current_qp > self.base_qp {
+            self.smooth_streak = self.smooth_streak.saturating_add(1);
+            if self.smooth_streak >= 15 {
+                self.smooth_streak = 0;
+                self.current_qp = self.current_qp.saturating_sub(1).max(self.base_qp);
+            }
+        } else {
+            self.smooth_streak = 0;
+        }
+        self.current_qp
+    }
+}
+
 /// Encodes raw BGRA/RGBA desktop frames to H.264 Annex-B bitstreams (preferring VA-API
 /// hardware encoding with automatic `OpenH264` fallback) and submits them over
-/// `ironrdp-egfx` (`AVC420`) when a client has negotiated EGFX.
+/// `ironrdp-egfx` (`AVC444` when negotiated, otherwise `AVC420`).
+#[allow(clippy::struct_excessive_bools)]
 pub struct EgfxH264Submitter {
     /// Shared EGFX state linking this submitter to the active DVC server.
     shared: SharedEgfxState,
     /// Clamped video quality (`0..=100`) mapped to bitrate and quantization parameter.
     quality: u8,
+    /// Dynamic quantization parameter controller driven by EGFX RTT and backpressure.
+    adaptive_qp: AdaptiveQpController,
     /// Disables VA-API probing (from `FERRDP_DISABLE_VAAPI` or after a runtime VA-API error).
     vaapi_disabled: bool,
-    /// Lazily initialized H.264 encoder backend recreated on resolution changes.
+    /// Disables `AVC444` chroma refinement (from `FERRDP_DISABLE_AVC444`).
+    avc444_disabled: bool,
+    /// Lazily initialized primary H.264 encoder backend recreated on resolution changes.
     encoder: Option<H264EncoderBackend>,
+    /// Lazily initialized auxiliary chroma encoder used when `AVC444` is active.
+    chroma_encoder: Option<H264EncoderBackend>,
     /// Dimensions `(width, height)` currently configured on `encoder`.
     encoded_size: (u16, u16),
+    /// Whether the initialized encoder pair is currently configured for `AVC444`.
+    encoded_avc444: bool,
     /// Cached scaling and letterboxing coordinate lookup tables.
     scale_map: ScaleMap,
     /// 128-bit fingerprint of the last encoded YUV frame for duplicate-frame skipping.
@@ -284,6 +363,14 @@ pub struct EgfxH264Submitter {
     u_plane: Vec<u8>,
     /// Reusable subsampled V plane buffer used by the `OpenH264` I420 backend.
     v_plane: Vec<u8>,
+    /// Auxiliary `AVC444` Y plane buffer (`enc_w * aux_h`).
+    aux_y_plane: Vec<u8>,
+    /// Auxiliary `AVC444` NV12 UV plane buffer (`enc_w * (aux_h / 2)`).
+    aux_uv_plane: Vec<u8>,
+    /// Auxiliary `AVC444` I420 U plane buffer (`(enc_w / 2) * (aux_h / 2)`).
+    aux_u_plane: Vec<u8>,
+    /// Auxiliary `AVC444` I420 V plane buffer (`(enc_w / 2) * (aux_h / 2)`).
+    aux_v_plane: Vec<u8>,
 }
 
 /// Pre-flight EGFX channel and surface state prepared ahead of H.264 encoding.
@@ -298,30 +385,56 @@ struct PreparedSubmission {
     surface_id: u16,
     /// Whether the upcoming frame must force an IDR keyframe.
     needs_keyframe: bool,
+    /// Whether to encode dual-stream `AVC444` (4:4:4 chroma) for this frame.
+    use_avc444: bool,
+    /// Target quantization parameter for this frame.
+    target_qp: u8,
+}
+
+/// Checks whether a boolean environment variable override is explicitly enabled.
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|val| {
+        let trimmed = val.trim();
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+    })
 }
 
 impl EgfxH264Submitter {
     /// Creates a new H.264 submitter bound to `shared` with target `quality` (`0..=100`).
     ///
-    /// Probes VA-API hardware encoding automatically unless `FERRDP_DISABLE_VAAPI` is set.
-    pub fn new(shared: SharedEgfxState, quality: u8) -> Self {
-        let disable_env = std::env::var("FERRDP_DISABLE_VAAPI").is_ok_and(|val| {
-            let trimmed = val.trim();
-            trimmed == "1"
-                || trimmed.eq_ignore_ascii_case("true")
-                || trimmed.eq_ignore_ascii_case("yes")
-        });
-        Self::new_with_vaapi(shared, quality, !disable_env)
+    /// Probes VA-API hardware encoding automatically unless `FERRDP_DISABLE_VAAPI` is set,
+    /// and enables `AVC444` when negotiated unless `FERRDP_DISABLE_AVC444` is set.
+    pub fn new(shared: SharedEgfxState, quality: u8, adaptive_quality: bool) -> Self {
+        Self::new_with_options(
+            shared,
+            quality,
+            adaptive_quality,
+            !env_flag_enabled("FERRDP_DISABLE_VAAPI"),
+            !env_flag_enabled("FERRDP_DISABLE_AVC444"),
+        )
     }
 
-    /// Creates a new H.264 submitter with explicit control over whether VA-API is enabled.
-    fn new_with_vaapi(shared: SharedEgfxState, quality: u8, enable_vaapi: bool) -> Self {
+    /// Creates a new H.264 submitter with explicit VA-API and `AVC444` toggles.
+    fn new_with_options(
+        shared: SharedEgfxState,
+        quality: u8,
+        adaptive_quality: bool,
+        enable_vaapi: bool,
+        enable_avc444: bool,
+    ) -> Self {
+        let clamped_q = quality.min(100);
         Self {
             shared,
-            quality: quality.min(100),
+            quality: clamped_q,
+            adaptive_qp: AdaptiveQpController::new(quality_to_qp(clamped_q), adaptive_quality),
             vaapi_disabled: !enable_vaapi,
+            avc444_disabled: !enable_avc444,
             encoder: None,
+            chroma_encoder: None,
             encoded_size: (0, 0),
+            encoded_avc444: false,
             scale_map: ScaleMap::default(),
             last_frame_hash: None,
             force_next_keyframe: false,
@@ -329,6 +442,10 @@ impl EgfxH264Submitter {
             uv_plane: Vec::new(),
             u_plane: Vec::new(),
             v_plane: Vec::new(),
+            aux_y_plane: Vec::new(),
+            aux_uv_plane: Vec::new(),
+            aux_u_plane: Vec::new(),
+            aux_v_plane: Vec::new(),
         }
     }
 
@@ -346,10 +463,10 @@ impl EgfxH264Submitter {
         self.shared.set_wake_callback(wake);
     }
 
-    /// Checks EGFX readiness, updates BDP pacing, ensures the mapped surface matches
-    /// `(enc_w, enc_h)`, and flushes any surface-creation PDUs ahead of the H.264 frame.
+    /// Checks EGFX readiness, updates BDP pacing and adaptive QP, ensures the mapped surface
+    /// matches `(enc_w, enc_h)`, and flushes any surface-creation PDUs ahead of the H.264 frame.
     fn prepare_submission(
-        &self,
+        &mut self,
         enc_w: u16,
         enc_h: u16,
     ) -> std::result::Result<PreparedSubmission, SubmitOutcome> {
@@ -363,7 +480,7 @@ impl EgfxH264Submitter {
             (srv, tx, slot.surface_id, slot.surface_size)
         };
 
-        let (channel_id, needs_keyframe, setup_dvc_messages) = {
+        let (channel_id, needs_keyframe, use_avc444, target_qp, setup_dvc_messages) = {
             let Ok(mut gfx) = gfx_handle.lock() else {
                 return Err(SubmitOutcome::Deferred);
             };
@@ -377,17 +494,24 @@ impl EgfxH264Submitter {
                 return Err(SubmitOutcome::Deferred);
             };
 
+            let mut target_qp = self.adaptive_qp.current_qp();
             // Skip the very first sample because frame 0 includes client decoder cold-start latency.
             if let Some(qoe) = gfx.qoe_snapshot()
                 && qoe.total_rtt_samples >= 2
             {
                 gfx.set_max_frames_in_flight(compute_bdp_window(qoe.avg_rtt_ms));
+                if qoe.total_rtt_samples >= 4 {
+                    target_qp = self
+                        .adaptive_qp
+                        .observe(qoe.avg_rtt_ms, qoe.backpressure_count);
+                }
             }
 
             if gfx.should_backpressure() {
                 return Err(SubmitOutcome::Deferred);
             }
 
+            let use_avc444 = !self.avc444_disabled && gfx.supports_avc444();
             let mut keyframe = false;
             let mut setup_msgs = Vec::new();
             if surface_id.is_none() || prev_size != (enc_w, enc_h) {
@@ -413,7 +537,7 @@ impl EgfxH264Submitter {
                     slot.surface_size = (enc_w, enc_h);
                 }
             }
-            (cid, keyframe, setup_msgs)
+            (cid, keyframe, use_avc444, target_qp, setup_msgs)
         };
 
         if !setup_dvc_messages.is_empty()
@@ -435,11 +559,13 @@ impl EgfxH264Submitter {
             channel_id,
             surface_id: sid,
             needs_keyframe,
+            use_avc444,
+            target_qp,
         })
     }
 
-    /// Submits a raw desktop frame over EGFX H.264 AVC420, fusing scaling, letterboxing,
-    /// and BGRA-to-YUV420 conversion directly into the encoder planes.
+    /// Submits a raw desktop frame over EGFX H.264 (`AVC444` when supported, else `AVC420`),
+    /// fusing scaling, letterboxing, and BGRA-to-YUV conversion directly into the encoder planes.
     ///
     /// While EGFX is negotiating or backpressured, returns [`SubmitOutcome::Deferred`] so
     /// the caller never interleaves legacy `FastPath` bitmaps with EGFX startup.
@@ -461,17 +587,29 @@ impl EgfxH264Submitter {
         };
 
         let force_keyframe = prep.needs_keyframe || self.force_next_keyframe;
-        let h264_bytes = match self.encode_frame_h264(frame, enc_w, enc_h, force_keyframe) {
-            Ok(Some(bytes)) if !bytes.is_empty() => bytes,
+        let payload = match self.encode_frame_h264(
+            frame,
+            enc_w,
+            enc_h,
+            force_keyframe,
+            prep.use_avc444,
+            prep.target_qp,
+        ) {
+            Ok(Some(payload)) => payload,
             Ok(None) => return SubmitOutcome::Sent,
-            Ok(_) => return SubmitOutcome::Deferred,
             Err(err) => {
                 warn!(error = %err, "H.264 frame encoding failed; falling back to bitmap");
                 return SubmitOutcome::FallbackToBitmap;
             }
         };
 
-        let region = Avc420Region::full_frame(enc_w, enc_h, quality_to_qp(self.quality));
+        let region = Avc420Region::full_frame(enc_w, enc_h, prep.target_qp);
+        let (codec_label, payload_bytes) = match &payload {
+            EncodedEgfxPayload::Avc420(bytes) => ("avc420", bytes.len()),
+            EncodedEgfxPayload::Avc444 { luma, chroma } => {
+                ("avc444", luma.len().saturating_add(chroma.len()))
+            }
+        };
         let dvc_messages = {
             let Ok(mut gfx) = prep.gfx_handle.lock() else {
                 self.force_next_keyframe = true;
@@ -483,10 +621,20 @@ impl EgfxH264Submitter {
                 self.last_frame_hash = None;
                 return SubmitOutcome::Deferred;
             }
-            if gfx
-                .send_avc420_frame(prep.surface_id, &h264_bytes, &[region], timestamp_ms)
-                .is_none()
-            {
+            let queued = match &payload {
+                EncodedEgfxPayload::Avc420(bytes) => {
+                    gfx.send_avc420_frame(prep.surface_id, bytes, &[region], timestamp_ms)
+                }
+                EncodedEgfxPayload::Avc444 { luma, chroma } => gfx.send_avc444_frame(
+                    prep.surface_id,
+                    luma,
+                    std::slice::from_ref(&region),
+                    Some(chroma),
+                    Some(std::slice::from_ref(&region)),
+                    timestamp_ms,
+                ),
+            };
+            if queued.is_none() {
                 self.force_next_keyframe = true;
                 self.last_frame_hash = None;
                 return SubmitOutcome::Deferred;
@@ -506,10 +654,12 @@ impl EgfxH264Submitter {
                 if force_keyframe {
                     info!(
                         backend = self.backend_name(),
+                        codec = codec_label,
                         surface_id = prep.surface_id,
                         width = enc_w,
                         height = enc_h,
-                        bytes = h264_bytes.len(),
+                        qp = prep.target_qp,
+                        bytes = payload_bytes,
                         "Sent H.264 EGFX keyframe"
                     );
                 }
@@ -527,19 +677,25 @@ impl EgfxH264Submitter {
         }
     }
 
-    /// Ensures the active H.264 encoder (VA-API hardware preferred, `OpenH264` fallback)
-    /// and reusable YUV plane buffers match `(enc_w, enc_h)`.
-    fn ensure_encoder(&mut self, enc_w: u16, enc_h: u16) -> Result<()> {
-        if self.encoder.is_some() && self.encoded_size == (enc_w, enc_h) {
+    /// Ensures the active H.264 encoder(s) (VA-API hardware preferred, `OpenH264` fallback)
+    /// and reusable YUV plane buffers match `(enc_w, enc_h)` and `use_avc444`.
+    fn ensure_encoder(&mut self, enc_w: u16, enc_h: u16, use_avc444: bool) -> Result<()> {
+        if self.encoder.is_some()
+            && self.encoded_size == (enc_w, enc_h)
+            && self.encoded_avc444 == use_avc444
+            && (!use_avc444 || self.chroma_encoder.is_some())
+        {
             return Ok(());
         }
 
         let w = usize::from(enc_w);
         let h = usize::from(enc_h);
+        let aux_h = enc_h.div_ceil(16).saturating_mul(16);
+        let aux_h_usize = usize::from(aux_h);
 
         if !self.vaapi_disabled && enc_w >= 16 && enc_h >= 16 {
             let qp = quality_to_qp(self.quality);
-            let cfg = VaapiEncoderConfig {
+            let main_cfg = VaapiEncoderConfig {
                 width: enc_w,
                 height: enc_h,
                 fps: 60,
@@ -547,26 +703,49 @@ impl EgfxH264Submitter {
                 bitrate_bps: quality_to_bitrate_bps(self.quality),
                 rate_control: VaapiRateControl::Cqp,
             };
-            match VaapiH264Encoder::new(cfg) {
-                Ok(vaapi) => {
-                    let info = vaapi.info().clone();
+            let vaapi_pair = VaapiH264Encoder::new(main_cfg).and_then(|main_enc| {
+                if use_avc444 {
+                    let aux_cfg = VaapiEncoderConfig {
+                        height: aux_h,
+                        ..main_cfg
+                    };
+                    let aux_enc = VaapiH264Encoder::new(aux_cfg)?;
+                    Ok((main_enc, Some(aux_enc)))
+                } else {
+                    Ok((main_enc, None))
+                }
+            });
+            match vaapi_pair {
+                Ok((vaapi_main, vaapi_aux)) => {
+                    let info = vaapi_main.info().clone();
                     info!(
                         device = %info.device_path,
                         vendor = %info.vendor,
                         width = enc_w,
                         height = enc_h,
+                        avc444 = use_avc444,
                         qp,
                         "Initialized VA-API hardware H.264 encoder"
                     );
-                    self.encoder = Some(H264EncoderBackend::Vaapi(Box::new(vaapi)));
+                    self.encoder = Some(H264EncoderBackend::Vaapi(Box::new(vaapi_main)));
+                    self.chroma_encoder = vaapi_aux.map(|e| H264EncoderBackend::Vaapi(Box::new(e)));
                     self.encoded_size = (enc_w, enc_h);
+                    self.encoded_avc444 = use_avc444;
                     self.last_frame_hash = None;
                     self.y_plane.resize(w.saturating_mul(h), 0);
                     self.uv_plane.resize(w.saturating_mul(h / 2), 128);
+                    if use_avc444 {
+                        self.aux_y_plane.resize(w.saturating_mul(aux_h_usize), 128);
+                        self.aux_uv_plane
+                            .resize(w.saturating_mul(aux_h_usize / 2), 128);
+                    } else {
+                        self.aux_y_plane.clear();
+                        self.aux_uv_plane.clear();
+                    }
                     self.u_plane.clear();
-                    self.u_plane.shrink_to_fit();
                     self.v_plane.clear();
-                    self.v_plane.shrink_to_fit();
+                    self.aux_u_plane.clear();
+                    self.aux_v_plane.clear();
                     return Ok(());
                 }
                 Err(err) => {
@@ -578,57 +757,78 @@ impl EgfxH264Submitter {
             }
         }
 
-        self.init_openh264_encoder(enc_w, enc_h)
+        self.init_openh264_encoder(enc_w, enc_h, use_avc444)
     }
 
-    /// Initializes the `OpenH264` software fallback encoder and planar I420 buffers.
-    fn init_openh264_encoder(&mut self, enc_w: u16, enc_h: u16) -> Result<()> {
-        // Use strict H.264 Baseline Profile with full-range BT.709 VUI (matching KDE
-        // KRdp's H264Baseline + ColorRange::Full), low complexity for minimal CPU usage,
-        // and infinite GOP (0) since RDP runs over lossless TCP.
-        let config = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(quality_to_bitrate_bps(self.quality)))
-            .max_frame_rate(FrameRate::from_hz(60.0))
-            .usage_type(UsageType::CameraVideoRealTime)
-            .rate_control_mode(RateControlMode::Bufferbased)
-            .profile(Profile::Baseline)
-            .level(Level::Level_5_1)
-            .vui(VuiConfig::bt709_full())
-            .sps_pps_strategy(SpsPpsStrategy::ConstantId)
-            .intra_frame_period(IntraFramePeriod::from_num_frames(0))
-            .complexity(Complexity::Low)
-            .long_term_reference(false)
-            .adaptive_quantization(false)
-            .background_detection(false)
-            .skip_frames(false)
-            .debug(false);
-        let encoder = Encoder::with_api_config(OpenH264API::from_source(), config)
-            .context("initializing OpenH264 encoder")?;
-        self.encoder = Some(H264EncoderBackend::OpenH264(Box::new(encoder)));
+    /// Initializes the `OpenH264` software fallback encoder(s) and planar I420 buffers.
+    fn init_openh264_encoder(&mut self, enc_w: u16, enc_h: u16, use_avc444: bool) -> Result<()> {
+        let make_encoder = || -> Result<Encoder> {
+            let config = EncoderConfig::new()
+                .bitrate(BitRate::from_bps(quality_to_bitrate_bps(self.quality)))
+                .max_frame_rate(FrameRate::from_hz(60.0))
+                .usage_type(UsageType::CameraVideoRealTime)
+                .rate_control_mode(RateControlMode::Bufferbased)
+                .profile(Profile::Baseline)
+                .level(Level::Level_5_1)
+                .vui(VuiConfig::bt709_full())
+                .sps_pps_strategy(SpsPpsStrategy::ConstantId)
+                .intra_frame_period(IntraFramePeriod::from_num_frames(0))
+                .complexity(Complexity::Low)
+                .long_term_reference(false)
+                .adaptive_quantization(false)
+                .background_detection(false)
+                .skip_frames(false)
+                .debug(false);
+            Encoder::with_api_config(OpenH264API::from_source(), config)
+                .context("initializing OpenH264 encoder")
+        };
+
+        let main_enc = make_encoder()?;
+        let aux_enc = if use_avc444 {
+            Some(H264EncoderBackend::OpenH264(Box::new(make_encoder()?)))
+        } else {
+            None
+        };
+        self.encoder = Some(H264EncoderBackend::OpenH264(Box::new(main_enc)));
+        self.chroma_encoder = aux_enc;
         self.encoded_size = (enc_w, enc_h);
+        self.encoded_avc444 = use_avc444;
         self.last_frame_hash = None;
+
         let w = usize::from(enc_w);
         let h = usize::from(enc_h);
+        let aux_h = usize::from(enc_h.div_ceil(16).saturating_mul(16));
         let chroma_len = (w / 2).saturating_mul(h / 2);
+        let aux_chroma_len = (w / 2).saturating_mul(aux_h / 2);
         self.y_plane.resize(w.saturating_mul(h), 0);
         self.u_plane.resize(chroma_len, 128);
         self.v_plane.resize(chroma_len, 128);
+        if use_avc444 {
+            self.aux_y_plane.resize(w.saturating_mul(aux_h), 128);
+            self.aux_u_plane.resize(aux_chroma_len, 128);
+            self.aux_v_plane.resize(aux_chroma_len, 128);
+        } else {
+            self.aux_y_plane.clear();
+            self.aux_u_plane.clear();
+            self.aux_v_plane.clear();
+        }
         self.uv_plane.clear();
-        self.uv_plane.shrink_to_fit();
+        self.aux_uv_plane.clear();
         Ok(())
     }
 
-    /// Scales, letterboxes, and converts `frame` to full-range BT.709 NV12 (for VA-API)
-    /// or I420 (for `OpenH264`) and encodes an H.264 Annex-B bitstream, returning `Ok(None)`
-    /// when the frame is unchanged.
+    /// Scales, letterboxes, and converts `frame` to full-range BT.709 YUV (`AVC444` or `AVC420`)
+    /// and encodes Annex-B H.264 bitstream(s), returning `Ok(None)` when the frame is unchanged.
     fn encode_frame_h264(
         &mut self,
         frame: &RawVideoFrame<'_>,
         enc_w: u16,
         enc_h: u16,
         force_keyframe: bool,
-    ) -> Result<Option<Vec<u8>>> {
-        self.ensure_encoder(enc_w, enc_h)?;
+        use_avc444: bool,
+        target_qp: u8,
+    ) -> Result<Option<EncodedEgfxPayload>> {
+        self.ensure_encoder(enc_w, enc_h, use_avc444)?;
 
         let src_w = usize::from(frame.src_width);
         let src_h = usize::from(frame.src_height);
@@ -655,6 +855,76 @@ impl EgfxH264Submitter {
 
         let using_vaapi = matches!(self.encoder, Some(H264EncoderBackend::Vaapi(_)));
         if using_vaapi {
+            let vaapi_res = self.encode_vaapi_from_raw(
+                frame,
+                enc_w,
+                enc_h,
+                is_bgra,
+                force_keyframe,
+                use_avc444,
+                target_qp,
+            );
+            match vaapi_res {
+                Ok(payload) => return Ok(payload),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "VA-API H.264 encode failed; hot-falling back to OpenH264"
+                    );
+                    self.vaapi_disabled = true;
+                    self.encoder = None;
+                    self.chroma_encoder = None;
+                    self.init_openh264_encoder(enc_w, enc_h, use_avc444)?;
+                    return self.encode_openh264_from_raw(frame, enc_w, enc_h, true, use_avc444);
+                }
+            }
+        }
+
+        self.encode_openh264_from_raw(frame, enc_w, enc_h, force_keyframe, use_avc444)
+    }
+
+    /// Converts `frame` to NV12 (single or dual `AVC444` streams) and encodes via VA-API.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_vaapi_from_raw(
+        &mut self,
+        frame: &RawVideoFrame<'_>,
+        enc_w: u16,
+        enc_h: u16,
+        is_bgra: bool,
+        force_keyframe: bool,
+        use_avc444: bool,
+        target_qp: u8,
+    ) -> Result<Option<EncodedEgfxPayload>> {
+        let src_w = usize::from(frame.src_width);
+        let src_h = usize::from(frame.src_height);
+        let w = usize::from(enc_w);
+        let h = usize::from(enc_h);
+
+        let frame_hash = if use_avc444 {
+            convert_scaled_rgba_to_avc444_nv12(
+                frame.bytes,
+                src_w,
+                src_h,
+                frame.stride,
+                w,
+                h,
+                is_bgra,
+                &self.scale_map,
+                &mut Avc444Nv12Mut {
+                    main_y: &mut self.y_plane,
+                    main_uv: &mut self.uv_plane,
+                    aux_y: &mut self.aux_y_plane,
+                    aux_uv: &mut self.aux_uv_plane,
+                },
+            )
+            .map_err(|err| anyhow::anyhow!(err))?;
+            fingerprint_slices(&[
+                &self.y_plane,
+                &self.uv_plane,
+                &self.aux_y_plane,
+                &self.aux_uv_plane,
+            ])
+        } else {
             convert_scaled_rgba_to_full_range_nv12(
                 frame.bytes,
                 src_w,
@@ -668,86 +938,173 @@ impl EgfxH264Submitter {
                 &mut self.uv_plane,
             )
             .map_err(|err| anyhow::anyhow!(err))?;
+            fingerprint_slices(&[&self.y_plane, &self.uv_plane])
+        };
 
-            let frame_hash = fingerprint_slices(&[&self.y_plane, &self.uv_plane]);
-            if !force_keyframe && self.last_frame_hash == Some(frame_hash) {
-                return Ok(None);
-            }
-
-            if let Some(H264EncoderBackend::Vaapi(vaapi)) = self.encoder.as_mut() {
-                match vaapi.encode_nv12(&self.y_plane, &self.uv_plane, force_keyframe) {
-                    Ok(bytes) => {
-                        self.last_frame_hash = Some(frame_hash);
-                        return Ok(Some(bytes));
-                    }
-                    Err(err) => {
-                        warn!(
-                            error = %err,
-                            "VA-API H.264 encode failed; hot-falling back to OpenH264"
-                        );
-                        self.vaapi_disabled = true;
-                        self.encoder = None;
-                        self.init_openh264_encoder(enc_w, enc_h)?;
-                        return self.encode_openh264_from_raw(frame, enc_w, enc_h, true);
-                    }
-                }
-            }
+        if !force_keyframe && self.last_frame_hash == Some(frame_hash) {
+            return Ok(None);
         }
 
-        self.encode_openh264_from_raw(frame, enc_w, enc_h, force_keyframe)
+        let Some(H264EncoderBackend::Vaapi(main_va)) = self.encoder.as_mut() else {
+            anyhow::bail!("missing primary VA-API encoder");
+        };
+        let main_bytes = main_va
+            .encode_nv12_with_qp(
+                &self.y_plane,
+                &self.uv_plane,
+                force_keyframe,
+                Some(target_qp),
+            )
+            .map_err(|err| anyhow::anyhow!(err))?;
+
+        let payload = if use_avc444 {
+            let Some(H264EncoderBackend::Vaapi(aux_va)) = self.chroma_encoder.as_mut() else {
+                anyhow::bail!("missing auxiliary AVC444 VA-API encoder");
+            };
+            let aux_bytes = aux_va
+                .encode_nv12_with_qp(
+                    &self.aux_y_plane,
+                    &self.aux_uv_plane,
+                    force_keyframe,
+                    Some(target_qp),
+                )
+                .map_err(|err| anyhow::anyhow!(err))?;
+            if main_bytes.is_empty() || aux_bytes.is_empty() {
+                return Ok(None);
+            }
+            EncodedEgfxPayload::Avc444 {
+                luma: main_bytes,
+                chroma: aux_bytes,
+            }
+        } else {
+            if main_bytes.is_empty() {
+                return Ok(None);
+            }
+            EncodedEgfxPayload::Avc420(main_bytes)
+        };
+
+        self.last_frame_hash = Some(frame_hash);
+        Ok(Some(payload))
     }
 
-    /// Converts `frame` to planar I420 and encodes it using `OpenH264`.
+    /// Converts `frame` to planar I420 (single or dual `AVC444` streams) and encodes via `OpenH264`.
+    #[allow(clippy::too_many_lines)]
     fn encode_openh264_from_raw(
         &mut self,
         frame: &RawVideoFrame<'_>,
         enc_w: u16,
         enc_h: u16,
         force_keyframe: bool,
-    ) -> Result<Option<Vec<u8>>> {
+        use_avc444: bool,
+    ) -> Result<Option<EncodedEgfxPayload>> {
         let src_w = usize::from(frame.src_width);
         let src_h = usize::from(frame.src_height);
         let w = usize::from(enc_w);
         let h = usize::from(enc_h);
+        let aux_h = usize::from(enc_h.div_ceil(16).saturating_mul(16));
         let is_bgra = matches!(
             frame.pixel_format,
             PixelFormat::BgrX32 | PixelFormat::BgrA32
         );
-        convert_scaled_rgba_to_full_range_i420(
-            frame.bytes,
-            src_w,
-            src_h,
-            frame.stride,
-            w,
-            h,
-            is_bgra,
-            &self.scale_map,
-            &mut self.y_plane,
-            &mut self.u_plane,
-            &mut self.v_plane,
-        )
-        .map_err(|err| anyhow::anyhow!(err))?;
 
-        let frame_hash = fingerprint_slices(&[&self.y_plane, &self.u_plane, &self.v_plane]);
+        let frame_hash = if use_avc444 {
+            convert_scaled_rgba_to_avc444_i420(
+                frame.bytes,
+                src_w,
+                src_h,
+                frame.stride,
+                w,
+                h,
+                is_bgra,
+                &self.scale_map,
+                &mut Avc444I420Mut {
+                    main_y: &mut self.y_plane,
+                    main_u: &mut self.u_plane,
+                    main_v: &mut self.v_plane,
+                    aux_y: &mut self.aux_y_plane,
+                    aux_u: &mut self.aux_u_plane,
+                    aux_v: &mut self.aux_v_plane,
+                },
+            )
+            .map_err(|err| anyhow::anyhow!(err))?;
+            fingerprint_slices(&[
+                &self.y_plane,
+                &self.u_plane,
+                &self.v_plane,
+                &self.aux_y_plane,
+                &self.aux_u_plane,
+                &self.aux_v_plane,
+            ])
+        } else {
+            convert_scaled_rgba_to_full_range_i420(
+                frame.bytes,
+                src_w,
+                src_h,
+                frame.stride,
+                w,
+                h,
+                is_bgra,
+                &self.scale_map,
+                &mut self.y_plane,
+                &mut self.u_plane,
+                &mut self.v_plane,
+            )
+            .map_err(|err| anyhow::anyhow!(err))?;
+            fingerprint_slices(&[&self.y_plane, &self.u_plane, &self.v_plane])
+        };
+
         if !force_keyframe && self.last_frame_hash == Some(frame_hash) {
             return Ok(None);
         }
 
-        let yuv = YUVSlices::new(
+        let main_yuv = YUVSlices::new(
             (&self.y_plane, &self.u_plane, &self.v_plane),
             (w, h),
             (w, w / 2, w / 2),
         );
-
-        let Some(H264EncoderBackend::OpenH264(encoder)) = self.encoder.as_mut() else {
+        let Some(H264EncoderBackend::OpenH264(main_enc)) = self.encoder.as_mut() else {
             anyhow::bail!("missing OpenH264 encoder");
         };
         if force_keyframe {
-            encoder.force_intra_frame();
+            main_enc.force_intra_frame();
         }
-        let bitstream = encoder.encode(&yuv).context("encoding H.264 frame")?;
+        let main_bytes = main_enc
+            .encode(&main_yuv)
+            .context("encoding OpenH264 primary frame")?
+            .to_vec();
+
+        let payload = if use_avc444 {
+            let aux_yuv = YUVSlices::new(
+                (&self.aux_y_plane, &self.aux_u_plane, &self.aux_v_plane),
+                (w, aux_h),
+                (w, w / 2, w / 2),
+            );
+            let Some(H264EncoderBackend::OpenH264(aux_enc)) = self.chroma_encoder.as_mut() else {
+                anyhow::bail!("missing OpenH264 AVC444 chroma encoder");
+            };
+            if force_keyframe {
+                aux_enc.force_intra_frame();
+            }
+            let aux_bytes = aux_enc
+                .encode(&aux_yuv)
+                .context("encoding OpenH264 AVC444 chroma frame")?
+                .to_vec();
+            if main_bytes.is_empty() || aux_bytes.is_empty() {
+                return Ok(None);
+            }
+            EncodedEgfxPayload::Avc444 {
+                luma: main_bytes,
+                chroma: aux_bytes,
+            }
+        } else {
+            if main_bytes.is_empty() {
+                return Ok(None);
+            }
+            EncodedEgfxPayload::Avc420(main_bytes)
+        };
+
         self.last_frame_hash = Some(frame_hash);
-        Ok(Some(bitstream.to_vec()))
+        Ok(Some(payload))
     }
 }
 
@@ -911,45 +1268,79 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_qp_steps_up_on_congestion_and_recovers_when_smooth() {
+        let mut ctrl = AdaptiveQpController::new(24, true);
+        assert_eq!(ctrl.current_qp(), 24);
+        assert_eq!(ctrl.observe(95.0, 0), 26);
+        assert_eq!(ctrl.observe(20.0, 1), 28);
+        for _ in 0..14 {
+            assert_eq!(ctrl.observe(15.0, 1), 28);
+        }
+        assert_eq!(ctrl.observe(15.0, 1), 27);
+
+        let mut static_ctrl = AdaptiveQpController::new(24, false);
+        assert_eq!(static_ctrl.observe(200.0, 5), 24);
+    }
+
+    #[test]
     fn encodes_bgra_frame_to_annex_b_h264_and_skips_duplicates() {
         for enable_vaapi in [false, true] {
-            let mut submitter =
-                EgfxH264Submitter::new_with_vaapi(SharedEgfxState::new(), 75, enable_vaapi);
-            let width = 64u16;
-            let height = 64u16;
-            let stride = usize::from(width) * 4;
-            let mut frame = vec![0u8; stride * usize::from(height)];
-            for (idx, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                px[0] = u8::try_from(idx % 255).unwrap_or(0);
-                px[1] = 128;
-                px[2] = 64;
-                px[3] = 255;
-            }
+            for use_avc444 in [false, true] {
+                let mut submitter = EgfxH264Submitter::new_with_options(
+                    SharedEgfxState::new(),
+                    75,
+                    true,
+                    enable_vaapi,
+                    use_avc444,
+                );
+                let width = 64u16;
+                let height = 64u16;
+                let stride = usize::from(width) * 4;
+                let mut frame = vec![0u8; stride * usize::from(height)];
+                for (idx, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    px[0] = u8::try_from(idx % 255).unwrap_or(0);
+                    px[1] = 128;
+                    px[2] = 64;
+                    px[3] = 255;
+                }
 
-            let raw = RawVideoFrame {
-                src_width: width,
-                src_height: height,
-                dst_width: width,
-                dst_height: height,
-                pixel_format: PixelFormat::BgrX32,
-                bytes: &frame,
-                stride,
-            };
-            let encoded = submitter
-                .encode_frame_h264(&raw, width, height, true)
-                .expect("encoder should encode 64x64 frame")
-                .expect("keyframe should emit bitstream");
-            assert!(
-                encoded.starts_with(&[0, 0, 0, 1]) || encoded.starts_with(&[0, 0, 1]),
-                "expected Annex-B H.264 NAL start code"
-            );
-            // Identical non-keyframe should be skipped cleanly on both VA-API and OpenH264.
-            assert_eq!(
-                submitter
-                    .encode_frame_h264(&raw, width, height, false)
-                    .unwrap(),
-                None
-            );
+                let raw = RawVideoFrame {
+                    src_width: width,
+                    src_height: height,
+                    dst_width: width,
+                    dst_height: height,
+                    pixel_format: PixelFormat::BgrX32,
+                    bytes: &frame,
+                    stride,
+                };
+                let encoded = submitter
+                    .encode_frame_h264(&raw, width, height, true, use_avc444, 24)
+                    .expect("encoder should encode 64x64 frame")
+                    .expect("keyframe should emit bitstream");
+                match encoded {
+                    EncodedEgfxPayload::Avc420(bytes) => {
+                        assert!(!use_avc444);
+                        assert!(
+                            bytes.starts_with(&[0, 0, 0, 1]) || bytes.starts_with(&[0, 0, 1]),
+                            "expected Annex-B H.264 NAL start code"
+                        );
+                    }
+                    EncodedEgfxPayload::Avc444 { luma, chroma } => {
+                        assert!(use_avc444);
+                        assert!(luma.starts_with(&[0, 0, 0, 1]) || luma.starts_with(&[0, 0, 1]));
+                        assert!(
+                            chroma.starts_with(&[0, 0, 0, 1]) || chroma.starts_with(&[0, 0, 1])
+                        );
+                    }
+                }
+                // Identical non-keyframe should be skipped cleanly on both VA-API and OpenH264.
+                assert!(
+                    submitter
+                        .encode_frame_h264(&raw, width, height, false, use_avc444, 24)
+                        .unwrap()
+                        .is_none()
+                );
+            }
         }
     }
 }

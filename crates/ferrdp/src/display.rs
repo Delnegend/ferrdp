@@ -236,10 +236,13 @@ impl PortalDisplayHandler {
 
         let (tx, rx) = mpsc::channel(8);
         let pipewire_fd = portal.pipewire_fd.try_clone()?;
-        let egfx_submitter = self
-            .egfx
-            .as_ref()
-            .map(|state| EgfxH264Submitter::new(state.clone(), self.config.quality));
+        let egfx_submitter = self.egfx.as_ref().map(|state| {
+            EgfxH264Submitter::new(
+                state.clone(),
+                self.config.quality,
+                self.config.adaptive_quality,
+            )
+        });
         let video = PipeWireVideoCapture::start(
             pipewire_fd,
             portal.node_id,
