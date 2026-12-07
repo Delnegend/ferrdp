@@ -7,6 +7,8 @@
 
 /// `PipeWire` desktop audio capture and `rdpsnd` channel streaming.
 mod audio;
+/// `MS-RDPEAI` (`AUDIO_INPUT`) client microphone redirection to a `PipeWire` virtual source.
+mod audio_input;
 /// User account loading, Secret Service lookup, and PAM credential validation.
 mod auth;
 /// Command-line argument parsing and value types.
@@ -67,6 +69,7 @@ async fn main() -> ExitCode {
         println!("quality={}", resolved.quality);
         println!("adaptive_quality={}", resolved.adaptive_quality);
         println!("audio={}", resolved.audio_enabled);
+        println!("mic={}", resolved.mic_enabled);
         println!("h264_egfx={}", resolved.h264_enabled);
         println!("dynamic_display={}", resolved.dynamic_display);
         println!("pam_auth={}", resolved.system_user_enabled);

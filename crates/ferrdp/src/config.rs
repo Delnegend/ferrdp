@@ -88,6 +88,8 @@ pub struct ResolvedConfig {
     pub system_user_enabled: bool,
     /// Whether `PipeWire` `rdpsnd` audio streaming is enabled.
     pub audio_enabled: bool,
+    /// Whether `AUDIO_INPUT` client microphone redirection is enabled.
+    pub mic_enabled: bool,
     /// Whether H.264 EGFX video encoding is enabled.
     pub h264_enabled: bool,
     /// Whether live KDE Wayland display mode/HiDPI scale syncing is enabled.
@@ -167,6 +169,7 @@ impl ResolvedConfig {
             configured_users: rc.users.clone(),
             system_user_enabled: rc.system_user_enabled,
             audio_enabled: !cli.no_audio,
+            mic_enabled: !cli.no_audio && !cli.no_mic,
             h264_enabled: !cli.no_h264 && !h264_disabled_env,
             dynamic_display,
         })

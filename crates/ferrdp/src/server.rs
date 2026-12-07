@@ -14,6 +14,7 @@ use tokio::task::{JoinHandle, LocalSet};
 use tracing::{debug, info, warn};
 
 use crate::audio::PipeWireSoundFactory;
+use crate::audio_input::AudioInputDvcFactory;
 use crate::auth::{MultiUserValidator, load_user_accounts};
 use crate::clipboard::FerrdpCliprdrFactory;
 use crate::config::ResolvedConfig;
@@ -302,6 +303,9 @@ async fn handle_connection(
 
     if ctx.config.audio_enabled {
         builder = builder.with_sound_factory(Some(Box::new(PipeWireSoundFactory::new())));
+    }
+    if ctx.config.mic_enabled {
+        builder = builder.with_dvc_factory(Box::new(AudioInputDvcFactory));
     }
 
     let mut server = builder.build();
