@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/ferrdp"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "LGPL-2.1-only OR LGPL-3.0-only"
 
