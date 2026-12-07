@@ -36,6 +36,7 @@ brew services start ferrdp
 
 ## Documentation
 
+- **[Development](docs/development.md)**: Local build workflow, workspace layout, and iterating on or syncing patched IronRDP crates via `just ironrdp`.
 - **[Deployment](docs/deployment.md)**: Installing from Homebrew or source, firewall setup, service management, authentication, and [configuration reference](docs/configuration.md) (CLI flags, `ferrdprc` keys, and `FERRDP_*` environment variables).
 
 ## Upstream

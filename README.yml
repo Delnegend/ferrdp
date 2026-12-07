@@ -26,6 +26,7 @@ highlights:
   - Native Linux cursors, Wayland EIS input (high-res smooth scroll and `MS-RDPEI` multi-touch), clipboard sync (text, images, files), localhost WebDAV drive redirection (`rdpdr`), and drop-in KDE `krdpserverrc` / Secret Service / PAM compatibility.
 documentation:
   deployment: Installing from Homebrew or source, firewall setup, service management, authentication, and [configuration reference](docs/configuration.md) (CLI flags, `ferrdprc` keys, and `FERRDP_*` environment variables).
+  development: Local build workflow, workspace layout, and iterating on or syncing patched IronRDP crates via `just ironrdp`.
 upstream:
   name: krdpserver
   url: https://invent.kde.org/plasma/krdp
