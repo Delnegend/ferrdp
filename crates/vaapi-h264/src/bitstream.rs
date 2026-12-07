@@ -153,6 +153,8 @@ pub struct SpsParams {
     pub crop_bottom: u32,
     /// Target frame rate in frames per second for VUI timing info.
     pub fps: u32,
+    /// Maximum number of short-term reference frames kept in the DPB (`1` for AVC420, `2` for AVC444).
+    pub max_num_ref_frames: u32,
 }
 
 /// Builds a packed H.264 Constrained Baseline SPS NAL unit with full-range BT.709 VUI
@@ -174,8 +176,9 @@ pub fn build_sps(params: SpsParams) -> PackedNal {
     w.write_ue(0);
     // log2_max_pic_order_cnt_lsb_minus4 = 4 (MaxPicOrderCntLsb = 256)
     w.write_ue(4);
-    // max_num_ref_frames = 1
-    w.write_ue(1);
+    // max_num_ref_frames (1 for AVC420, 2 for single-stream interleaved AVC444)
+    let max_refs = params.max_num_ref_frames.max(1);
+    w.write_ue(max_refs);
     // gaps_in_frame_num_value_allowed_flag = 0
     w.write_bit(false);
     // pic_width_in_mbs_minus1, pic_height_in_map_units_minus1
@@ -244,8 +247,8 @@ pub fn build_sps(params: SpsParams) -> PackedNal {
     w.write_ue(16);
     // max_num_reorder_frames = 0 (zero-latency IPPP decoding)
     w.write_ue(0);
-    // max_dec_frame_buffering = 1
-    w.write_ue(1);
+    // max_dec_frame_buffering
+    w.write_ue(max_refs);
 
     w.write_rbsp_trailing_bits();
     // nal_ref_idc = 3, nal_unit_type = 7 (SPS) -> 0x67
@@ -292,20 +295,39 @@ pub fn build_pps(init_qp: u8) -> PackedNal {
     w.into_annex_b(0x68)
 }
 
-/// Builds a packed H.264 slice header (without trailing RBSP bits) for an IDR or P slice.
+/// H.264 slice type and reference selection encoded in a packed slice header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliceKind {
+    /// Instantaneous Decoder Refresh (IDR) intra slice (`nal_unit_type = 5`, resets DPB).
+    Idr,
+    /// Non-IDR intra slice (`nal_unit_type = 1`, `slice_type = 2`, keeps prior DPB references).
+    IntraNonIdr,
+    /// Inter-predicted P-slice (`nal_unit_type = 1`, `slice_type = 0`), optionally selecting
+    /// a non-default short-term reference via `ref_pic_list_modification` (`currPicNum - delta`).
+    P {
+        /// When `Some(delta)` (e.g. `2` for interleaved AVC444), reorders `RefPicList0[0]`
+        /// to reference `frame_num - delta` instead of the most recent frame.
+        ref_pic_num_delta: Option<u32>,
+    },
+}
+
+/// Builds a packed H.264 slice header (without trailing RBSP bits) for an IDR, non-IDR I, or P slice.
 #[must_use]
 pub fn build_slice_header(
-    is_idr: bool,
+    kind: SliceKind,
     frame_num: u16,
     idr_pic_id: u16,
     pic_order_cnt_lsb: u16,
     slice_qp_delta: i8,
 ) -> PackedNal {
+    let is_idr = matches!(kind, SliceKind::Idr);
+    let is_intra = matches!(kind, SliceKind::Idr | SliceKind::IntraNonIdr);
+
     let mut w = BitWriter::new();
     // first_mb_in_slice = 0
     w.write_ue(0);
     // slice_type: 2 = I slice, 0 = P slice
-    w.write_ue(if is_idr { 2 } else { 0 });
+    w.write_ue(if is_intra { 2 } else { 0 });
     // pic_parameter_set_id = 0
     w.write_ue(0);
     // frame_num (4 bits because log2_max_frame_num_minus4 = 0)
@@ -317,16 +339,27 @@ pub fn build_slice_header(
     // pic_order_cnt_lsb (8 bits because log2_max_pic_order_cnt_lsb_minus4 = 4)
     w.write_bits(u32::from(pic_order_cnt_lsb & 0xff), 8);
 
-    if !is_idr {
-        // num_ref_idx_active_override_flag = 0
+    if let SliceKind::P { ref_pic_num_delta } = kind {
+        // num_ref_idx_active_override_flag = 0 (use PPS default of 1 active L0 reference)
         w.write_bit(false);
-        // ref_pic_list_modification_flag_l0 = 0
-        w.write_bit(false);
+        if let Some(delta) = ref_pic_num_delta.filter(|&d| d > 0) {
+            // ref_pic_list_modification_flag_l0 = 1
+            w.write_bit(true);
+            // modification_of_pic_nums_idc = 0 (subtract abs_diff_pic_num_minus1 + 1)
+            w.write_ue(0);
+            // abs_diff_pic_num_minus1
+            w.write_ue(delta.saturating_sub(1));
+            // modification_of_pic_nums_idc = 3 (end of modification loop)
+            w.write_ue(3);
+        } else {
+            // ref_pic_list_modification_flag_l0 = 0
+            w.write_bit(false);
+        }
     }
 
     // dec_ref_pic_marking()
     // IDR: no_output_of_prior_pics_flag = 0, long_term_reference_flag = 0
-    // P-slice: adaptive_ref_pic_marking_mode_flag = 0 (sliding window)
+    // Non-IDR reference: adaptive_ref_pic_marking_mode_flag = 0 (sliding window)
     w.write_bit(false);
     if is_idr {
         w.write_bit(false);
@@ -342,7 +375,11 @@ pub fn build_slice_header(
     w.write_se(0);
 
     // Note: intentionally no rbsp_trailing_bits(); VA-API appends slice_data() directly at bit_length.
-    let nal_header = if is_idr { 0x65 } else { 0x41 };
+    let nal_header = match kind {
+        SliceKind::Idr => 0x65,
+        SliceKind::IntraNonIdr => 0x61,
+        SliceKind::P { .. } => 0x41,
+    };
     w.into_annex_b(nal_header)
 }
 
@@ -358,6 +395,7 @@ mod tests {
             crop_right: 0,
             crop_bottom: 4,
             fps: 60,
+            max_num_ref_frames: 1,
         });
         assert!(sps.bytes.starts_with(&[0, 0, 0, 1, 0x67, 66, 0xC0, 51]));
         assert_eq!(sps.bit_length % 8, 0);
@@ -366,12 +404,36 @@ mod tests {
         assert!(pps.bytes.starts_with(&[0, 0, 0, 1, 0x68]));
         assert_eq!(pps.bit_length % 8, 0);
 
-        let idr = build_slice_header(true, 0, 0, 0, 0);
+        let idr = build_slice_header(SliceKind::Idr, 0, 0, 0, 0);
         assert!(idr.bytes.starts_with(&[0, 0, 0, 1, 0x65]));
         assert!(idr.bit_length > 40);
 
-        let p_slice = build_slice_header(false, 1, 0, 2, 0);
+        let intra_non_idr = build_slice_header(SliceKind::IntraNonIdr, 1, 0, 2, 0);
+        assert!(intra_non_idr.bytes.starts_with(&[0, 0, 0, 1, 0x61]));
+        assert!(intra_non_idr.bit_length > 40);
+
+        let p_slice = build_slice_header(
+            SliceKind::P {
+                ref_pic_num_delta: None,
+            },
+            1,
+            0,
+            2,
+            0,
+        );
         assert!(p_slice.bytes.starts_with(&[0, 0, 0, 1, 0x41]));
         assert!(p_slice.bit_length > 40);
+
+        let p_reordered = build_slice_header(
+            SliceKind::P {
+                ref_pic_num_delta: Some(2),
+            },
+            2,
+            0,
+            4,
+            0,
+        );
+        assert!(p_reordered.bytes.starts_with(&[0, 0, 0, 1, 0x41]));
+        assert!(p_reordered.bit_length > p_slice.bit_length);
     }
 }

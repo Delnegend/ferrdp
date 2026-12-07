@@ -16,7 +16,7 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{copy_nonoverlapping, null_mut};
 use std::slice;
 
-use bitstream::{PackedNal, SpsParams, build_pps, build_slice_header, build_sps};
+use bitstream::{PackedNal, SliceKind, SpsParams, build_pps, build_slice_header, build_sps};
 use ffi::VaLib;
 use ffi::sys::{
     VA_ENC_PACKED_HEADER_PICTURE, VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE,
@@ -84,6 +84,20 @@ pub struct VaapiEncoderInfo {
 const unsafe extern "C" fn silent_va_callback(_user_context: *mut c_void, _message: *const c_char) {
 }
 
+/// Total number of VA surfaces allocated per encoder (`1` input + `3` reconstructed DPB slots).
+const SURFACE_COUNT: usize = 4;
+
+/// Reconstructed reference picture entry tracked in the sliding-window H.264 DPB.
+#[derive(Debug, Clone, Copy)]
+struct RefSlot {
+    /// VA surface holding the reconstructed reference frame.
+    surface: VASurfaceID,
+    /// H.264 `frame_num` modulo 16.
+    frame_num: u16,
+    /// Monotonic full H.264 `PicOrderCnt`.
+    poc: i32,
+}
+
 /// Hardware H.264 Constrained Baseline encoder backed by Linux VA-API (`libva`).
 pub struct VaapiH264Encoder {
     /// Dynamically loaded `libva` and `libva-drm` function table.
@@ -96,8 +110,8 @@ pub struct VaapiH264Encoder {
     config_id: VAConfigID,
     /// Active H.264 encoding `VAContextID`.
     context_id: VAContextID,
-    /// Reusable VA surfaces: `[0]` input NV12 surface, `[1..3]` alternating recon references.
-    surfaces: [VASurfaceID; 3],
+    /// Reusable VA surfaces: `[0]` input NV12 surface, `[1..4]` rotating recon references.
+    surfaces: [VASurfaceID; SURFACE_COUNT],
     /// Reusable NV12 staging `VAImage` for uploading frames via `vaPutImage`.
     upload_image: VAImage,
     /// Reusable coded output bitstream `VABufferID`.
@@ -120,6 +134,8 @@ pub struct VaapiH264Encoder {
     qp: u8,
     /// Target bitrate in bits per second.
     bitrate_bps: u32,
+    /// Maximum short-term DPB reference frames (`1` for AVC420, `2` for interleaved AVC444).
+    max_ref_frames: u32,
     /// Active rate control mode negotiated with the driver.
     rate_control: VaapiRateControl,
     /// Bitmask of enabled `VA_ENC_PACKED_HEADER_*` flags supported by the driver.
@@ -130,8 +146,10 @@ pub struct VaapiH264Encoder {
     pic_header: PackedNal,
     /// Whether at least one IDR frame has been encoded on this instance.
     has_encoded_frame: bool,
-    /// Active index (`0` or `1`) selecting which recon surface holds the previous reference.
-    ref_slot: usize,
+    /// Sliding-window DPB history: `[0]` most recent reference, `[1]` second most recent.
+    ref_history: [Option<RefSlot>; 2],
+    /// Next reconstructed surface slot index (`0..3`, mapped to `surfaces[1..4]`).
+    next_recon_idx: usize,
     /// `frame_num` of the most recently encoded reference picture (`0..16`).
     last_frame_num: u16,
     /// Monotonic full `PicOrderCnt` of the most recently encoded reference picture (`0, 2, 4, ...`).
@@ -148,17 +166,19 @@ unsafe impl Send for VaapiH264Encoder {}
 
 /// Per-frame H.264 reference and picture numbering state passed into VA-API submission.
 struct FrameSubmitParams {
-    /// Whether the frame is encoded as an IDR keyframe.
-    is_idr: bool,
+    /// Slice kind (`Idr`, `IntraNonIdr`, or `P` with optional `ref_pic_list_modification`).
+    kind: SliceKind,
     /// Reconstructed output surface ID for the current frame.
     curr_recon: VASurfaceID,
-    /// Reconstructed reference surface ID from the previous frame.
-    prev_recon: VASurfaceID,
+    /// Active DPB short-term reference slots to declare in `VAEncPictureParameterBufferH264`.
+    dpb_refs: [Option<RefSlot>; 2],
+    /// Selected L0 prediction reference slot for `RefPicList0[0]` (when `kind` is `P`).
+    active_ref: Option<RefSlot>,
     /// H.264 `frame_num` modulo 16.
     frame_num: u16,
     /// Monotonic full H.264 `PicOrderCnt` (`0, 2, 4, ...`), masked `& 0xff` for `pic_order_cnt_lsb`.
     poc: i32,
-    /// H.264 `idr_pic_id` (used only when `is_idr` is true).
+    /// H.264 `idr_pic_id` (used only when `kind` is `SliceKind::Idr`).
     idr_pic_id: u16,
     /// Per-frame `slice_qp_delta` relative to PPS `pic_init_qp`.
     slice_qp_delta: i8,
@@ -176,6 +196,23 @@ impl VaapiH264Encoder {
     /// Returns an error description if `libva` cannot be loaded, no DRM device exposes
     /// H.264 Constrained Baseline encoding, or VA-API resource creation fails.
     pub fn new(config: VaapiEncoderConfig) -> Result<Self, String> {
+        Self::new_with_max_refs(config, 1)
+    }
+
+    /// Opens a DRM render node configured for single-stream interleaved `[MS-RDPEGFX]` AVC444
+    /// encoding (`max_num_ref_frames = 2`), where luma and chroma subframes share one H.264
+    /// decoder DPB and each P-subframe predicts from its own channel (`frame_num - 2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description if `libva` cannot be loaded, no DRM device exposes
+    /// H.264 Constrained Baseline encoding, or VA-API resource creation fails.
+    pub fn new_avc444(config: VaapiEncoderConfig) -> Result<Self, String> {
+        Self::new_with_max_refs(config, 2)
+    }
+
+    /// Shared constructor configuring `max_ref_frames` (`1` for AVC420, `2` for AVC444).
+    fn new_with_max_refs(config: VaapiEncoderConfig, max_ref_frames: u32) -> Result<Self, String> {
         if config.width < 16
             || config.height < 16
             || !config.width.is_multiple_of(2)
@@ -193,7 +230,7 @@ impl VaapiH264Encoder {
         for path in candidates {
             match Self::try_open_device(&va, &path, config) {
                 Ok(opened) => {
-                    return Self::finish_init(va, opened, config);
+                    return Self::finish_init(va, opened, config, max_ref_frames);
                 }
                 Err(err) => {
                     errors.push(format!("{path}: {err}"));
@@ -239,6 +276,99 @@ impl VaapiH264Encoder {
         force_keyframe: bool,
         target_qp: Option<u8>,
     ) -> Result<Vec<u8>, String> {
+        let kind = if force_keyframe || !self.has_encoded_frame || self.ref_history[0].is_none() {
+            SliceKind::Idr
+        } else {
+            SliceKind::P {
+                ref_pic_num_delta: None,
+            }
+        };
+        let active_ref = if matches!(kind, SliceKind::P { .. }) {
+            self.ref_history[0]
+        } else {
+            None
+        };
+        self.encode_single_frame(y_plane, uv_plane, kind, active_ref, target_qp)
+    }
+
+    /// Encodes a synchronized `[MS-RDPEGFX]` AVC444 `(luma, chroma)` subframe pair into a single
+    /// shared H.264 bitstream (`max_num_ref_frames = 2`), as required by `[MS-RDPEGFX]` 2.2.4.4.3.
+    ///
+    /// On keyframes, luma is emitted as an IDR slice (`frame_num = 0`) and chroma as a non-IDR
+    /// intra slice (`frame_num = 1`) so luma remains in the decoder DPB. On subsequent delta
+    /// frames, both subframes are emitted as P-slices with `ref_pic_list_modification` selecting
+    /// `currPicNum - 2` so luma predicts from the previous luma and chroma predicts from the
+    /// previous chroma inside the client's single H.264 decoder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the encoder was not created via [`Self::new_avc444`], if any plane
+    /// slice is smaller than the configured geometry, or if VA-API submission fails.
+    pub fn encode_nv12_avc444_pair(
+        &mut self,
+        luma_y: &[u8],
+        luma_uv: &[u8],
+        chroma_y: &[u8],
+        chroma_uv: &[u8],
+        force_keyframe: bool,
+        target_qp: Option<u8>,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        if self.max_ref_frames < 2 {
+            return Err("encode_nv12_avc444_pair requires VaapiH264Encoder::new_avc444".to_owned());
+        }
+
+        let is_key_pair = force_keyframe
+            || !self.has_encoded_frame
+            || self.ref_history[0].is_none()
+            || self.ref_history[1].is_none();
+
+        if is_key_pair {
+            let luma =
+                self.encode_single_frame(luma_y, luma_uv, SliceKind::Idr, None, target_qp)?;
+            let chroma = self.encode_single_frame(
+                chroma_y,
+                chroma_uv,
+                SliceKind::IntraNonIdr,
+                None,
+                target_qp,
+            )?;
+            Ok((luma, chroma))
+        } else {
+            // Prior DPB order is [C(k-1), L(k-1)], so ref_history[1] is L(k-1).
+            let prev_luma = self.ref_history[1];
+            let luma = self.encode_single_frame(
+                luma_y,
+                luma_uv,
+                SliceKind::P {
+                    ref_pic_num_delta: Some(2),
+                },
+                prev_luma,
+                target_qp,
+            )?;
+            // After encoding L(k), DPB order is [L(k), C(k-1)], so ref_history[1] is C(k-1).
+            let prev_chroma = self.ref_history[1];
+            let chroma = self.encode_single_frame(
+                chroma_y,
+                chroma_uv,
+                SliceKind::P {
+                    ref_pic_num_delta: Some(2),
+                },
+                prev_chroma,
+                target_qp,
+            )?;
+            Ok((luma, chroma))
+        }
+    }
+
+    /// Uploads one NV12 frame, submits it with `kind` and `active_ref`, and updates the DPB.
+    fn encode_single_frame(
+        &mut self,
+        y_plane: &[u8],
+        uv_plane: &[u8],
+        kind: SliceKind,
+        active_ref: Option<RefSlot>,
+        target_qp: Option<u8>,
+    ) -> Result<Vec<u8>, String> {
         let w = usize::from(self.width);
         let h = usize::from(self.height);
         let expected_y = w.saturating_mul(h);
@@ -255,7 +385,7 @@ impl VaapiH264Encoder {
 
         self.upload_nv12_to_input_surface(y_plane, uv_plane)?;
 
-        let is_idr = force_keyframe || !self.has_encoded_frame;
+        let is_idr = matches!(kind, SliceKind::Idr);
         let (frame_num, poc, idr_pic_id) = if is_idr {
             let id = self.next_idr_pic_id;
             self.next_idr_pic_id = self.next_idr_pic_id.wrapping_add(1);
@@ -269,15 +399,18 @@ impl VaapiH264Encoder {
         let slice_qp_delta =
             i8::try_from(i16::from(clamped_qp).saturating_sub(i16::from(self.qp))).unwrap_or(0);
 
-        let curr_slot = if is_idr {
-            0
+        let curr_slot = if is_idr { 0 } else { self.next_recon_idx };
+        let curr_recon = self.recon_surface(curr_slot);
+        let dpb_refs = if is_idr {
+            [None, None]
         } else {
-            1usize.saturating_sub(self.ref_slot)
+            self.ref_history
         };
         let params = FrameSubmitParams {
-            is_idr,
-            curr_recon: self.recon_surface(curr_slot),
-            prev_recon: self.recon_surface(self.ref_slot),
+            kind,
+            curr_recon,
+            dpb_refs,
+            active_ref,
             frame_num,
             poc,
             idr_pic_id,
@@ -286,7 +419,17 @@ impl VaapiH264Encoder {
         self.submit_and_sync_frame(&params)?;
 
         let encoded = self.read_coded_buffer()?;
-        self.ref_slot = curr_slot;
+        let new_ref = RefSlot {
+            surface: curr_recon,
+            frame_num,
+            poc,
+        };
+        if is_idr || self.max_ref_frames <= 1 {
+            self.ref_history = [Some(new_ref), None];
+        } else {
+            self.ref_history = [Some(new_ref), self.ref_history[0]];
+        }
+        self.next_recon_idx = curr_slot.saturating_add(1) % 3;
         self.last_frame_num = frame_num;
         self.last_poc = poc;
         self.has_encoded_frame = true;
@@ -305,7 +448,7 @@ impl VaapiH264Encoder {
                 "vaBeginPicture",
             )?;
 
-            if params.is_idr {
+            if matches!(params.kind, SliceKind::Idr) {
                 self.push_idr_sequence_buffers(&mut temp_buffers)?;
             }
 
@@ -316,7 +459,7 @@ impl VaapiH264Encoder {
             if (self.packed_headers & VA_ENC_PACKED_HEADER_SLICE) != 0 {
                 let poc_lsb = u16::try_from(params.poc & 0xff).unwrap_or(0);
                 let slice_hdr = build_slice_header(
-                    params.is_idr,
+                    params.kind,
                     params.frame_num,
                     params.idr_pic_id,
                     poc_lsb,
@@ -471,12 +614,14 @@ impl VaapiH264Encoder {
         va: VaLib,
         dev: OpenedVaDevice,
         config: VaapiEncoderConfig,
+        max_ref_frames: u32,
     ) -> Result<Self, String> {
         let width_in_mbs = config.width.div_ceil(16);
         let height_in_mbs = config.height.div_ceil(16);
         let aligned_w = width_in_mbs.saturating_mul(16);
         let aligned_h = height_in_mbs.saturating_mul(16);
         let qp = config.qp.clamp(18, 40);
+        let max_ref_frames = max_ref_frames.clamp(1, 2);
 
         let resources = match allocate_va_resources(&va, &dev, aligned_w, aligned_h) {
             Ok(res) => res,
@@ -494,6 +639,7 @@ impl VaapiH264Encoder {
             crop_right,
             crop_bottom,
             fps: config.fps.max(1),
+            max_num_ref_frames: max_ref_frames,
         });
         let pic_header = build_pps(qp);
 
@@ -515,12 +661,14 @@ impl VaapiH264Encoder {
             fps: config.fps.max(1),
             qp,
             bitrate_bps: config.bitrate_bps.max(500_000),
+            max_ref_frames,
             rate_control: dev.rate_control,
             packed_headers: dev.packed_headers,
             seq_header,
             pic_header,
             has_encoded_frame: false,
-            ref_slot: 0,
+            ref_history: [None, None],
+            next_recon_idx: 0,
             last_frame_num: 0,
             last_poc: 0,
             next_idr_pic_id: 0,
@@ -532,12 +680,12 @@ impl VaapiH264Encoder {
         })
     }
 
-    /// Returns the reconstructed surface ID for reference slot `0` or `1`.
+    /// Returns the reconstructed surface ID for reference slot `0`, `1`, or `2`.
     const fn recon_surface(&self, slot: usize) -> VASurfaceID {
-        if slot == 0 {
-            self.surfaces[1]
-        } else {
-            self.surfaces[2]
+        match slot {
+            0 => self.surfaces[1],
+            1 => self.surfaces[2],
+            _ => self.surfaces[3],
         }
     }
 
@@ -813,7 +961,7 @@ impl VaapiH264Encoder {
         seq.intra_idr_period = 0;
         seq.ip_period = 1;
         seq.bits_per_second = self.bitrate_bps;
-        seq.max_num_ref_frames = 1;
+        seq.max_num_ref_frames = self.max_ref_frames;
         seq.picture_width_in_mbs = self.width_in_mbs;
         seq.picture_height_in_mbs = self.height_in_mbs;
 
@@ -851,8 +999,9 @@ impl VaapiH264Encoder {
         seq
     }
 
-    /// Builds `VAEncPictureParameterBufferH264` for an IDR or P frame.
+    /// Builds `VAEncPictureParameterBufferH264` for an IDR, non-IDR I, or P frame.
     fn build_pic_param(&self, params: &FrameSubmitParams) -> VAEncPictureParameterBufferH264 {
+        let is_idr = matches!(params.kind, SliceKind::Idr);
         // SAFETY: zero-initializing C POD struct.
         let mut pic: VAEncPictureParameterBufferH264 = unsafe { zeroed() };
         pic.CurrPic = VAPictureH264 {
@@ -866,15 +1015,19 @@ impl VaapiH264Encoder {
         for slot in &mut pic.ReferenceFrames {
             *slot = invalid_va_pic_h264();
         }
-        if !params.is_idr {
-            pic.ReferenceFrames[0] = VAPictureH264 {
-                picture_id: params.prev_recon,
-                frame_idx: u32::from(self.last_frame_num),
-                flags: VA_PICTURE_H264_SHORT_TERM_REFERENCE,
-                TopFieldOrderCnt: self.last_poc,
-                BottomFieldOrderCnt: self.last_poc,
-                va_reserved: [0; 4],
-            };
+        let mut ref_idx = 0usize;
+        for ref_slot in params.dpb_refs.into_iter().flatten() {
+            if let Some(dst) = pic.ReferenceFrames.get_mut(ref_idx) {
+                *dst = VAPictureH264 {
+                    picture_id: ref_slot.surface,
+                    frame_idx: u32::from(ref_slot.frame_num),
+                    flags: VA_PICTURE_H264_SHORT_TERM_REFERENCE,
+                    TopFieldOrderCnt: ref_slot.poc,
+                    BottomFieldOrderCnt: ref_slot.poc,
+                    va_reserved: [0; 4],
+                };
+                ref_idx = ref_idx.saturating_add(1);
+            }
         }
         pic.coded_buf = self.coded_buf;
         pic.pic_parameter_set_id = 0;
@@ -889,9 +1042,7 @@ impl VaapiH264Encoder {
 
         // SAFETY: writing picture bitfield union inside POD struct.
         unsafe {
-            pic.pic_fields
-                .bits
-                .set_idr_pic_flag(u32::from(params.is_idr));
+            pic.pic_fields.bits.set_idr_pic_flag(u32::from(is_idr));
             pic.pic_fields.bits.set_reference_pic_flag(1);
             pic.pic_fields.bits.set_entropy_coding_mode_flag(0);
             pic.pic_fields
@@ -903,13 +1054,14 @@ impl VaapiH264Encoder {
 
     /// Builds `VAEncSliceParameterBufferH264` covering the entire picture in one slice.
     fn build_slice_param(&self, params: &FrameSubmitParams) -> VAEncSliceParameterBufferH264 {
+        let is_intra = matches!(params.kind, SliceKind::Idr | SliceKind::IntraNonIdr);
         // SAFETY: zero-initializing C POD struct.
         let mut slice_param: VAEncSliceParameterBufferH264 = unsafe { zeroed() };
         slice_param.macroblock_address = 0;
         slice_param.num_macroblocks =
             u32::from(self.width_in_mbs).saturating_mul(u32::from(self.height_in_mbs));
         slice_param.macroblock_info = VA_INVALID_ID;
-        slice_param.slice_type = if params.is_idr { 2 } else { 0 };
+        slice_param.slice_type = if is_intra { 2 } else { 0 };
         slice_param.pic_parameter_set_id = 0;
         slice_param.idr_pic_id = params.idr_pic_id;
         slice_param.pic_order_cnt_lsb = u16::try_from(params.poc & 0xff).unwrap_or(0);
@@ -920,13 +1072,13 @@ impl VaapiH264Encoder {
         for slot in &mut slice_param.RefPicList1 {
             *slot = invalid_va_pic_h264();
         }
-        if !params.is_idr {
+        if !is_intra && let Some(ref_slot) = params.active_ref {
             slice_param.RefPicList0[0] = VAPictureH264 {
-                picture_id: params.prev_recon,
-                frame_idx: u32::from(self.last_frame_num),
+                picture_id: ref_slot.surface,
+                frame_idx: u32::from(ref_slot.frame_num),
                 flags: VA_PICTURE_H264_SHORT_TERM_REFERENCE,
-                TopFieldOrderCnt: self.last_poc,
-                BottomFieldOrderCnt: self.last_poc,
+                TopFieldOrderCnt: ref_slot.poc,
+                BottomFieldOrderCnt: ref_slot.poc,
                 va_reserved: [0; 4],
             };
         }
@@ -940,12 +1092,14 @@ impl VaapiH264Encoder {
 
 impl Drop for VaapiH264Encoder {
     fn drop(&mut self) {
+        let num_surfaces = c_int::try_from(SURFACE_COUNT).unwrap_or(4);
         // SAFETY: all handles are owned by `self` and destroyed in reverse creation order.
         unsafe {
             let _ = (self.va.destroy_buffer)(self.display, self.coded_buf);
             let _ = (self.va.destroy_image)(self.display, self.upload_image.image_id);
             let _ = (self.va.destroy_context)(self.display, self.context_id);
-            let _ = (self.va.destroy_surfaces)(self.display, self.surfaces.as_mut_ptr(), 3);
+            let _ =
+                (self.va.destroy_surfaces)(self.display, self.surfaces.as_mut_ptr(), num_surfaces);
             let _ = (self.va.destroy_config)(self.display, self.config_id);
             let _ = (self.va.terminate)(self.display);
             libc::close(self.drm_fd);
@@ -986,15 +1140,15 @@ struct AllocatedVaResources {
     config_id: VAConfigID,
     /// Active context ID.
     context_id: VAContextID,
-    /// Input + two reconstructed surfaces.
-    surfaces: [VASurfaceID; 3],
+    /// Input + three reconstructed surfaces.
+    surfaces: [VASurfaceID; SURFACE_COUNT],
     /// Staging NV12 `VAImage`.
     upload_image: VAImage,
     /// Coded bitstream output buffer.
     coded_buf: VABufferID,
 }
 
-/// Allocates `VAConfig`, 3 NV12 surfaces, `VAContext`, staging `VAImage`, and coded buffer,
+/// Allocates `VAConfig`, 4 NV12 surfaces, `VAContext`, staging `VAImage`, and coded buffer,
 /// rolling back partial allocations on error.
 fn allocate_va_resources(
     va: &VaLib,
@@ -1014,6 +1168,7 @@ fn allocate_va_resources(
         }
     };
 
+    let num_surfaces = c_int::try_from(SURFACE_COUNT).unwrap_or(4);
     let mut context_id: VAContextID = VA_INVALID_ID;
     let mut surfaces_mut = surfaces;
     // SAFETY: `surfaces_mut` and `config_id` are valid on `dev.display`.
@@ -1025,14 +1180,14 @@ fn allocate_va_resources(
             c_int::from(aligned_h),
             c_int::try_from(VA_PROGRESSIVE).unwrap_or(0),
             surfaces_mut.as_mut_ptr(),
-            3,
+            num_surfaces,
             &raw mut context_id,
         )
     };
     if ctx_status != STATUS_SUCCESS {
         // SAFETY: rollback surfaces and config on failure.
         unsafe {
-            let _ = (va.destroy_surfaces)(dev.display, surfaces_mut.as_mut_ptr(), 3);
+            let _ = (va.destroy_surfaces)(dev.display, surfaces_mut.as_mut_ptr(), num_surfaces);
             let _ = (va.destroy_config)(dev.display, config_id);
         }
         return Err(format!(
@@ -1047,7 +1202,7 @@ fn allocate_va_resources(
             // SAFETY: rollback context, surfaces, and config on failure.
             unsafe {
                 let _ = (va.destroy_context)(dev.display, context_id);
-                let _ = (va.destroy_surfaces)(dev.display, surfaces_mut.as_mut_ptr(), 3);
+                let _ = (va.destroy_surfaces)(dev.display, surfaces_mut.as_mut_ptr(), num_surfaces);
                 let _ = (va.destroy_config)(dev.display, config_id);
             }
             return Err(err);
@@ -1077,7 +1232,7 @@ fn allocate_va_resources(
         unsafe {
             let _ = (va.destroy_image)(dev.display, upload_image.image_id);
             let _ = (va.destroy_context)(dev.display, context_id);
-            let _ = (va.destroy_surfaces)(dev.display, surfaces_mut.as_mut_ptr(), 3);
+            let _ = (va.destroy_surfaces)(dev.display, surfaces_mut.as_mut_ptr(), num_surfaces);
             let _ = (va.destroy_config)(dev.display, config_id);
         }
         return Err(format!(
@@ -1138,13 +1293,13 @@ fn create_va_config(va: &VaLib, dev: &OpenedVaDevice) -> Result<VAConfigID, Stri
     Ok(config_id)
 }
 
-/// Allocates 3 NV12 VA surfaces (`input`, `recon[0]`, `recon[1]`).
+/// Allocates 4 NV12 VA surfaces (`input`, `recon[0]`, `recon[1]`, `recon[2]`).
 fn create_nv12_surfaces(
     va: &VaLib,
     display: VADisplay,
     aligned_w: u16,
     aligned_h: u16,
-) -> Result<[VASurfaceID; 3], String> {
+) -> Result<[VASurfaceID; SURFACE_COUNT], String> {
     // SAFETY: zero-initializing C POD struct.
     let mut surface_attrib: VASurfaceAttrib = unsafe { zeroed() };
     surface_attrib.type_ = VASurfaceAttribPixelFormat;
@@ -1152,8 +1307,9 @@ fn create_nv12_surfaces(
     surface_attrib.value.type_ = VAGenericValueTypeInteger;
     surface_attrib.value.value.i = i32::from_ne_bytes(FOURCC_NV12.to_ne_bytes());
 
-    let mut surfaces = [VA_INVALID_SURFACE; 3];
-    // SAFETY: `display` is initialized and `surfaces` holds 3 slots.
+    let mut surfaces = [VA_INVALID_SURFACE; SURFACE_COUNT];
+    let num_surfaces = c_uint::try_from(SURFACE_COUNT).unwrap_or(4);
+    // SAFETY: `display` is initialized and `surfaces` holds `SURFACE_COUNT` slots.
     check_va(
         va,
         unsafe {
@@ -1163,7 +1319,7 @@ fn create_nv12_surfaces(
                 c_uint::from(aligned_w),
                 c_uint::from(aligned_h),
                 surfaces.as_mut_ptr(),
-                3,
+                num_surfaces,
                 &raw mut surface_attrib,
                 1,
             )
@@ -1529,63 +1685,70 @@ mod tests {
     }
 
     #[test]
-    fn encodes_adaptive_qp_and_dual_avc444_streams_cleanly() {
-        let main_cfg = VaapiEncoderConfig {
-            width: 1918,
-            height: 1154,
+    fn encodes_adaptive_qp_and_single_stream_avc444_cleanly() {
+        let cfg = VaapiEncoderConfig {
+            width: 1920,
+            height: 1200,
             fps: 60,
-            qp: 23,
+            qp: 24,
             bitrate_bps: 12_000_000,
             rate_control: VaapiRateControl::Cqp,
         };
-        let aux_cfg = VaapiEncoderConfig {
-            height: 1168,
-            ..main_cfg
-        };
-        let (Ok(mut main_enc), Ok(mut aux_enc)) = (
-            VaapiH264Encoder::new(main_cfg),
-            VaapiH264Encoder::new(aux_cfg),
-        ) else {
+        let Ok(mut enc) = VaapiH264Encoder::new_avc444(cfg) else {
             return;
         };
 
-        let w = 1918usize;
-        let mut main_y = vec![40u8; w.saturating_mul(1154)];
-        let main_uv = vec![128u8; w.saturating_mul(1154 / 2)];
-        let mut aux_y = vec![128u8; w.saturating_mul(1168)];
-        let aux_uv = vec![128u8; w.saturating_mul(1168 / 2)];
-        let mut main_stream = Vec::new();
-        let mut aux_stream = Vec::new();
-        let qps = [23u8, 25, 29, 33, 27, 23];
+        let w = 1920usize;
+        let h = 1200usize;
+        let mut luma_y = vec![24u8; w.saturating_mul(h)];
+        let luma_uv = vec![128u8; w.saturating_mul(h / 2)];
+        let mut chroma_y = vec![128u8; w.saturating_mul(h)];
+        let chroma_uv = vec![128u8; w.saturating_mul(h / 2)];
+        let mut interleaved = Vec::new();
+        let qps = [24u8, 26, 29, 32, 27, 24];
 
-        for frame_idx in 0usize..30 {
-            let qp = qps.get(frame_idx % qps.len()).copied().unwrap_or(23);
-            let row = frame_idx.saturating_mul(16);
+        // Encode 40 pairs (80 subframes) to exercise frame_num (mod 16) wraparound multiple times.
+        for frame_idx in 0usize..40 {
+            let qp = qps.get(frame_idx % qps.len()).copied().unwrap_or(24);
+            let row = (frame_idx % 40).saturating_mul(24);
+            luma_y.fill(24);
             if let Some(slice) =
-                main_y.get_mut(row.saturating_mul(w)..row.saturating_add(16).saturating_mul(w))
+                luma_y.get_mut(row.saturating_mul(w)..row.saturating_add(32).saturating_mul(w))
             {
                 slice.fill(220);
             }
+            chroma_y.fill(128);
             if let Some(slice) =
-                aux_y.get_mut(row.saturating_mul(w)..row.saturating_add(16).saturating_mul(w))
+                chroma_y.get_mut(row.saturating_mul(w)..row.saturating_add(32).saturating_mul(w))
             {
-                slice.fill(160);
+                slice.fill(168);
             }
-            let m = main_enc
-                .encode_nv12_with_qp(&main_y, &main_uv, frame_idx == 0, Some(qp))
-                .unwrap_or_else(|e| panic!("main encode failed on frame {frame_idx}: {e}"));
-            let a = aux_enc
-                .encode_nv12_with_qp(&aux_y, &aux_uv, frame_idx == 0, Some(qp))
-                .unwrap_or_else(|e| panic!("aux encode failed on frame {frame_idx}: {e}"));
-            main_stream.extend_from_slice(&m);
-            aux_stream.extend_from_slice(&a);
+            let (luma_nal, chroma_nal) = enc
+                .encode_nv12_avc444_pair(
+                    &luma_y,
+                    &luma_uv,
+                    &chroma_y,
+                    &chroma_uv,
+                    frame_idx == 0,
+                    Some(qp),
+                )
+                .unwrap_or_else(|e| panic!("avc444 encode failed on pair {frame_idx}: {e}"));
+            assert!(
+                luma_nal.starts_with(&[0, 0, 0, 1]) || luma_nal.starts_with(&[0, 0, 1]),
+                "luma pair {frame_idx} missing Annex-B start code"
+            );
+            assert!(
+                chroma_nal.starts_with(&[0, 0, 0, 1]) || chroma_nal.starts_with(&[0, 0, 1]),
+                "chroma pair {frame_idx} missing Annex-B start code"
+            );
+            interleaved.extend_from_slice(&luma_nal);
+            interleaved.extend_from_slice(&chroma_nal);
         }
 
-        if let Ok(prefix) = std::env::var("VAAPI_DUMP_DUAL_PREFIX")
-            && !prefix.is_empty()
+        if let Ok(dump_path) = std::env::var("VAAPI_DUMP_AVC444_INTERLEAVED")
+            && !dump_path.is_empty()
         {
-            let _ = std::fs::write(format!("{prefix}_main.h264"), &main_stream);
-            let _ = std::fs::write(format!("{prefix}_aux.h264"), &aux_stream);
+            let _ = std::fs::write(dump_path, &interleaved);
         }
     }
 }
