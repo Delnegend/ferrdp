@@ -273,7 +273,12 @@ impl RdpeudpPacket {
         };
 
         let ack_vector = if is_ack && !is_syn {
-            Some(decode_ack_vector(&mut buf, has_aoa || is_data)?)
+            if buf.is_empty() && !has_aoa && !is_data {
+                // MS-RDPEUDP 3-way handshake ACK may omit RDPUDP_ACK_VECTOR_HEADER (8-byte packet).
+                None
+            } else {
+                Some(decode_ack_vector(&mut buf, has_aoa || is_data)?)
+            }
         } else {
             None
         };
@@ -674,6 +679,7 @@ async fn run_udp_mux(
             continue;
         }
 
+        let syn_raw_len = dgram.len();
         let Ok(pkt) = RdpeudpPacket::decode(dgram) else {
             continue;
         };
@@ -692,16 +698,27 @@ async fn run_udp_mux(
         let accept_clone = accepted_tx.clone();
         let peer_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            run_server_session(sock_clone, peer, pkt, peer_rx, accept_clone, peer_shutdown).await;
+            run_server_session(
+                sock_clone,
+                peer,
+                pkt,
+                syn_raw_len,
+                peer_rx,
+                accept_clone,
+                peer_shutdown,
+            )
+            .await;
         });
     }
 }
 
 /// Runs the server-side `MS-RDPEUDP` v1 handshake and reliable transfer loop for one peer.
+#[allow(clippy::too_many_lines)]
 async fn run_server_session(
     socket: Arc<UdpSocket>,
     peer: SocketAddr,
     syn_pkt: RdpeudpPacket,
+    syn_raw_len: usize,
     mut rx_from_mux: mpsc::Receiver<Bytes>,
     accepted_tx: mpsc::Sender<(SocketAddr, RdpeudpStream)>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -725,9 +742,35 @@ async fn run_server_session(
         negotiated_down_mtu,
         client_wants_synex,
     );
-    let Ok(syn_ack_wire) = syn_ack_pkt.encode() else {
+    let Ok(raw_syn_ack) = syn_ack_pkt.encode() else {
         return;
     };
+    // Pad SYN+ACK with zeros to match MTU-probing client SYN packets (MS-RDPEUDP 3.1.5.1.2)
+    // while never exceeding `syn_raw_len` (zero UDP amplification).
+    let syn_ack_wire = if syn_raw_len >= usize::from(MIN_MTU) {
+        let target_len = syn_raw_len
+            .min(usize::from(negotiated_down_mtu))
+            .max(raw_syn_ack.len());
+        let mut padded = BytesMut::with_capacity(target_len);
+        padded.extend_from_slice(&raw_syn_ack);
+        padded.resize(target_len, 0);
+        padded.freeze()
+    } else {
+        raw_syn_ack
+    };
+
+    debug!(
+        peer = %peer,
+        syn_len = syn_raw_len,
+        syn_flags = format_args!("0x{:04x}", syn_pkt.header.flags),
+        client_isn,
+        server_isn,
+        up_mtu = negotiated_up_mtu,
+        down_mtu = negotiated_down_mtu,
+        syn_ex = ?syn_pkt.syn_ex,
+        syn_ack_len = syn_ack_wire.len(),
+        "Received RDPEUDP SYN; sending SYN+ACK"
+    );
 
     if let Err(err) = socket.send_to(&syn_ack_wire, peer).await {
         debug!(peer = %peer, error = %err, "Failed sending RDPEUDP SYN+ACK");
@@ -760,10 +803,21 @@ async fn run_server_session(
                 let Some(dgram) = maybe_dgram else {
                     return;
                 };
-                let Ok(pkt) = RdpeudpPacket::decode(dgram) else {
-                    continue;
+                let dgram_len = dgram.len();
+                let pkt = match RdpeudpPacket::decode(dgram) {
+                    Ok(pkt) => pkt,
+                    Err(err) => {
+                        debug!(
+                            peer = %peer,
+                            dgram_len,
+                            error = %err,
+                            "Ignoring undecodable packet during RDPEUDP handshake"
+                        );
+                        continue;
+                    }
                 };
                 if (pkt.header.flags & FLAG_FIN) != 0 {
+                    debug!(peer = %peer, "Peer sent FIN during RDPEUDP handshake");
                     return;
                 }
                 if (pkt.header.flags & FLAG_SYN) != 0 && (pkt.header.flags & FLAG_ACK) == 0 {
@@ -777,6 +831,14 @@ async fn run_server_session(
                 {
                     break (pkt.header.receive_window_size, pkt);
                 }
+                debug!(
+                    peer = %peer,
+                    dgram_len,
+                    flags = format_args!("0x{:04x}", pkt.header.flags),
+                    sn_source_ack = pkt.header.sn_source_ack,
+                    expected_isn = server_isn,
+                    "Ignoring unexpected packet during RDPEUDP handshake"
+                );
             }
         }
     };
@@ -1548,6 +1610,20 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn decodes_bare_eight_byte_handshake_ack_without_ack_vector() {
+        let mut raw = BytesMut::with_capacity(FEC_HEADER_LEN);
+        raw.put_u32(0x1234_5678);
+        raw.put_u16(DEFAULT_RECV_WINDOW);
+        raw.put_u16(FLAG_ACK);
+
+        let decoded = RdpeudpPacket::decode(raw.freeze()).expect("bare handshake ACK should parse");
+        assert_eq!(decoded.header.sn_source_ack, 0x1234_5678);
+        assert_eq!(decoded.header.flags, FLAG_ACK);
+        assert!(decoded.ack_vector.is_none());
+        assert!(decoded.source_header.is_none());
     }
 
     #[test]
