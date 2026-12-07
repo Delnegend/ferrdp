@@ -8,8 +8,8 @@ use anyhow::{Context, Result};
 use ironrdp_dvc::encode_dvc_messages;
 use ironrdp_egfx::pdu::{
     Avc420Region, CapabilitiesAdvertisePdu, CapabilitiesV8Flags, CapabilitiesV10Flags,
-    CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
-    CapabilitySet,
+    CapabilitiesV11Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
+    CapabilitiesV107Flags, CapabilitySet,
 };
 use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer, QoeMetrics};
 use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
@@ -30,7 +30,7 @@ use pixel_simd::{
 };
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
-use vaapi_h264::{VaapiEncoderConfig, VaapiH264Encoder, VaapiRateControl};
+use vaapi_h264::{VaapiEncoderConfig, VaapiH264Encoder, VaapiHevcEncoder, VaapiRateControl};
 
 use crate::video::compute_letterbox_rect;
 
@@ -243,9 +243,82 @@ struct FerrdpGfxHandler {
     shared: SharedEgfxState,
 }
 
+/// User video codec preference resolved from `FERRDP_VIDEO_CODEC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoCodecPreference {
+    /// Automatically prefer HEVC (when negotiated and supported by VA-API), else AVC444, else AVC420.
+    Auto,
+    /// Prefer HEVC 4:2:0 (falling back to AVC444/AVC420 if unavailable).
+    Hevc,
+    /// Skip HEVC and prefer H.264 AVC444 (falling back to AVC420 if unavailable).
+    Avc444,
+    /// Force H.264 AVC420 only.
+    Avc420,
+}
+
+impl VideoCodecPreference {
+    /// Parses `FERRDP_VIDEO_CODEC` (`auto`, `hevc`/`h265`, `avc444`, `avc420`/`h264`).
+    fn from_env() -> Self {
+        let Ok(raw) = std::env::var("FERRDP_VIDEO_CODEC") else {
+            return Self::Auto;
+        };
+        Self::parse(&raw)
+    }
+
+    /// Parses a codec preference string case-insensitively, defaulting to [`Self::Auto`].
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hevc" | "h265" | "hevc420" => Self::Hevc,
+            "avc444" | "h264-444" => Self::Avc444,
+            "avc420" | "avc" | "h264" => Self::Avc420,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Returns `true` when HEVC 4:2:0 is permitted by this preference.
+    const fn allows_hevc(self) -> bool {
+        matches!(self, Self::Auto | Self::Hevc)
+    }
+
+    /// Returns `true` when H.264 AVC444 is permitted by this preference.
+    const fn allows_avc444(self) -> bool {
+        matches!(self, Self::Auto | Self::Hevc | Self::Avc444)
+    }
+}
+
+/// Active EGFX video codec mode selected for a connection/encoder instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveCodecMode {
+    /// Single-stream H.265/HEVC Main Profile 4:2:0 (`RDPGFX_CODECID_HEVC420`).
+    Hevc420,
+    /// Single-stream interleaved H.264 4:4:4 (`RDPGFX_CODECID_AVC444`).
+    Avc444,
+    /// Single-stream H.264 4:2:0 (`RDPGFX_CODECID_AVC420`).
+    Avc420,
+}
+
 impl GraphicsPipelineHandler for FerrdpGfxHandler {
     fn preferred_capabilities(&self) -> Vec<CapabilitySet> {
+        let offer_hevc = !env_flag_enabled("FERRDP_DISABLE_VAAPI")
+            && VideoCodecPreference::from_env().allows_hevc();
+        let v11_hevc_flags = if offer_hevc {
+            CapabilitiesV11Flags::SMALL_CACHE | CapabilitiesV11Flags::HEVC_ENABLE
+        } else {
+            CapabilitiesV11Flags::SMALL_CACHE
+        };
         vec![
+            CapabilitySet::V11_5 {
+                flags: v11_hevc_flags,
+            },
+            CapabilitySet::V11_3 {
+                flags: v11_hevc_flags,
+            },
+            CapabilitySet::V11_2 {
+                flags: v11_hevc_flags,
+            },
+            CapabilitySet::V11_1 {
+                flags: CapabilitiesV11Flags::SMALL_CACHE,
+            },
             CapabilitySet::V10_7 {
                 flags: CapabilitiesV107Flags::SMALL_CACHE,
             },
@@ -339,16 +412,25 @@ pub struct RawVideoFrame<'a> {
     pub stride: usize,
 }
 
-/// Active H.264 encoder implementation (hardware VA-API preferred, `OpenH264` fallback).
+/// Active video encoder implementation (hardware VA-API HEVC/H.264 preferred, `OpenH264` fallback).
 enum H264EncoderBackend {
+    /// Hardware-accelerated VA-API HEVC Main Profile encoder (NV12 input).
+    VaapiHevc(Box<VaapiHevcEncoder>),
     /// Hardware-accelerated VA-API Constrained Baseline H.264 encoder (NV12 input).
     Vaapi(Box<VaapiH264Encoder>),
     /// Software `OpenH264` Baseline encoder (planar I420 input).
     OpenH264(Box<Encoder>),
 }
 
-/// Encoded H.264 frame payload emitted by [`EgfxH264Submitter`].
+/// Encoded video frame payload emitted by [`EgfxH264Submitter`].
 enum EncodedEgfxPayload {
+    /// Single-stream H.265/HEVC 4:2:0 (`HEVC420`) Annex-B bitstream.
+    Hevc420 {
+        /// Raw Annex-B HEVC NAL units (`VPS/SPS/PPS/IDR` on keyframes, `TRAIL_R` on P-frames).
+        bitstream: Vec<u8>,
+        /// Whether this frame is an IDR keyframe (`frameAttributes` bit 0 for V11.3/V11.5).
+        is_keyframe: bool,
+    },
     /// Single-stream H.264 4:2:0 (`AVC420`) Annex-B bitstream.
     Avc420(Vec<u8>),
     /// Dual-stream H.264 4:4:4 (`AVC444`) Annex-B bitstreams `(luma, chroma)`.
@@ -431,16 +513,20 @@ pub struct EgfxH264Submitter {
     quality: u8,
     /// Dynamic quantization parameter controller driven by EGFX RTT and backpressure.
     adaptive_qp: AdaptiveQpController,
-    /// Disables VA-API probing (from `FERRDP_DISABLE_VAAPI` or after a runtime VA-API error).
+    /// Disables VA-API probing (from `FERRDP_DISABLE_VAAPI` or after a runtime VA-API H.264 error).
     vaapi_disabled: bool,
+    /// Disables VA-API HEVC probing (after HEVC init/encode error or `FERRDP_VIDEO_CODEC`).
+    hevc_disabled: bool,
     /// Disables `AVC444` chroma refinement (from `FERRDP_DISABLE_AVC444`).
     avc444_disabled: bool,
-    /// Lazily initialized H.264 encoder backend recreated on resolution or codec mode changes.
+    /// User codec preference resolved from `FERRDP_VIDEO_CODEC`.
+    codec_pref: VideoCodecPreference,
+    /// Lazily initialized video encoder backend recreated on resolution or codec mode changes.
     encoder: Option<H264EncoderBackend>,
     /// Dimensions `(width, height)` currently configured on `encoder`.
     encoded_size: (u16, u16),
-    /// Whether the initialized encoder is currently configured for single-stream `AVC444`.
-    encoded_avc444: bool,
+    /// Codec mode currently configured on `encoder`.
+    encoded_mode: ActiveCodecMode,
     /// Cached scaling and letterboxing coordinate lookup tables.
     scale_map: ScaleMap,
     /// 128-bit fingerprint of the last encoded YUV frame for duplicate-frame skipping.
@@ -473,8 +559,8 @@ struct PreparedSubmission {
     surface_id: u16,
     /// Whether the upcoming frame must force an IDR keyframe.
     needs_keyframe: bool,
-    /// Whether to encode dual-stream `AVC444` (4:4:4 chroma) for this frame.
-    use_avc444: bool,
+    /// Selected video codec mode (`Hevc420`, `Avc444`, or `Avc420`) for this frame.
+    codec_mode: ActiveCodecMode,
     /// Target quantization parameter for this frame.
     target_qp: u8,
     /// Any `ResetGraphics` + `CreateSurface` + `MapSurfaceToOutput` PDUs to send atomically
@@ -515,19 +601,21 @@ impl EgfxH264Submitter {
             adaptive_quality,
             !env_flag_enabled("FERRDP_DISABLE_VAAPI"),
             !env_flag_enabled("FERRDP_DISABLE_AVC444"),
+            VideoCodecPreference::from_env(),
         );
         submitter.monitor_slot = monitor_slot;
         submitter.output_origin = output_origin;
         submitter
     }
 
-    /// Creates a new H.264 submitter with explicit VA-API and `AVC444` toggles.
+    /// Creates a new video submitter with explicit VA-API, `AVC444`, and codec preference toggles.
     fn new_with_options(
         shared: SharedEgfxState,
         quality: u8,
         adaptive_quality: bool,
         enable_vaapi: bool,
         enable_avc444: bool,
+        codec_pref: VideoCodecPreference,
     ) -> Self {
         let clamped_q = quality.min(100);
         Self {
@@ -537,10 +625,12 @@ impl EgfxH264Submitter {
             quality: clamped_q,
             adaptive_qp: AdaptiveQpController::new(quality_to_qp(clamped_q), adaptive_quality),
             vaapi_disabled: !enable_vaapi,
-            avc444_disabled: !enable_avc444,
+            hevc_disabled: !enable_vaapi || !codec_pref.allows_hevc(),
+            avc444_disabled: !enable_avc444 || !codec_pref.allows_avc444(),
+            codec_pref,
             encoder: None,
             encoded_size: (0, 0),
-            encoded_avc444: false,
+            encoded_mode: ActiveCodecMode::Avc420,
             scale_map: ScaleMap::default(),
             last_frame_hash: None,
             force_next_keyframe: false,
@@ -553,10 +643,10 @@ impl EgfxH264Submitter {
         }
     }
 
-    /// Returns a short identifier for the currently active H.264 encoder backend.
+    /// Returns a short identifier for the currently active video encoder backend.
     const fn backend_name(&self) -> &'static str {
         match self.encoder {
-            Some(H264EncoderBackend::Vaapi(_)) => "vaapi",
+            Some(H264EncoderBackend::VaapiHevc(_) | H264EncoderBackend::Vaapi(_)) => "vaapi",
             Some(H264EncoderBackend::OpenH264(_)) => "openh264",
             None => "uninitialized",
         }
@@ -640,14 +730,14 @@ impl EgfxH264Submitter {
             (srv, tx)
         };
 
-        let (channel_id, surface_id, needs_keyframe, use_avc444, target_qp, setup_dvc_messages) = {
+        let (channel_id, surface_id, needs_keyframe, codec_mode, target_qp, setup_dvc_messages) = {
             let Ok(mut gfx) = gfx_handle.lock() else {
                 return Err(SubmitOutcome::Deferred);
             };
             if !gfx.is_ready() {
                 return Err(SubmitOutcome::Deferred);
             }
-            if !gfx.supports_avc420() {
+            if !gfx.supports_hevc420() && !gfx.supports_avc420() {
                 return Err(SubmitOutcome::FallbackToBitmap);
             }
             let Some(cid) = gfx.channel_id() else {
@@ -671,9 +761,26 @@ impl EgfxH264Submitter {
                 return Err(SubmitOutcome::Deferred);
             }
 
-            let use_avc444 = !self.avc444_disabled && gfx.supports_avc444();
+            let codec_mode = if !self.hevc_disabled
+                && !self.vaapi_disabled
+                && self.codec_pref.allows_hevc()
+                && gfx.supports_hevc420()
+                && enc_w >= 64
+                && enc_h >= 64
+            {
+                ActiveCodecMode::Hevc420
+            } else if !gfx.supports_avc420() {
+                return Err(SubmitOutcome::FallbackToBitmap);
+            } else if !self.avc444_disabled
+                && self.codec_pref.allows_avc444()
+                && gfx.supports_avc444()
+            {
+                ActiveCodecMode::Avc444
+            } else {
+                ActiveCodecMode::Avc420
+            };
             let (sid, keyframe, setup_msgs) = self.ensure_surface_mapped(&mut gfx, enc_w, enc_h)?;
-            (cid, sid, keyframe, use_avc444, target_qp, setup_msgs)
+            (cid, sid, keyframe, codec_mode, target_qp, setup_msgs)
         };
 
         Ok(PreparedSubmission {
@@ -682,7 +789,7 @@ impl EgfxH264Submitter {
             channel_id,
             surface_id,
             needs_keyframe,
-            use_avc444,
+            codec_mode,
             target_qp,
             setup_dvc_messages,
         })
@@ -697,7 +804,7 @@ impl EgfxH264Submitter {
         }
     }
 
-    /// Queues an encoded H.264 payload onto `gfx_handle` and drains the resulting EGFX PDUs.
+    /// Queues an encoded video payload onto `gfx_handle` and drains the resulting EGFX PDUs.
     fn queue_encoded_frame(
         gfx_handle: &GfxServerHandle,
         surface_id: u16,
@@ -706,10 +813,16 @@ impl EgfxH264Submitter {
         timestamp_ms: u32,
     ) -> Option<Vec<ironrdp_dvc::DvcMessage>> {
         let mut gfx = gfx_handle.lock().ok()?;
-        if !gfx.is_ready() || !gfx.supports_avc420() {
+        if !gfx.is_ready() {
             return None;
         }
         let queued = match payload {
+            EncodedEgfxPayload::Hevc420 {
+                bitstream,
+                is_keyframe,
+            } => {
+                gfx.send_hevc420_frame(surface_id, bitstream, &[region], *is_keyframe, timestamp_ms)
+            }
             EncodedEgfxPayload::Avc420(bytes) => {
                 gfx.send_avc420_frame(surface_id, bytes, &[region], timestamp_ms)
             }
@@ -728,7 +841,7 @@ impl EgfxH264Submitter {
         (!msgs.is_empty()).then_some(msgs)
     }
 
-    /// Submits a raw desktop frame over EGFX H.264 (`AVC444` when supported, else `AVC420`),
+    /// Submits a raw desktop frame over EGFX (`HEVC420`, `AVC444`, or `AVC420`),
     /// fusing scaling, letterboxing, and BGRA-to-YUV conversion directly into the encoder planes.
     ///
     /// While EGFX is negotiating or backpressured, returns [`SubmitOutcome::Deferred`] so
@@ -738,7 +851,7 @@ impl EgfxH264Submitter {
             return SubmitOutcome::Deferred;
         }
 
-        // H.264 4:2:0 requires even dimensions >= 2x2.
+        // Video 4:2:0 requires even dimensions >= 2x2.
         let enc_w = frame.dst_width & !1;
         let enc_h = frame.dst_height & !1;
         if enc_w < 2 || enc_h < 2 {
@@ -752,12 +865,12 @@ impl EgfxH264Submitter {
 
         let has_setup = !prep.setup_dvc_messages.is_empty();
         let force_keyframe = prep.needs_keyframe || self.force_next_keyframe;
-        let payload = match self.encode_frame_h264(
+        let payload = match self.encode_frame_video(
             frame,
             enc_w,
             enc_h,
             force_keyframe,
-            prep.use_avc444,
+            prep.codec_mode,
             prep.target_qp,
         ) {
             Ok(Some(payload)) => payload,
@@ -771,13 +884,14 @@ impl EgfxH264Submitter {
                 if has_setup {
                     self.shared.reset_surface_state();
                 }
-                warn!(error = %err, "H.264 frame encoding failed; falling back to bitmap");
+                warn!(error = %err, "EGFX video frame encoding failed; falling back to bitmap");
                 return SubmitOutcome::FallbackToBitmap;
             }
         };
 
         let region = Avc420Region::full_frame(enc_w, enc_h, prep.target_qp);
         let (codec_label, payload_bytes) = match &payload {
+            EncodedEgfxPayload::Hevc420 { bitstream, .. } => ("hevc420", bitstream.len()),
             EncodedEgfxPayload::Avc420(bytes) => ("avc420", bytes.len()),
             EncodedEgfxPayload::Avc444 { luma, chroma } => {
                 ("avc444", luma.len().saturating_add(chroma.len()))
@@ -813,7 +927,7 @@ impl EgfxH264Submitter {
                         height = enc_h,
                         qp = prep.target_qp,
                         bytes = payload_bytes,
-                        "Sent H.264 EGFX keyframe"
+                        "Sent EGFX video keyframe"
                     );
                 }
                 let _ = prep
@@ -830,14 +944,37 @@ impl EgfxH264Submitter {
         }
     }
 
-    /// Ensures the active H.264 encoder (single VA-API hardware encoder preferred, `OpenH264`
-    /// `AVC420` fallback) and reusable YUV plane buffers match `(enc_w, enc_h)` and `use_avc444`.
-    fn ensure_encoder(&mut self, enc_w: u16, enc_h: u16, use_avc444: bool) -> Result<()> {
+    /// Ensures the active video encoder (VA-API HEVC, VA-API H.264, or `OpenH264` fallback)
+    /// and reusable YUV plane buffers match `(enc_w, enc_h)` and `requested_mode`.
+    #[allow(clippy::too_many_lines)]
+    fn ensure_encoder(
+        &mut self,
+        enc_w: u16,
+        enc_h: u16,
+        requested_mode: ActiveCodecMode,
+    ) -> Result<()> {
         let want_vaapi = !self.vaapi_disabled && enc_w >= 16 && enc_h >= 16;
-        let effective_avc444 = use_avc444 && want_vaapi;
+        let want_hevc = requested_mode == ActiveCodecMode::Hevc420
+            && want_vaapi
+            && !self.hevc_disabled
+            && enc_w >= 64
+            && enc_h >= 64;
+        let effective_mode = if want_hevc {
+            ActiveCodecMode::Hevc420
+        } else if want_vaapi
+            && (requested_mode == ActiveCodecMode::Avc444
+                || (requested_mode == ActiveCodecMode::Hevc420
+                    && !self.avc444_disabled
+                    && self.codec_pref.allows_avc444()))
+        {
+            ActiveCodecMode::Avc444
+        } else {
+            ActiveCodecMode::Avc420
+        };
+
         if self.encoder.is_some()
             && self.encoded_size == (enc_w, enc_h)
-            && self.encoded_avc444 == effective_avc444
+            && self.encoded_mode == effective_mode
         {
             return Ok(());
         }
@@ -846,6 +983,57 @@ impl EgfxH264Submitter {
         let h = usize::from(enc_h);
         let aux_h = enc_h.div_ceil(16).saturating_mul(16);
         let aux_h_usize = usize::from(aux_h);
+
+        if want_hevc {
+            let qp = quality_to_qp(self.quality);
+            let vaapi_cfg = VaapiEncoderConfig {
+                width: enc_w,
+                height: enc_h,
+                fps: 60,
+                qp,
+                bitrate_bps: quality_to_bitrate_bps(self.quality),
+                rate_control: VaapiRateControl::Cqp,
+            };
+            match VaapiHevcEncoder::new(vaapi_cfg) {
+                Ok(hevc_enc) => {
+                    let info = hevc_enc.info().clone();
+                    info!(
+                        device = %info.device_path,
+                        vendor = %info.vendor,
+                        width = enc_w,
+                        height = enc_h,
+                        qp,
+                        "Initialized VA-API hardware HEVC encoder"
+                    );
+                    self.encoder = Some(H264EncoderBackend::VaapiHevc(Box::new(hevc_enc)));
+                    self.encoded_size = (enc_w, enc_h);
+                    self.encoded_mode = ActiveCodecMode::Hevc420;
+                    self.last_frame_hash = None;
+                    self.y_plane.resize(w.saturating_mul(h), 0);
+                    self.uv_plane.resize(w.saturating_mul(h / 2), 128);
+                    self.aux_y_plane.clear();
+                    self.aux_uv_plane.clear();
+                    self.u_plane.clear();
+                    self.v_plane.clear();
+                    return Ok(());
+                }
+                Err(err) => {
+                    info!(
+                        reason = %err,
+                        "VA-API HEVC encoder unavailable; falling back to H.264"
+                    );
+                    self.hevc_disabled = true;
+                }
+            }
+        }
+
+        let effective_avc444 = want_vaapi
+            && !self.avc444_disabled
+            && self.codec_pref.allows_avc444()
+            && matches!(
+                requested_mode,
+                ActiveCodecMode::Avc444 | ActiveCodecMode::Hevc420
+            );
 
         if want_vaapi {
             let qp = quality_to_qp(self.quality);
@@ -877,7 +1065,11 @@ impl EgfxH264Submitter {
                     );
                     self.encoder = Some(H264EncoderBackend::Vaapi(Box::new(vaapi_enc)));
                     self.encoded_size = (enc_w, enc_h);
-                    self.encoded_avc444 = effective_avc444;
+                    self.encoded_mode = if effective_avc444 {
+                        ActiveCodecMode::Avc444
+                    } else {
+                        ActiveCodecMode::Avc420
+                    };
                     self.last_frame_hash = None;
                     let main_h = if effective_avc444 { aux_h_usize } else { h };
                     self.y_plane.resize(w.saturating_mul(main_h), 0);
@@ -931,7 +1123,7 @@ impl EgfxH264Submitter {
 
         self.encoder = Some(H264EncoderBackend::OpenH264(Box::new(main_enc)));
         self.encoded_size = (enc_w, enc_h);
-        self.encoded_avc444 = false;
+        self.encoded_mode = ActiveCodecMode::Avc420;
         self.last_frame_hash = None;
 
         let w = usize::from(enc_w);
@@ -946,18 +1138,18 @@ impl EgfxH264Submitter {
         Ok(())
     }
 
-    /// Scales, letterboxes, and converts `frame` to full-range BT.709 YUV (`AVC444` or `AVC420`)
-    /// and encodes Annex-B H.264 bitstream(s), returning `Ok(None)` when the frame is unchanged.
-    fn encode_frame_h264(
+    /// Scales, letterboxes, and converts `frame` to full-range BT.709 YUV (`HEVC420`, `AVC444`,
+    /// or `AVC420`) and encodes Annex-B bitstream(s), returning `Ok(None)` when unchanged.
+    fn encode_frame_video(
         &mut self,
         frame: &RawVideoFrame<'_>,
         enc_w: u16,
         enc_h: u16,
         force_keyframe: bool,
-        use_avc444: bool,
+        codec_mode: ActiveCodecMode,
         target_qp: u8,
     ) -> Result<Option<EncodedEgfxPayload>> {
-        self.ensure_encoder(enc_w, enc_h, use_avc444)?;
+        self.ensure_encoder(enc_w, enc_h, codec_mode)?;
 
         let src_w = usize::from(frame.src_width);
         let src_h = usize::from(frame.src_height);
@@ -982,6 +1174,35 @@ impl EgfxH264Submitter {
             },
         );
 
+        let using_vaapi_hevc = matches!(self.encoder, Some(H264EncoderBackend::VaapiHevc(_)));
+        if using_vaapi_hevc {
+            match self.encode_vaapi_from_raw(
+                frame,
+                enc_w,
+                enc_h,
+                is_bgra,
+                force_keyframe,
+                ActiveCodecMode::Hevc420,
+                target_qp,
+            ) {
+                Ok(payload) => return Ok(payload),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "VA-API HEVC encode failed; hot-falling back to H.264"
+                    );
+                    self.hevc_disabled = true;
+                    self.encoder = None;
+                    let fallback = if !self.avc444_disabled && self.codec_pref.allows_avc444() {
+                        ActiveCodecMode::Avc444
+                    } else {
+                        ActiveCodecMode::Avc420
+                    };
+                    return self.encode_frame_video(frame, enc_w, enc_h, true, fallback, target_qp);
+                }
+            }
+        }
+
         let using_vaapi = matches!(self.encoder, Some(H264EncoderBackend::Vaapi(_)));
         if using_vaapi {
             let vaapi_res = self.encode_vaapi_from_raw(
@@ -990,7 +1211,7 @@ impl EgfxH264Submitter {
                 enc_h,
                 is_bgra,
                 force_keyframe,
-                self.encoded_avc444,
+                self.encoded_mode,
                 target_qp,
             );
             match vaapi_res {
@@ -1011,9 +1232,9 @@ impl EgfxH264Submitter {
         self.encode_openh264_from_raw(frame, enc_w, enc_h, force_keyframe)
     }
 
-    /// Converts `frame` to NV12 (single `AVC420` or interleaved single-encoder `AVC444`)
+    /// Converts `frame` to NV12 (single `HEVC420` / `AVC420` or interleaved `AVC444`)
     /// and encodes via VA-API.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn encode_vaapi_from_raw(
         &mut self,
         frame: &RawVideoFrame<'_>,
@@ -1021,7 +1242,7 @@ impl EgfxH264Submitter {
         enc_h: u16,
         is_bgra: bool,
         force_keyframe: bool,
-        use_avc444: bool,
+        mode: ActiveCodecMode,
         target_qp: u8,
     ) -> Result<Option<EncodedEgfxPayload>> {
         let src_w = usize::from(frame.src_width);
@@ -1029,7 +1250,7 @@ impl EgfxH264Submitter {
         let w = usize::from(enc_w);
         let h = usize::from(enc_h);
 
-        let frame_hash = if use_avc444 {
+        let frame_hash = if mode == ActiveCodecMode::Avc444 {
             let aux_h = usize::from(enc_h.div_ceil(16).saturating_mul(16));
             convert_scaled_rgba_to_avc444_nv12(
                 frame.bytes,
@@ -1079,38 +1300,55 @@ impl EgfxH264Submitter {
             return Ok(None);
         }
 
-        let Some(H264EncoderBackend::Vaapi(main_va)) = self.encoder.as_mut() else {
-            anyhow::bail!("missing primary VA-API encoder");
-        };
-
-        let payload = if use_avc444 {
-            let (luma, chroma) = main_va
-                .encode_nv12_avc444_pair(
-                    &self.y_plane,
-                    &self.uv_plane,
-                    &self.aux_y_plane,
-                    &self.aux_uv_plane,
-                    force_keyframe,
-                    Some(target_qp),
-                )
-                .map_err(|err| anyhow::anyhow!(err))?;
-            if luma.is_empty() || chroma.is_empty() {
-                return Ok(None);
+        let payload = match (mode, self.encoder.as_mut()) {
+            (ActiveCodecMode::Hevc420, Some(H264EncoderBackend::VaapiHevc(hevc_va))) => {
+                let (bitstream, is_keyframe) = hevc_va
+                    .encode_nv12_with_qp(
+                        &self.y_plane,
+                        &self.uv_plane,
+                        force_keyframe,
+                        Some(target_qp),
+                    )
+                    .map_err(|err| anyhow::anyhow!(err))?;
+                if bitstream.is_empty() {
+                    return Ok(None);
+                }
+                EncodedEgfxPayload::Hevc420 {
+                    bitstream,
+                    is_keyframe,
+                }
             }
-            EncodedEgfxPayload::Avc444 { luma, chroma }
-        } else {
-            let main_bytes = main_va
-                .encode_nv12_with_qp(
-                    &self.y_plane,
-                    &self.uv_plane,
-                    force_keyframe,
-                    Some(target_qp),
-                )
-                .map_err(|err| anyhow::anyhow!(err))?;
-            if main_bytes.is_empty() {
-                return Ok(None);
+            (ActiveCodecMode::Avc444, Some(H264EncoderBackend::Vaapi(main_va))) => {
+                let (luma, chroma) = main_va
+                    .encode_nv12_avc444_pair(
+                        &self.y_plane,
+                        &self.uv_plane,
+                        &self.aux_y_plane,
+                        &self.aux_uv_plane,
+                        force_keyframe,
+                        Some(target_qp),
+                    )
+                    .map_err(|err| anyhow::anyhow!(err))?;
+                if luma.is_empty() || chroma.is_empty() {
+                    return Ok(None);
+                }
+                EncodedEgfxPayload::Avc444 { luma, chroma }
             }
-            EncodedEgfxPayload::Avc420(main_bytes)
+            (ActiveCodecMode::Avc420, Some(H264EncoderBackend::Vaapi(main_va))) => {
+                let main_bytes = main_va
+                    .encode_nv12_with_qp(
+                        &self.y_plane,
+                        &self.uv_plane,
+                        force_keyframe,
+                        Some(target_qp),
+                    )
+                    .map_err(|err| anyhow::anyhow!(err))?;
+                if main_bytes.is_empty() {
+                    return Ok(None);
+                }
+                EncodedEgfxPayload::Avc420(main_bytes)
+            }
+            _ => anyhow::bail!("missing matching VA-API encoder for mode {mode:?}"),
         };
 
         self.last_frame_hash = Some(frame_hash);
@@ -1372,12 +1610,18 @@ mod tests {
     fn encodes_bgra_frame_to_annex_b_h264_and_skips_duplicates() {
         for enable_vaapi in [false, true] {
             for use_avc444 in [false, true] {
+                let mode = if use_avc444 {
+                    ActiveCodecMode::Avc444
+                } else {
+                    ActiveCodecMode::Avc420
+                };
                 let mut submitter = EgfxH264Submitter::new_with_options(
                     SharedEgfxState::new(),
                     75,
                     true,
                     enable_vaapi,
                     use_avc444,
+                    VideoCodecPreference::Avc444,
                 );
                 let width = 64u16;
                 let height = 64u16;
@@ -1400,7 +1644,7 @@ mod tests {
                     stride,
                 };
                 let encoded = submitter
-                    .encode_frame_h264(&raw, width, height, true, use_avc444, 24)
+                    .encode_frame_video(&raw, width, height, true, mode, 24)
                     .expect("encoder should encode 64x64 frame")
                     .expect("keyframe should emit bitstream");
                 let expect_avc444 = use_avc444 && submitter.backend_name() == "vaapi";
@@ -1419,11 +1663,14 @@ mod tests {
                             chroma.starts_with(&[0, 0, 0, 1]) || chroma.starts_with(&[0, 0, 1])
                         );
                     }
+                    EncodedEgfxPayload::Hevc420 { .. } => {
+                        panic!("unexpected HEVC payload for AVC444/AVC420 test");
+                    }
                 }
                 // Identical non-keyframe should be skipped cleanly on both VA-API and OpenH264.
                 assert!(
                     submitter
-                        .encode_frame_h264(&raw, width, height, false, use_avc444, 24)
+                        .encode_frame_video(&raw, width, height, false, mode, 24)
                         .unwrap()
                         .is_none()
                 );
@@ -1474,6 +1721,7 @@ mod tests {
                 true,
                 enable_vaapi,
                 true,
+                VideoCodecPreference::Avc444,
             );
 
             for step in 0u8..4 {
@@ -1493,7 +1741,7 @@ mod tests {
                     stride,
                 };
                 let payload = submitter
-                    .encode_frame_h264(&raw, width, height, step == 0, true, 24)
+                    .encode_frame_video(&raw, width, height, step == 0, ActiveCodecMode::Avc444, 24)
                     .expect("non-16-aligned encode should succeed")
                     .expect("distinct frame should emit bitstream");
 
@@ -1514,12 +1762,24 @@ mod tests {
     }
 
     #[test]
-    fn preferred_capabilities_advertises_v10_7_through_v10_2_and_v8() {
+    fn preferred_capabilities_advertises_v11_hevc_and_v10_fallbacks() {
         let handler = FerrdpGfxHandler {
             shared: SharedEgfxState::new(),
         };
         let caps = handler.preferred_capabilities();
-        assert!(matches!(caps.first(), Some(CapabilitySet::V10_7 { .. })));
+        assert!(matches!(caps.first(), Some(CapabilitySet::V11_5 { .. })));
+        assert!(
+            caps.iter()
+                .any(|c| matches!(c, CapabilitySet::V11_3 { .. }))
+        );
+        assert!(
+            caps.iter()
+                .any(|c| matches!(c, CapabilitySet::V11_2 { .. }))
+        );
+        assert!(
+            caps.iter()
+                .any(|c| matches!(c, CapabilitySet::V10_7 { .. }))
+        );
         assert!(
             caps.iter()
                 .any(|c| matches!(c, CapabilitySet::V10_6 { .. }))
@@ -1543,5 +1803,124 @@ mod tests {
         assert!(caps.iter().any(|c| matches!(c, CapabilitySet::V10 { .. })));
         assert!(caps.iter().any(|c| matches!(c, CapabilitySet::V8_1 { .. })));
         assert!(matches!(caps.last(), Some(CapabilitySet::V8 { .. })));
+    }
+
+    #[test]
+    fn hevc_bitmap_stream_encodes_nal_size_table_and_v11_frame_attributes() {
+        use ironrdp_egfx::pdu::{encode_hevc_bitmap_stream, split_annex_b_nal_sizes};
+
+        // Synthetic 3-NAL HEVC Annex-B bitstream: VPS (6 B) + SPS (7 B) + IDR (8 B) = 21 B.
+        let mut annex_b = Vec::new();
+        annex_b.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01]);
+        annex_b.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01, 0xAA]);
+        annex_b.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0xBB, 0xCC]);
+
+        let sizes = split_annex_b_nal_sizes(&annex_b).expect("valid Annex-B sizes");
+        assert_eq!(sizes, vec![6, 7, 8]);
+
+        let regions = [Avc420Region::full_frame(1920, 1080, 24)];
+        let v11_2 =
+            encode_hevc_bitmap_stream(&regions, &annex_b, false, true).expect("V11.2 HEVC stream");
+        let v11_5_kf = encode_hevc_bitmap_stream(&regions, &annex_b, true, true)
+            .expect("V11.5 keyframe HEVC stream");
+        let v11_5_p = encode_hevc_bitmap_stream(&regions, &annex_b, true, false)
+            .expect("V11.5 P-frame HEVC stream");
+
+        // Metablock for 1 region = 4 + 8 + 2 = 14 bytes; cbNalSizes = 4; table = 12 bytes.
+        let header_prefix = 14 + 4 + 12;
+        assert_eq!(v11_2.len(), header_prefix + annex_b.len());
+        assert_eq!(v11_5_kf.len(), header_prefix + 1 + annex_b.len());
+        assert_eq!(v11_5_p.len(), header_prefix + 1 + annex_b.len());
+
+        // Check cbNalSizes == 12 (3 NALs * 4 bytes) and each entry.
+        assert_eq!(&v11_5_kf[14..18], &12u32.to_le_bytes());
+        assert_eq!(&v11_5_kf[18..22], &6u32.to_le_bytes());
+        assert_eq!(&v11_5_kf[22..26], &7u32.to_le_bytes());
+        assert_eq!(&v11_5_kf[26..30], &8u32.to_le_bytes());
+        // Check frameAttributes byte for V11.3/V11.5.
+        assert_eq!(v11_5_kf[30], 0x01);
+        assert_eq!(v11_5_p[30], 0x00);
+        assert_eq!(&v11_5_kf[31..], annex_b.as_slice());
+        assert_eq!(&v11_2[30..], annex_b.as_slice());
+
+        // Reject invalid non-Annex-B payloads.
+        assert!(encode_hevc_bitmap_stream(&regions, &[1, 2, 3, 4], true, true).is_none());
+        assert!(encode_hevc_bitmap_stream(&regions, &[], true, true).is_none());
+    }
+
+    #[test]
+    fn encodes_hevc_frames_when_vaapi_hevc_is_available_and_parses_codec_pref() {
+        assert_eq!(
+            VideoCodecPreference::parse("auto"),
+            VideoCodecPreference::Auto
+        );
+        assert_eq!(
+            VideoCodecPreference::parse("HEVC"),
+            VideoCodecPreference::Hevc
+        );
+        assert_eq!(
+            VideoCodecPreference::parse("h265"),
+            VideoCodecPreference::Hevc
+        );
+        assert_eq!(
+            VideoCodecPreference::parse("avc444"),
+            VideoCodecPreference::Avc444
+        );
+        assert_eq!(
+            VideoCodecPreference::parse("avc420"),
+            VideoCodecPreference::Avc420
+        );
+
+        let width = 128u16;
+        let height = 104u16;
+        let stride = usize::from(width) * 4;
+        let mut frame = vec![0u8; stride * usize::from(height)];
+        for (idx, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = u8::try_from(idx % 251).unwrap_or(0);
+            px[1] = 120;
+            px[2] = 60;
+            px[3] = 255;
+        }
+        let raw = RawVideoFrame {
+            src_width: width,
+            src_height: height,
+            dst_width: width,
+            dst_height: height,
+            pixel_format: PixelFormat::BgrX32,
+            bytes: &frame,
+            stride,
+        };
+
+        let mut submitter = EgfxH264Submitter::new_with_options(
+            SharedEgfxState::new(),
+            75,
+            true,
+            true,
+            true,
+            VideoCodecPreference::Auto,
+        );
+        let payload = submitter
+            .encode_frame_video(&raw, width, height, true, ActiveCodecMode::Hevc420, 24)
+            .expect("HEVC or fallback encode should succeed")
+            .expect("keyframe should emit bitstream");
+        if matches!(submitter.encoder, Some(H264EncoderBackend::VaapiHevc(_))) {
+            assert!(
+                matches!(
+                    payload,
+                    EncodedEgfxPayload::Hevc420 {
+                        is_keyframe: true,
+                        ..
+                    }
+                ),
+                "VA-API HEVC backend must emit Hevc420 keyframe payload"
+            );
+            // Duplicate frame skips cleanly.
+            assert!(
+                submitter
+                    .encode_frame_video(&raw, width, height, false, ActiveCodecMode::Hevc420, 24)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }

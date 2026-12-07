@@ -48,7 +48,8 @@ Boolean flags accept `1`, `true`, or `yes` (case-insensitive) unless noted other
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `FERRDP_VAAPI_DEVICE` | auto (`/dev/dri/renderD128`..`135`) | Pin a specific DRM render node for VA-API hardware H.264 |
+| `FERRDP_VIDEO_CODEC` | `auto` | Video codec preference: `auto` (HEVC 4:2:0 when client and VA-API support it, else AVC444, else AVC420), `hevc`, `avc444`, or `avc420` |
+| `FERRDP_VAAPI_DEVICE` | auto (`/dev/dri/renderD128`..`135`) | Pin a specific DRM render node for VA-API hardware HEVC/H.264 |
 | `FERRDP_DISABLE_VAAPI` | `0` | Skip VA-API and use `OpenH264` software encoding (`AVC420`) |
 | `FERRDP_DISABLE_AVC444` | `0` | Force 4:2:0 (`AVC420`) instead of 4:4:4 (`AVC444`) chroma |
 | `FERRDP_DISABLE_H264` | `0` | Disable H.264 EGFX completely (same as `--no-h264`; `KRDP_DISABLE_H264` also honored) |
