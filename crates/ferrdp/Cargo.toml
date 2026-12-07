@@ -14,6 +14,7 @@ clap.workspace = true
 fdk-aac-dyn.workspace = true
 futures-util.workspace = true
 ironrdp-cliprdr.workspace = true
+ironrdp-core.workspace = true
 ironrdp-displaycontrol.workspace = true
 ironrdp-dvc.workspace = true
 ironrdp-egfx.workspace = true

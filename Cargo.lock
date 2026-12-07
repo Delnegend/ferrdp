@@ -1040,6 +1040,7 @@ dependencies = [
  "fdk-aac-dyn",
  "futures-util",
  "ironrdp-cliprdr",
+ "ironrdp-core",
  "ironrdp-displaycontrol",
  "ironrdp-dvc",
  "ironrdp-egfx",

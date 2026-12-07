@@ -42,12 +42,40 @@ pub enum InputAction {
         /// `true` for press, `false` for release.
         pressed: bool,
     },
-    /// Discrete scroll wheel movement (`120` units per notch).
+    /// High-resolution wheel scroll movement (`120` units per wheel notch; sub-notch deltas preserved).
     Scroll {
-        /// Horizontal scroll delta.
+        /// Horizontal scroll delta (positive scrolls right).
         dx: i32,
         /// Vertical scroll delta (EIS convention: negative scrolls up).
         dy: i32,
+    },
+    /// Multi-touch finger contact down in client desktop coordinates (`MS-RDPEI`).
+    TouchDown {
+        /// Unique touch contact identifier.
+        id: u32,
+        /// Horizontal client pixel coordinate.
+        x: u16,
+        /// Vertical client pixel coordinate.
+        y: u16,
+    },
+    /// Multi-touch finger movement in client desktop coordinates (`MS-RDPEI`).
+    TouchMotion {
+        /// Unique touch contact identifier.
+        id: u32,
+        /// Horizontal client pixel coordinate.
+        x: u16,
+        /// Vertical client pixel coordinate.
+        y: u16,
+    },
+    /// Multi-touch finger lift (`MS-RDPEI`).
+    TouchUp {
+        /// Unique touch contact identifier.
+        id: u32,
+    },
+    /// Multi-touch finger cancellation (`MS-RDPEI`).
+    TouchCancel {
+        /// Unique touch contact identifier.
+        id: u32,
     },
     /// Keyboard key press or release.
     Key {
@@ -187,18 +215,23 @@ impl RdpServerInputHandler for RdpInputBridge {
                 pressed: false,
             }),
             MouseEvent::VerticalScroll { value } => {
-                // Both RDP (PTR_FLAGS_WHEEL) and EIS scroll_discrete use 120 units per notch;
-                // RDP positive = scroll up, EIS negative Y = scroll up.
-                self.emit(InputAction::Scroll {
-                    dx: 0,
-                    dy: i32::from(value).saturating_neg(),
-                });
+                if value != 0 {
+                    // Both RDP (PTR_FLAGS_WHEEL) and EIS scroll_discrete use 120 units per notch
+                    // and support fractional sub-notch deltas (e.g. 15, 30, 60);
+                    // RDP positive = scroll up, EIS negative Y = scroll up.
+                    self.emit(InputAction::Scroll {
+                        dx: 0,
+                        dy: i32::from(value).saturating_neg(),
+                    });
+                }
             }
             MouseEvent::Scroll { x, y } => {
-                self.emit(InputAction::Scroll {
-                    dx: x,
-                    dy: y.saturating_neg(),
-                });
+                if x != 0 || y != 0 {
+                    self.emit(InputAction::Scroll {
+                        dx: x,
+                        dy: y.saturating_neg(),
+                    });
+                }
             }
         }
     }
@@ -306,5 +339,30 @@ mod tests {
         // '😀' = U+1F600 = D83D DE00
         assert_eq!(decode_utf16_unit(&mut high, 0xD83D), None);
         assert_eq!(decode_utf16_unit(&mut high, 0xDE00), Some("😀".to_string()));
+    }
+
+    #[test]
+    fn preserves_sub_notch_vertical_and_horizontal_scroll_and_skips_zero() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let shared: SharedInputSender = Arc::new(RwLock::new(Some(tx)));
+        let mut bridge = RdpInputBridge::new(shared);
+
+        // Zero-delta scroll must be dropped as a no-op.
+        bridge.mouse(MouseEvent::VerticalScroll { value: 0 });
+        bridge.mouse(MouseEvent::Scroll { x: 0, y: 0 });
+        // Sub-notch vertical scroll (+30 = 1/4 notch up -> EIS dy = -30).
+        bridge.mouse(MouseEvent::VerticalScroll { value: 30 });
+        // Diagonal high-res touchpad scroll (x=+45 right, y=-60 down -> EIS dx=+45, dy=+60).
+        bridge.mouse(MouseEvent::Scroll { x: 45, y: -60 });
+
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            InputAction::Scroll { dx: 0, dy: -30 }
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            InputAction::Scroll { dx: 45, dy: 60 }
+        );
+        assert!(rx.try_recv().is_err());
     }
 }

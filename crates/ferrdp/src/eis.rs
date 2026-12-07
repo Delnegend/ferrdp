@@ -34,11 +34,13 @@ pub struct PointerMappingState {
     pub mapping_id: Option<String>,
 }
 
-/// Active EIS devices bound for pointer, keyboard, and text emulation.
+/// Active EIS devices bound for pointer, touchscreen, keyboard, and text emulation.
 #[derive(Default)]
 struct EisDevices {
     /// Devices supporting absolute/relative pointer, buttons, or scroll.
     pointer: Vec<Device>,
+    /// Devices supporting multi-touch screen input (`MS-RDPEI`).
+    touch: Vec<Device>,
     /// Primary keyboard emulation device.
     keyboard: Option<Device>,
     /// Primary UTF-8 text injection device.
@@ -59,6 +61,7 @@ fn handle_ei_event(
                 | DeviceCapability::Pointer
                 | DeviceCapability::Button
                 | DeviceCapability::Scroll
+                | DeviceCapability::Touch
                 | DeviceCapability::Keyboard
                 | DeviceCapability::Text;
             info!(seat = ?evt.seat.name(), "EIS seat added; binding input capabilities");
@@ -72,6 +75,7 @@ fn handle_ei_event(
                 pointer_abs = dev.has_capability(DeviceCapability::PointerAbsolute),
                 button = dev.has_capability(DeviceCapability::Button),
                 scroll = dev.has_capability(DeviceCapability::Scroll),
+                touch = dev.has_capability(DeviceCapability::Touch),
                 keyboard = dev.has_capability(DeviceCapability::Keyboard),
                 text = dev.has_capability(DeviceCapability::Text),
                 regions = dev.regions().len(),
@@ -83,6 +87,9 @@ fn handle_ei_event(
                 || dev.has_capability(DeviceCapability::Scroll)
             {
                 devices.pointer.push(dev.clone());
+            }
+            if dev.has_capability(DeviceCapability::Touch) {
+                devices.touch.push(dev.clone());
             }
             if devices.keyboard.is_none() && dev.has_capability(DeviceCapability::Keyboard) {
                 devices.keyboard = Some(dev.clone());
@@ -105,6 +112,7 @@ fn handle_ei_event(
         EiEvent::DeviceRemoved(evt) => {
             info!(name = ?evt.device.name(), "EIS device removed");
             devices.pointer.retain(|d| d != &evt.device);
+            devices.touch.retain(|d| d != &evt.device);
             if devices.keyboard.as_ref() == Some(&evt.device) {
                 devices.keyboard = None;
             }
@@ -177,9 +185,7 @@ pub async fn run_eis_client(
                     action,
                     serial,
                     ts,
-                    &devices.pointer,
-                    devices.keyboard.as_ref(),
-                    devices.text.as_ref(),
+                    &devices,
                     &mapping,
                 );
                 let _ = connection.flush();
@@ -190,23 +196,80 @@ pub async fn run_eis_client(
     Ok(())
 }
 
+/// Dispatches a multi-touch [`InputAction`] onto the EIS touchscreen device.
+fn dispatch_touch_action(
+    action: &InputAction,
+    serial: u32,
+    ts: u64,
+    touch_devices: &[Device],
+    mapping: &Arc<RwLock<PointerMappingState>>,
+) {
+    match *action {
+        InputAction::TouchDown { id, x, y } => {
+            let state = mapping
+                .read()
+                .map_or_else(|_| PointerMappingState::default(), |s| s.clone());
+            if let Some((dev, tx, ty)) =
+                resolve_device_coords(touch_devices, DeviceCapability::Touch, x, y, &state)
+                && let Some(touch) = dev.interface::<ei::Touchscreen>()
+            {
+                touch.down(id, tx, ty);
+                dev.device().frame(serial, ts);
+            }
+        }
+        InputAction::TouchMotion { id, x, y } => {
+            let state = mapping
+                .read()
+                .map_or_else(|_| PointerMappingState::default(), |s| s.clone());
+            if let Some((dev, tx, ty)) =
+                resolve_device_coords(touch_devices, DeviceCapability::Touch, x, y, &state)
+                && let Some(touch) = dev.interface::<ei::Touchscreen>()
+            {
+                touch.motion(id, tx, ty);
+                dev.device().frame(serial, ts);
+            }
+        }
+        InputAction::TouchUp { id } => {
+            if let Some(dev) = touch_devices.first()
+                && let Some(touch) = dev.interface::<ei::Touchscreen>()
+            {
+                touch.up(id);
+                dev.device().frame(serial, ts);
+            }
+        }
+        InputAction::TouchCancel { id } => {
+            if let Some(dev) = touch_devices.first()
+                && let Some(touch) = dev.interface::<ei::Touchscreen>()
+            {
+                touch.cancel(id);
+                dev.device().frame(serial, ts);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Converts a high-level [`InputAction`] into concrete `reis` device protocol calls.
 fn dispatch_action(
     action: InputAction,
     serial: u32,
     ts: u64,
-    pointer_devices: &[Device],
-    keyboard_device: Option<&Device>,
-    text_device: Option<&Device>,
+    devices: &EisDevices,
     mapping: &Arc<RwLock<PointerMappingState>>,
 ) {
+    let pointer_devices = &devices.pointer;
     match action {
         InputAction::MouseMove { x, y } => {
             let state = mapping
                 .read()
                 .map_or_else(|_| PointerMappingState::default(), |s| s.clone());
-            if let Some((dev, dx, dy)) = resolve_absolute_pointer(pointer_devices, x, y, &state)
-                && let Some(ptr_abs) = dev.interface::<ei::PointerAbsolute>()
+            if let Some((dev, dx, dy)) = resolve_device_coords(
+                pointer_devices,
+                DeviceCapability::PointerAbsolute,
+                x,
+                y,
+                &state,
+            ) && let Some(ptr_abs) = dev.interface::<ei::PointerAbsolute>()
             {
                 ptr_abs.motion_absolute(dx, dy);
                 dev.device().frame(serial, ts);
@@ -247,11 +310,17 @@ fn dispatch_action(
                 dev.device().frame(serial, ts);
             }
         }
+        touch @ (InputAction::TouchDown { .. }
+        | InputAction::TouchMotion { .. }
+        | InputAction::TouchUp { .. }
+        | InputAction::TouchCancel { .. }) => {
+            dispatch_touch_action(&touch, serial, ts, &devices.touch, mapping);
+        }
         InputAction::Key {
             evdev_keycode,
             pressed,
         } => {
-            if let Some(dev) = keyboard_device
+            if let Some(dev) = devices.keyboard.as_ref()
                 && let Some(kbd) = dev.interface::<ei::Keyboard>()
             {
                 let state = if pressed {
@@ -264,7 +333,7 @@ fn dispatch_action(
             }
         }
         InputAction::UnicodeText(text) => {
-            if let Some(dev) = text_device
+            if let Some(dev) = devices.text.as_ref()
                 && let Some(text_iface) = dev.interface::<ei::Text>()
             {
                 text_iface.utf8(&text);
@@ -306,9 +375,10 @@ fn map_rdp_to_region(
     (nx * coord_to_f32(region_w), ny * coord_to_f32(region_h))
 }
 
-/// Resolves the target EIS absolute pointer device and mapped region coordinates.
-fn resolve_absolute_pointer<'a>(
+/// Resolves the target EIS device (absolute pointer or touchscreen) and mapped region coordinates.
+fn resolve_device_coords<'a>(
     devices: &'a [Device],
+    capability: DeviceCapability,
     x: u16,
     y: u16,
     state: &PointerMappingState,
@@ -336,7 +406,7 @@ fn resolve_absolute_pointer<'a>(
 
     devices
         .iter()
-        .find(|d| d.has_capability(DeviceCapability::PointerAbsolute))
+        .find(|d| d.has_capability(capability))
         .map(|dev| {
             if let Some(region) = dev.regions().first()
                 && state.stream_width > 0

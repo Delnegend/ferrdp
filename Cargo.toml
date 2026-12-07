@@ -19,6 +19,7 @@ clap = { version = "4", features = ["derive"] }
 fdk-aac-dyn = { path = "crates/fdk-aac-dyn" }
 futures-util = "0.3"
 ironrdp-cliprdr = "0.7"
+ironrdp-core = "0.2"
 ironrdp-displaycontrol = "0.8"
 ironrdp-dvc = "0.8"
 ironrdp-egfx = "0.3"

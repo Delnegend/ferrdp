@@ -20,6 +20,7 @@ use crate::config::ResolvedConfig;
 use crate::display::{PortalDisplayHandler, SessionResetHandle};
 use crate::egfx::{FerrdpGfxFactory, SharedEgfxState};
 use crate::input::{RdpInputBridge, SharedInputSender};
+use crate::rdpei::RdpeiDvcFactory;
 use crate::tls::load_or_generate_tls;
 
 /// Maximum number of queued TCP connections on the listening socket.
@@ -261,7 +262,7 @@ async fn handle_connection(
     {
         prev.cancel_pending_portal();
     }
-    let input_handler = RdpInputBridge::new(input_sender);
+    let input_handler = RdpInputBridge::new(Arc::clone(&input_sender));
 
     let tls_acceptor = match ctx.tls_identity.make_acceptor() {
         Ok(acceptor) => acceptor,
@@ -292,6 +293,7 @@ async fn handle_connection(
     builder = builder
         .with_honor_client_desktop_size(true)
         .with_cliprdr_factory(Some(Box::new(FerrdpCliprdrFactory::new())))
+        .with_dvc_factory(Box::new(RdpeiDvcFactory::new(input_sender)))
         .with_display_suppressed_handle(suppressed);
 
     if let Some(shared_egfx) = egfx_state {

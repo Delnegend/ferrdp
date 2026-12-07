@@ -31,6 +31,8 @@ mod eis;
 mod input;
 /// XDG Desktop Portal `RemoteDesktop` and `ScreenCast` session lifecycle.
 mod portal;
+/// `MS-RDPEI` multi-touch Dynamic Virtual Channel server.
+mod rdpei;
 /// TCP listener, per-connection `RdpServer` isolation, and shutdown coordination.
 mod server;
 /// TLS certificate loading and automatic self-signed pair generation.
