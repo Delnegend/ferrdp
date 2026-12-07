@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -66,19 +67,34 @@ pub struct SharedEgfxState {
     acked_frames: Arc<AtomicU64>,
 }
 
+/// Tracked EGFX surface mapped to one monitor output slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SurfaceEntry {
+    /// Server-assigned EGFX surface ID.
+    surface_id: u16,
+    /// Encoded dimensions `(width, height)` of the surface.
+    size: (u16, u16),
+    /// Output mapping origin `(x, y)` inside the virtual desktop.
+    origin: (u32, u32),
+}
+
 /// Mutable state synchronized inside [`SharedEgfxState`].
 struct EgfxSlot {
     /// Shared `ironrdp-egfx` server handle attached to the active DVC channel.
     server: Option<GfxServerHandle>,
     /// Server event channel used to push encoded DVC PDUs into `ironrdp-server`.
     sender: Option<mpsc::UnboundedSender<ServerEvent>>,
-    /// Optional lock-free wakeup callback into the `PipeWire` capture thread.
-    wake: Option<WakeCallback>,
-    /// Active EGFX surface identifier mapped to the primary monitor.
-    surface_id: Option<u16>,
-    /// Encoded dimensions `(width, height)` of the currently mapped EGFX surface.
-    surface_size: (u16, u16),
-    /// Normalized monitor layout reported by the client via `MS-RDPEDISP`.
+    /// Lock-free wakeup callbacks registered per monitor capture slot.
+    wake_callbacks: BTreeMap<usize, WakeCallback>,
+    /// Active EGFX surfaces keyed by monitor slot index (`0` for primary).
+    surfaces: BTreeMap<usize, SurfaceEntry>,
+    /// Whether `ResetGraphics` has been sent for the current channel/layout.
+    graphics_initialized: bool,
+    /// Explicit multi-monitor virtual desktop bounding box, if active.
+    virtual_desktop_size: Option<(u16, u16)>,
+    /// Virtual desktop dimensions last advertised via `ResetGraphics`.
+    active_desktop_size: (u16, u16),
+    /// Normalized monitor layout reported by the client or multi-monitor portal.
     monitors: Vec<Monitor>,
     /// Set when `monitors` changed so the next submission re-emits `ResetGraphics`.
     monitors_dirty: bool,
@@ -91,9 +107,11 @@ impl SharedEgfxState {
             inner: Arc::new(Mutex::new(EgfxSlot {
                 server: None,
                 sender: None,
-                wake: None,
-                surface_id: None,
-                surface_size: (0, 0),
+                wake_callbacks: BTreeMap::new(),
+                surfaces: BTreeMap::new(),
+                graphics_initialized: false,
+                virtual_desktop_size: None,
+                active_desktop_size: (0, 0),
                 monitors: Vec::new(),
                 monitors_dirty: false,
             })),
@@ -112,32 +130,52 @@ impl SharedEgfxState {
         }
     }
 
+    /// Configures a multi-monitor virtual desktop bounding box and monitor layout for `ResetGraphics`.
+    pub fn set_virtual_desktop(&self, width: u16, height: u16, monitors: Vec<Monitor>) {
+        if let Ok(mut slot) = self.inner.lock() {
+            let new_size = Some((width & !1, height & !1));
+            if slot.virtual_desktop_size != new_size || slot.monitors != monitors {
+                slot.virtual_desktop_size = new_size;
+                slot.monitors = monitors;
+                slot.monitors_dirty = true;
+            }
+        }
+    }
+
     /// Returns `true` after the client and server have negotiated EGFX capabilities.
     pub fn is_ready(&self) -> bool {
         self.egfx_ready.load(Ordering::Acquire)
     }
 
-    /// Registers a wake callback invoked whenever EGFX becomes ready or receives a frame ACK.
-    pub fn set_wake_callback(&self, wake: Option<WakeCallback>) {
+    /// Registers or clears a wake callback for `monitor_slot` invoked on ready / frame ACK.
+    pub fn set_wake_callback(&self, monitor_slot: usize, wake: Option<WakeCallback>) {
         if let Ok(mut slot) = self.inner.lock() {
-            slot.wake = wake;
+            if let Some(cb) = wake {
+                slot.wake_callbacks.insert(monitor_slot, cb);
+            } else {
+                slot.wake_callbacks.remove(&monitor_slot);
+            }
         }
     }
 
-    /// Invokes the registered wake callback after releasing the internal slot lock.
+    /// Invokes all registered wake callbacks after releasing the internal slot lock.
     fn notify(&self, event: EgfxWakeEvent) {
-        let cb = self.inner.lock().ok().and_then(|slot| slot.wake.clone());
-        if let Some(wake) = cb {
+        let callbacks: Vec<WakeCallback> = self.inner.lock().map_or_else(
+            |_| Vec::new(),
+            |slot| slot.wake_callbacks.values().cloned().collect(),
+        );
+        for wake in callbacks {
             wake(event);
         }
     }
 
-    /// Clears tracked surface dimensions so the next frame sends `ResetGraphics` + `CreateSurface`.
+    /// Clears tracked surface state so the next frame sends `ResetGraphics` + `CreateSurface`.
     fn reset_surface_state(&self) {
         self.acked_frames.store(0, Ordering::Release);
         if let Ok(mut slot) = self.inner.lock() {
-            slot.surface_id = None;
-            slot.surface_size = (0, 0);
+            slot.surfaces.clear();
+            slot.graphics_initialized = false;
+            slot.active_desktop_size = (0, 0);
         }
     }
 
@@ -154,8 +192,9 @@ impl SharedEgfxState {
         self.acked_frames.store(0, Ordering::Release);
         if let Ok(mut slot) = self.inner.lock() {
             slot.server = Some(handle);
-            slot.surface_id = None;
-            slot.surface_size = (0, 0);
+            slot.surfaces.clear();
+            slot.graphics_initialized = false;
+            slot.active_desktop_size = (0, 0);
         }
     }
 }
@@ -349,6 +388,10 @@ impl AdaptiveQpController {
 pub struct EgfxH264Submitter {
     /// Shared EGFX state linking this submitter to the active DVC server.
     shared: SharedEgfxState,
+    /// Monitor slot index owned by this submitter (`0` for primary).
+    monitor_slot: usize,
+    /// Output mapping origin `(x, y)` inside the virtual desktop.
+    output_origin: (u32, u32),
     /// Clamped video quality (`0..=100`) mapped to bitrate and quantization parameter.
     quality: u8,
     /// Dynamic quantization parameter controller driven by EGFX RTT and backpressure.
@@ -418,18 +461,32 @@ fn env_flag_enabled(name: &str) -> bool {
 }
 
 impl EgfxH264Submitter {
-    /// Creates a new H.264 submitter bound to `shared` with target `quality` (`0..=100`).
+    /// Creates a new H.264 submitter bound to `shared` for monitor slot `0` at `(0, 0)`.
     ///
     /// Probes VA-API hardware encoding automatically unless `FERRDP_DISABLE_VAAPI` is set,
     /// and enables `AVC444` when negotiated unless `FERRDP_DISABLE_AVC444` is set.
     pub fn new(shared: SharedEgfxState, quality: u8, adaptive_quality: bool) -> Self {
-        Self::new_with_options(
+        Self::new_for_monitor(shared, 0, (0, 0), quality, adaptive_quality)
+    }
+
+    /// Creates a new H.264 submitter for a specific `monitor_slot` mapped to `output_origin`.
+    pub fn new_for_monitor(
+        shared: SharedEgfxState,
+        monitor_slot: usize,
+        output_origin: (u32, u32),
+        quality: u8,
+        adaptive_quality: bool,
+    ) -> Self {
+        let mut submitter = Self::new_with_options(
             shared,
             quality,
             adaptive_quality,
             !env_flag_enabled("FERRDP_DISABLE_VAAPI"),
             !env_flag_enabled("FERRDP_DISABLE_AVC444"),
-        )
+        );
+        submitter.monitor_slot = monitor_slot;
+        submitter.output_origin = output_origin;
+        submitter
     }
 
     /// Creates a new H.264 submitter with explicit VA-API and `AVC444` toggles.
@@ -443,6 +500,8 @@ impl EgfxH264Submitter {
         let clamped_q = quality.min(100);
         Self {
             shared,
+            monitor_slot: 0,
+            output_origin: (0, 0),
             quality: clamped_q,
             adaptive_qp: AdaptiveQpController::new(quality_to_qp(clamped_q), adaptive_quality),
             vaapi_disabled: !enable_vaapi,
@@ -474,36 +533,85 @@ impl EgfxH264Submitter {
         }
     }
 
-    /// Registers or clears the lock-free wake callback on the underlying [`SharedEgfxState`].
+    /// Registers or clears the lock-free wake callback for this submitter's monitor slot.
     pub fn set_wake_callback(&self, wake: Option<WakeCallback>) {
-        self.shared.set_wake_callback(wake);
+        self.shared.set_wake_callback(self.monitor_slot, wake);
+    }
+
+    /// Ensures `ResetGraphics` and this monitor slot's mapped surface are initialized on `gfx`.
+    fn ensure_surface_mapped(
+        &self,
+        gfx: &mut GraphicsPipelineServer,
+        enc_w: u16,
+        enc_h: u16,
+    ) -> std::result::Result<(u16, bool, Vec<ironrdp_dvc::DvcMessage>), SubmitOutcome> {
+        let Ok(mut slot) = self.shared.inner.lock() else {
+            return Err(SubmitOutcome::Deferred);
+        };
+        let desired_desktop = slot.virtual_desktop_size.unwrap_or((enc_w, enc_h));
+        if !slot.graphics_initialized
+            || slot.active_desktop_size != desired_desktop
+            || slot.monitors_dirty
+        {
+            let monitors = if slot.monitors.is_empty() {
+                vec![Monitor {
+                    left: 0,
+                    top: 0,
+                    right: i32::from(desired_desktop.0).saturating_sub(1),
+                    bottom: i32::from(desired_desktop.1).saturating_sub(1),
+                    flags: MonitorFlags::PRIMARY,
+                }]
+            } else {
+                slot.monitors.clone()
+            };
+            gfx.resize_with_monitors(desired_desktop.0, desired_desktop.1, monitors);
+            slot.surfaces.clear();
+            slot.graphics_initialized = true;
+            slot.active_desktop_size = desired_desktop;
+            slot.monitors_dirty = false;
+        }
+
+        if let Some(entry) = slot.surfaces.get(&self.monitor_slot).copied()
+            && entry.size == (enc_w, enc_h)
+            && entry.origin == self.output_origin
+        {
+            return Ok((entry.surface_id, false, Vec::new()));
+        }
+
+        let Some(new_sid) = gfx.create_surface(enc_w, enc_h) else {
+            return Err(SubmitOutcome::Deferred);
+        };
+        gfx.map_surface_to_output(new_sid, self.output_origin.0, self.output_origin.1);
+        let setup_msgs = gfx.drain_output();
+        slot.surfaces.insert(
+            self.monitor_slot,
+            SurfaceEntry {
+                surface_id: new_sid,
+                size: (enc_w, enc_h),
+                origin: self.output_origin,
+            },
+        );
+        Ok((new_sid, true, setup_msgs))
     }
 
     /// Checks EGFX readiness, updates BDP pacing and adaptive QP, ensures the mapped surface
-    /// matches `(enc_w, enc_h)`, and flushes any surface-creation PDUs ahead of the H.264 frame.
+    /// matches `(enc_w, enc_h)` at `self.output_origin`, and flushes surface-creation PDUs.
     fn prepare_submission(
         &mut self,
         enc_w: u16,
         enc_h: u16,
     ) -> std::result::Result<PreparedSubmission, SubmitOutcome> {
-        let (gfx_handle, sender, mut surface_id, prev_size, configured_monitors, monitors_dirty) = {
+        let (gfx_handle, sender) = {
             let Ok(slot) = self.shared.inner.lock() else {
                 return Err(SubmitOutcome::Deferred);
             };
             let (Some(srv), Some(tx)) = (slot.server.clone(), slot.sender.clone()) else {
                 return Err(SubmitOutcome::Deferred);
             };
-            (
-                srv,
-                tx,
-                slot.surface_id,
-                slot.surface_size,
-                slot.monitors.clone(),
-                slot.monitors_dirty,
-            )
+            (srv, tx)
         };
 
-        let (channel_id, needs_keyframe, use_avc444, target_qp, setup_dvc_messages) = {
+        let (channel_id, surface_id, needs_keyframe, use_avc444, target_qp, setup_dvc_messages) = {
             let Ok(mut gfx) = gfx_handle.lock() else {
                 return Err(SubmitOutcome::Deferred);
             };
@@ -535,37 +643,8 @@ impl EgfxH264Submitter {
             }
 
             let use_avc444 = !self.avc444_disabled && gfx.supports_avc444();
-            let mut keyframe = false;
-            let mut setup_msgs = Vec::new();
-            if surface_id.is_none() || prev_size != (enc_w, enc_h) || monitors_dirty {
-                let monitors = if configured_monitors.is_empty() {
-                    vec![Monitor {
-                        left: 0,
-                        top: 0,
-                        right: i32::from(enc_w).saturating_sub(1),
-                        bottom: i32::from(enc_h).saturating_sub(1),
-                        flags: MonitorFlags::PRIMARY,
-                    }]
-                } else {
-                    configured_monitors
-                };
-                gfx.resize_with_monitors(enc_w, enc_h, monitors);
-                let Some(new_sid) = gfx.create_surface(enc_w, enc_h) else {
-                    return Err(SubmitOutcome::Deferred);
-                };
-                gfx.map_surface_to_output(new_sid, 0, 0);
-                // Flush ResetGraphics + CreateSurface + MapSurfaceToOutput ahead of the H.264 payload.
-                setup_msgs = gfx.drain_output();
-                surface_id = Some(new_sid);
-                keyframe = true;
-
-                if let Ok(mut slot) = self.shared.inner.lock() {
-                    slot.surface_id = surface_id;
-                    slot.surface_size = (enc_w, enc_h);
-                    slot.monitors_dirty = false;
-                }
-            }
-            (cid, keyframe, use_avc444, target_qp, setup_msgs)
+            let (sid, keyframe, setup_msgs) = self.ensure_surface_mapped(&mut gfx, enc_w, enc_h)?;
+            (cid, sid, keyframe, use_avc444, target_qp, setup_msgs)
         };
 
         if !setup_dvc_messages.is_empty()
@@ -577,15 +656,11 @@ impl EgfxH264Submitter {
             }));
         }
 
-        let Some(sid) = surface_id else {
-            return Err(SubmitOutcome::Deferred);
-        };
-
         Ok(PreparedSubmission {
             gfx_handle,
             sender,
             channel_id,
-            surface_id: sid,
+            surface_id,
             needs_keyframe,
             use_avc444,
             target_qp,

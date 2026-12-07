@@ -13,9 +13,9 @@ use tracing::{debug, info, warn};
 use crate::config::ResolvedConfig;
 use crate::display_layout::{DynamicDisplayController, ParsedMonitorLayout, parse_monitor_layout};
 use crate::egfx::{EgfxH264Submitter, SharedEgfxState};
-use crate::eis::{PointerMappingState, run_eis_client};
+use crate::eis::{MonitorPointerRegion, PointerMappingState, run_eis_client};
 use crate::input::SharedInputSender;
-use crate::portal::{ActivePortalSession, start_portal_session};
+use crate::portal::{ActivePortalSession, normalize_portal_streams, start_portal_session};
 use crate::video::PipeWireVideoCapture;
 
 /// Active capture + EIS session shared across display reactivations and torn down
@@ -23,8 +23,8 @@ use crate::video::PipeWireVideoCapture;
 struct LiveSession {
     /// Active XDG `RemoteDesktop` + `ScreenCast` portal session.
     portal: Option<ActivePortalSession>,
-    /// Running `PipeWire` video capture thread handle.
-    video: Option<PipeWireVideoCapture>,
+    /// Running `PipeWire` video capture thread handles (one per streamed monitor).
+    videos: Vec<PipeWireVideoCapture>,
     /// Display update sender shared with layout resize notifications.
     updates_tx: mpsc::Sender<DisplayUpdate>,
     /// Display update receiver drained by `ironrdp-server`.
@@ -47,9 +47,9 @@ impl LiveSession {
             let _ = tx.send(());
         }
         let eis_thread = self.eis_thread.take();
-        let video = self.video.take();
+        let videos = std::mem::take(&mut self.videos);
         let _ = tokio::task::spawn_blocking(move || {
-            drop(video);
+            drop(videos);
             if let Some(handle) = eis_thread {
                 let _ = handle.join();
             }
@@ -69,7 +69,7 @@ impl Drop for LiveSession {
         if let Some(tx) = self.eis_shutdown.take() {
             let _ = tx.send(());
         }
-        drop(self.video.take());
+        self.videos.clear();
         if let Some(handle) = self.eis_thread.take() {
             let _ = handle.join();
         }
@@ -218,6 +218,102 @@ impl PortalDisplayHandler {
         .await;
     }
 
+    /// Starts one or more `PipeWire` video capture streams matching the portal's selected outputs.
+    fn start_video_streams(
+        &self,
+        portal: &ActivePortalSession,
+        tx: &mpsc::Sender<DisplayUpdate>,
+    ) -> Result<Vec<PipeWireVideoCapture>> {
+        if portal.streams.len() <= 1 {
+            let pipewire_fd = portal.pipewire_fd.try_clone()?;
+            let egfx_submitter = self.egfx.as_ref().map(|state| {
+                EgfxH264Submitter::new(
+                    state.clone(),
+                    self.config.quality,
+                    self.config.adaptive_quality,
+                )
+            });
+            let video = PipeWireVideoCapture::start(
+                pipewire_fd,
+                portal.node_id,
+                tx.clone(),
+                Arc::clone(&self.target_size),
+                Arc::clone(&self.suppressed),
+                Arc::clone(&self.pointer_mapping),
+                egfx_submitter,
+            )?;
+            return Ok(vec![video]);
+        }
+
+        let (combined_size, normalized, gfx_monitors) = normalize_portal_streams(&portal.streams);
+        info!(
+            monitors = normalized.len(),
+            width = combined_size.width,
+            height = combined_size.height,
+            "Starting multi-monitor PipeWire capture and EGFX surfaces"
+        );
+        if let Some(ref egfx) = self.egfx {
+            egfx.set_virtual_desktop(combined_size.width, combined_size.height, gfx_monitors);
+        }
+        let pointer_regions: Vec<MonitorPointerRegion> = normalized
+            .iter()
+            .map(|n| MonitorPointerRegion {
+                x: n.origin_x,
+                y: n.origin_y,
+                width: u32::from(n.stream.width),
+                height: u32::from(n.stream.height),
+                mapping_id: n.stream.mapping_id.clone(),
+            })
+            .collect();
+        if let Ok(mut map) = self.pointer_mapping.write() {
+            map.stream_width = u32::from(combined_size.width);
+            map.stream_height = u32::from(combined_size.height);
+            map.monitors = pointer_regions;
+        }
+        let size_changed = self.target_size.write().is_ok_and(|mut cur| {
+            let diff = *cur != combined_size;
+            *cur = combined_size;
+            diff
+        });
+        if size_changed {
+            let _ = tx.try_send(DisplayUpdate::Resize(combined_size));
+        }
+
+        let mut captures = Vec::with_capacity(normalized.len());
+        for (slot, entry) in normalized.iter().enumerate() {
+            let pipewire_fd = portal.pipewire_fd.try_clone()?;
+            let per_monitor_size = Arc::new(RwLock::new(DesktopSize {
+                width: entry.stream.width,
+                height: entry.stream.height,
+            }));
+            let egfx_submitter = self.egfx.as_ref().map(|state| {
+                EgfxH264Submitter::new_for_monitor(
+                    state.clone(),
+                    slot,
+                    (entry.origin_x, entry.origin_y),
+                    self.config.quality,
+                    self.config.adaptive_quality,
+                )
+            });
+            let origin_u16 = (
+                u16::try_from(entry.origin_x).unwrap_or(0),
+                u16::try_from(entry.origin_y).unwrap_or(0),
+            );
+            let video = PipeWireVideoCapture::start_on_output(
+                pipewire_fd,
+                entry.stream.node_id,
+                origin_u16,
+                tx.clone(),
+                per_monitor_size,
+                Arc::clone(&self.suppressed),
+                Arc::clone(&self.pointer_mapping),
+                egfx_submitter,
+            )?;
+            captures.push(video);
+        }
+        Ok(captures)
+    }
+
     /// Starts the portal, EIS, and `PipeWire` capture session once per connection and returns its update receiver.
     async fn ensure_session_rx(&self) -> Result<Arc<Mutex<mpsc::Receiver<DisplayUpdate>>>> {
         if let Ok(guard) = self.live_session.lock()
@@ -278,29 +374,13 @@ impl PortalDisplayHandler {
             (Some(stop_tx), handle)
         });
 
-        let (tx, rx) = mpsc::channel(8);
-        let pipewire_fd = portal.pipewire_fd.try_clone()?;
-        let egfx_submitter = self.egfx.as_ref().map(|state| {
-            EgfxH264Submitter::new(
-                state.clone(),
-                self.config.quality,
-                self.config.adaptive_quality,
-            )
-        });
-        let video = PipeWireVideoCapture::start(
-            pipewire_fd,
-            portal.node_id,
-            tx.clone(),
-            Arc::clone(&self.target_size),
-            Arc::clone(&self.suppressed),
-            Arc::clone(&self.pointer_mapping),
-            egfx_submitter,
-        )?;
+        let (tx, rx) = mpsc::channel(16);
+        let videos = self.start_video_streams(&portal, &tx)?;
 
         let updates_rx = Arc::new(Mutex::new(rx));
         let session = LiveSession {
             portal: Some(portal),
-            video: Some(video),
+            videos,
             updates_tx: tx,
             updates_rx: Arc::clone(&updates_rx),
             input_sender: Arc::clone(&self.input_sender),

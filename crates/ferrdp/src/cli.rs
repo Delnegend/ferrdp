@@ -125,6 +125,10 @@ pub struct CliArgs {
     #[arg(long = "monitor")]
     pub monitor: Option<i32>,
 
+    /// Capture and stream all monitors selected in the XDG `ScreenCast` portal as a multi-monitor desktop.
+    #[arg(long = "multi-monitor")]
+    pub multi_monitor: bool,
+
     /// Creates a new virtual output to connect to (`WIDTHxHEIGHT@SCALE`, e.g. `1920x1080@1`).
     #[arg(long = "virtual-monitor")]
     pub virtual_monitor: Option<String>,

@@ -72,6 +72,7 @@ async fn main() -> ExitCode {
         println!("mic={}", resolved.mic_enabled);
         println!("h264_egfx={}", resolved.h264_enabled);
         println!("dynamic_display={}", resolved.dynamic_display);
+        println!("multi_monitor={}", resolved.multi_monitor);
         println!("pam_auth={}", resolved.system_user_enabled);
         println!("auth_configured={}", resolved.has_any_auth_source());
         return ExitCode::SUCCESS;

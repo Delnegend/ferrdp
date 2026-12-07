@@ -50,10 +50,34 @@ pub struct PipeWireVideoCapture {
 }
 
 impl PipeWireVideoCapture {
-    /// Spawns the dedicated `PipeWire` screencast capture thread and waits for startup readiness.
+    /// Spawns a dedicated `PipeWire` screencast capture thread at origin `(0, 0)`.
     pub fn start(
         pipewire_fd: OwnedFd,
         node_id: u32,
+        updates_tx: mpsc::Sender<DisplayUpdate>,
+        target_size: Arc<RwLock<DesktopSize>>,
+        suppressed: Arc<AtomicBool>,
+        pointer_mapping: Arc<RwLock<PointerMappingState>>,
+        egfx: Option<EgfxH264Submitter>,
+    ) -> Result<Self> {
+        Self::start_on_output(
+            pipewire_fd,
+            node_id,
+            (0, 0),
+            updates_tx,
+            target_size,
+            suppressed,
+            pointer_mapping,
+            egfx,
+        )
+    }
+
+    /// Spawns a dedicated `PipeWire` screencast capture thread mapped at virtual desktop `origin`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_on_output(
+        pipewire_fd: OwnedFd,
+        node_id: u32,
+        origin: (u16, u16),
         updates_tx: mpsc::Sender<DisplayUpdate>,
         target_size: Arc<RwLock<DesktopSize>>,
         suppressed: Arc<AtomicBool>,
@@ -91,11 +115,12 @@ impl PipeWireVideoCapture {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
         let thread = thread::Builder::new()
-            .name("ferrdp_video_pw".to_string())
+            .name(format!("ferrdp_vid_{node_id}"))
             .spawn(move || {
                 run_video_capture_loop(
                     pipewire_fd,
                     node_id,
+                    origin,
                     updates_tx,
                     target_size,
                     &suppressed,
@@ -218,11 +243,14 @@ struct VideoListenerState {
     pixel_format: PixelFormat,
     /// Reusable buffer holding letterboxed frames when source and target sizes differ.
     scaled_buf: Vec<u8>,
+    /// Output origin `(x, y)` inside the virtual desktop for multi-monitor bitmap placement.
+    origin: (u16, u16),
 }
 
 /// Enqueues a full-frame `DisplayUpdate::Bitmap` for legacy/non-H.264 fallback clients.
 fn send_bitmap_update(
     updates_tx: &mpsc::Sender<DisplayUpdate>,
+    origin: (u16, u16),
     width: u16,
     height: u16,
     pixel_format: PixelFormat,
@@ -237,8 +265,8 @@ fn send_bitmap_update(
         return;
     };
     let update = DisplayUpdate::Bitmap(BitmapUpdate {
-        x: 0,
-        y: 0,
+        x: origin.0,
+        y: origin.1,
         width: w,
         height: h,
         format: pixel_format,
@@ -472,6 +500,7 @@ fn update_pointer_viewport(
 /// Sends a legacy bitmap update, letterboxing into `scaled_buf` only when source and target sizes differ.
 fn emit_bitmap_fallback(
     updates_tx: &mpsc::Sender<DisplayUpdate>,
+    origin: (u16, u16),
     raw: &RawVideoFrame<'_>,
     scaled_buf: &mut Vec<u8>,
 ) {
@@ -495,6 +524,7 @@ fn emit_bitmap_fallback(
         };
     send_bitmap_update(
         updates_tx,
+        origin,
         raw.dst_width,
         raw.dst_height,
         raw.pixel_format,
@@ -590,7 +620,7 @@ fn handle_process_buffer(stream: &pw::stream::Stream, state: &mut VideoListenerS
         }
         drop(shared);
 
-        emit_bitmap_fallback(&state.updates_tx, &raw, &mut state.scaled_buf);
+        emit_bitmap_fallback(&state.updates_tx, state.origin, &raw, &mut state.scaled_buf);
     });
 }
 
@@ -601,6 +631,7 @@ fn handle_egfx_wake(
     suppressed: &AtomicBool,
     shared: &RefCell<SharedCaptureState>,
     updates_tx: &mpsc::Sender<DisplayUpdate>,
+    origin: (u16, u16),
     started_at: Instant,
 ) {
     let mut buf = [0u8; 64];
@@ -659,7 +690,7 @@ fn handle_egfx_wake(
                     stride: frame.stride,
                 };
                 let mut scaled_buf = Vec::new();
-                emit_bitmap_fallback(updates_tx, &raw, &mut scaled_buf);
+                emit_bitmap_fallback(updates_tx, origin, &raw, &mut scaled_buf);
             }
         }
     }
@@ -697,6 +728,7 @@ fn video_stream_props() -> pw::properties::PropertiesBox {
 fn run_video_capture_loop(
     pipewire_fd: OwnedFd,
     node_id: u32,
+    origin: (u16, u16),
     updates_tx: mpsc::Sender<DisplayUpdate>,
     target_size: Arc<RwLock<DesktopSize>>,
     suppressed: &Arc<AtomicBool>,
@@ -757,6 +789,7 @@ fn run_video_capture_loop(
         height: 0,
         pixel_format: PixelFormat::BgrX32,
         scaled_buf: Vec::new(),
+        origin,
     };
 
     let _listener = match stream
@@ -802,6 +835,7 @@ fn run_video_capture_loop(
                 &wake_suppressed,
                 &wake_shared,
                 &wake_updates_tx,
+                origin,
                 started_at,
             );
         });

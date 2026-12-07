@@ -36,6 +36,8 @@ pub struct ServerRcConfig {
     pub exclusive_mode: bool,
     /// When `true`, dynamically adjust KDE Wayland output mode/HiDPI scale to match the client.
     pub dynamic_display: bool,
+    /// When `true`, allow capturing and streaming multiple monitors simultaneously.
+    pub multi_monitor: bool,
 }
 
 impl Default for ServerRcConfig {
@@ -52,6 +54,7 @@ impl Default for ServerRcConfig {
             autostart: false,
             exclusive_mode: false,
             dynamic_display: false,
+            multi_monitor: false,
         }
     }
 }
@@ -94,6 +97,8 @@ pub struct ResolvedConfig {
     pub h264_enabled: bool,
     /// Whether live KDE Wayland display mode/HiDPI scale syncing is enabled.
     pub dynamic_display: bool,
+    /// Whether multi-monitor `ScreenCast` + multi-surface EGFX streaming is enabled.
+    pub multi_monitor: bool,
 }
 
 impl ResolvedConfig {
@@ -154,6 +159,12 @@ impl ResolvedConfig {
                 OperationMode::RemoteAccess | OperationMode::AdditionalDisplay
             );
 
+        let multi_monitor_env =
+            env::var("FERRDP_MULTI_MONITOR").is_ok_and(|v| !v.is_empty() && v != "0");
+        let multi_monitor = (cli.multi_monitor || rc.multi_monitor || multi_monitor_env)
+            && monitor_index.is_none()
+            && virtual_monitor.is_none();
+
         Ok(Self {
             address: cli.address.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
             port: cli.port.unwrap_or(rc.listen_port),
@@ -172,6 +183,7 @@ impl ResolvedConfig {
             mic_enabled: !cli.no_audio && !cli.no_mic,
             h264_enabled: !cli.no_h264 && !h264_disabled_env,
             dynamic_display,
+            multi_monitor,
         })
     }
 
@@ -297,6 +309,9 @@ pub fn parse_server_rc(content: &str) -> ServerRcConfig {
     }
     if let Some(v) = general.get("DynamicDisplay").and_then(|s| parse_bool(s)) {
         cfg.dynamic_display = v;
+    }
+    if let Some(v) = general.get("MultiMonitor").and_then(|s| parse_bool(s)) {
+        cfg.multi_monitor = v;
     }
     cfg
 }

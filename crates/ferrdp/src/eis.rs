@@ -15,6 +15,21 @@ use tracing::{debug, info, warn};
 
 use crate::input::InputAction;
 
+/// One monitor's rectangle inside the virtual RDP desktop for multi-monitor pointer/touch routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorPointerRegion {
+    /// Left X origin of this monitor inside the RDP virtual desktop.
+    pub x: u32,
+    /// Top Y origin of this monitor inside the RDP virtual desktop.
+    pub y: u32,
+    /// Width of this monitor in RDP desktop pixels.
+    pub width: u32,
+    /// Height of this monitor in RDP desktop pixels.
+    pub height: u32,
+    /// Optional compositor EIS `mapping_id` identifying this monitor's EIS region.
+    pub mapping_id: Option<String>,
+}
+
 /// Shared stream metadata used to map RDP desktop coordinates into the EIS pointer region.
 #[derive(Debug, Clone, Default)]
 pub struct PointerMappingState {
@@ -32,6 +47,8 @@ pub struct PointerMappingState {
     pub viewport_height: u32,
     /// Optional compositor region mapping ID reported by the `ScreenCast` portal.
     pub mapping_id: Option<String>,
+    /// Per-monitor rectangles when streaming multiple monitors simultaneously.
+    pub monitors: Vec<MonitorPointerRegion>,
 }
 
 /// Active EIS devices bound for pointer, touchscreen, keyboard, and text emulation.
@@ -375,6 +392,43 @@ fn map_rdp_to_region(
     (nx * coord_to_f32(region_w), ny * coord_to_f32(region_h))
 }
 
+/// Selects the monitor region matching `(x, y)` in a multi-monitor virtual desktop and returns
+/// `(mapping_id, normalized_x, normalized_y)` in `[0.0, 1.0]`.
+fn map_rdp_multi_monitor(
+    x: u16,
+    y: u16,
+    monitors: &[MonitorPointerRegion],
+) -> Option<(Option<&str>, f32, f32)> {
+    let px = u32::from(x);
+    let py = u32::from(y);
+    let chosen = monitors
+        .iter()
+        .find(|m| {
+            m.width > 0
+                && m.height > 0
+                && px >= m.x
+                && px < m.x.saturating_add(m.width)
+                && py >= m.y
+                && py < m.y.saturating_add(m.height)
+        })
+        .or_else(|| {
+            monitors
+                .iter()
+                .filter(|m| m.width > 0 && m.height > 0)
+                .min_by_key(|m| {
+                    let cx = px.clamp(m.x, m.x.saturating_add(m.width).saturating_sub(1));
+                    let cy = py.clamp(m.y, m.y.saturating_add(m.height).saturating_sub(1));
+                    let dx = u64::from(px.abs_diff(cx));
+                    let dy = u64::from(py.abs_diff(cy));
+                    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+                })
+        })?;
+    let nx = ((f32::from(x) - coord_to_f32(chosen.x)) / coord_to_f32(chosen.width)).clamp(0.0, 1.0);
+    let ny =
+        ((f32::from(y) - coord_to_f32(chosen.y)) / coord_to_f32(chosen.height)).clamp(0.0, 1.0);
+    Some((chosen.mapping_id.as_deref(), nx, ny))
+}
+
 /// Resolves the target EIS device (absolute pointer or touchscreen) and mapped region coordinates.
 fn resolve_device_coords<'a>(
     devices: &'a [Device],
@@ -383,6 +437,26 @@ fn resolve_device_coords<'a>(
     y: u16,
     state: &PointerMappingState,
 ) -> Option<(&'a Device, f32, f32)> {
+    if state.monitors.len() > 1
+        && let Some((target_mapping_id, nx, ny)) = map_rdp_multi_monitor(x, y, &state.monitors)
+        && let Some(mapping_id) = target_mapping_id
+        && !mapping_id.is_empty()
+    {
+        for dev in devices {
+            if let Some(region) = dev
+                .regions()
+                .iter()
+                .find(|r| r.mapping_id.as_deref() == Some(mapping_id))
+            {
+                return Some((
+                    dev,
+                    nx.mul_add(coord_to_f32(region.width), coord_to_f32(region.x)),
+                    ny.mul_add(coord_to_f32(region.height), coord_to_f32(region.y)),
+                ));
+            }
+        }
+    }
+
     if let Some(mapping_id) = state.mapping_id.as_deref()
         && !mapping_id.is_empty()
         && state.stream_width > 0
@@ -446,6 +520,7 @@ mod tests {
             viewport_width: 1728,
             viewport_height: 1080,
             mapping_id: None,
+            monitors: Vec::new(),
         };
         // Left black bar clamps to 0.
         assert_eq!(map_rdp_to_region(50, 540, &state, 1920, 1200), (0.0, 600.0));
@@ -458,6 +533,36 @@ mod tests {
         assert_eq!(
             map_rdp_to_region(1824, 1080, &state, 1920, 1200),
             (1920.0, 1200.0)
+        );
+    }
+
+    #[test]
+    fn routes_multi_monitor_pointer_coordinates_to_correct_region() {
+        let monitors = vec![
+            MonitorPointerRegion {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                mapping_id: Some("left".to_string()),
+            },
+            MonitorPointerRegion {
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                mapping_id: Some("right".to_string()),
+            },
+        ];
+        // Center of left monitor
+        assert_eq!(
+            map_rdp_multi_monitor(960, 540, &monitors),
+            Some((Some("left"), 0.5, 0.5))
+        );
+        // Center of right monitor (1920 + 1280 = 3200, 720)
+        assert_eq!(
+            map_rdp_multi_monitor(3200, 720, &monitors),
+            Some((Some("right"), 0.5, 0.5))
         );
     }
 }
