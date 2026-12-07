@@ -2,14 +2,14 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use ironrdp_server::{Credentials, RdpServer, TlsIdentityCtx};
 use socket2::SockRef;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{RwLock as AsyncRwLock, watch};
 use tokio::task::{JoinHandle, LocalSet};
 use tracing::{debug, info, warn};
 
@@ -17,7 +17,7 @@ use crate::audio::PipeWireSoundFactory;
 use crate::auth::{MultiUserValidator, load_user_accounts};
 use crate::clipboard::FerrdpCliprdrFactory;
 use crate::config::ResolvedConfig;
-use crate::display::PortalDisplayHandler;
+use crate::display::{PortalDisplayHandler, SessionResetHandle};
 use crate::egfx::{FerrdpGfxFactory, SharedEgfxState};
 use crate::input::{RdpInputBridge, SharedInputSender};
 use crate::tls::load_or_generate_tls;
@@ -29,6 +29,15 @@ const LISTENER_BACKLOG: u32 = 128;
 /// from piling up in the kernel TCP send queue ahead of audio without stalling normal P-frames.
 const TCP_NOTSENT_LOWAT_BYTES: u32 = 128 * 1024;
 
+/// Cached authentication state that upgrades automatically once Secret Service unlocks.
+#[derive(Clone)]
+struct CachedAuthState {
+    /// Shared TLS+PAM / configured-account credential validator.
+    validator: Arc<MultiUserValidator>,
+    /// Primary account credentials used when Hybrid/NLA (`CredSSP`) is active.
+    primary_creds: Option<Credentials>,
+}
+
 /// Shared immutable server state cloned into each per-connection task.
 #[derive(Clone)]
 struct ConnectionContext {
@@ -38,10 +47,46 @@ struct ConnectionContext {
     listen_addr: SocketAddr,
     /// Server TLS certificate, private key, and DER public key.
     tls_identity: Arc<TlsIdentityCtx>,
-    /// Shared TLS+PAM / configured-account credential validator.
-    validator: Arc<MultiUserValidator>,
-    /// Primary account credentials used when Hybrid/NLA (`CredSSP`) is active.
-    primary_creds: Option<Credentials>,
+    /// Live authentication state refreshed lazily if Secret Service starts after `ferrdp`.
+    auth_state: Arc<AsyncRwLock<CachedAuthState>>,
+    /// Handle to the most recent connection so a new arrival cancels any stale portal prompt.
+    latest_reset: Arc<Mutex<Option<SessionResetHandle>>>,
+}
+
+impl ConnectionContext {
+    /// Returns the active validator and Hybrid/NLA credentials, re-querying Secret Service
+    /// automatically when configured users were unavailable at startup (e.g. locked keyring).
+    async fn resolve_auth(&self) -> CachedAuthState {
+        let current = self.auth_state.read().await.clone();
+        if current.primary_creds.is_some()
+            || self.config.cli_credentials.is_some()
+            || self.config.configured_users.is_empty()
+        {
+            return current;
+        }
+
+        let Ok(accounts) = load_user_accounts(&self.config).await else {
+            return current;
+        };
+        if accounts.is_empty() {
+            return current;
+        }
+
+        let validator = MultiUserValidator::new(accounts, self.config.system_user_enabled);
+        let primary_creds = validator.primary_hybrid_credentials();
+        let upgraded = CachedAuthState {
+            validator,
+            primary_creds,
+        };
+        if let Some(ref creds) = upgraded.primary_creds {
+            info!(
+                user = %creds.username,
+                "Loaded stored credentials from Secret Service; upgraded to Hybrid/NLA"
+            );
+        }
+        *self.auth_state.write().await = upgraded.clone();
+        upgraded
+    }
 }
 
 /// Starts the pure-Rust `ironrdp-server` daemon and runs until `SIGINT`/`SIGTERM`.
@@ -54,9 +99,15 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
     }
 
     let accounts = load_user_accounts(&config).await?;
-    if accounts.is_empty() && !config.system_user_enabled {
+    if accounts.is_empty() && !config.system_user_enabled && config.configured_users.is_empty() {
         bail!(
             "No usable user credentials loaded (check --username/--password, Secret Service ferrdp/KRDP entries, or SystemUserEnabled)."
+        );
+    }
+    if accounts.is_empty() && !config.configured_users.is_empty() {
+        warn!(
+            users = ?config.configured_users,
+            "Secret Service credentials unavailable at startup; will retry automatically on incoming connections"
         );
     }
 
@@ -75,7 +126,13 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
     let listener = bind_tcp_listener(listen_addr)?;
 
     let auth_mode = primary_creds.as_ref().map_or_else(
-        || "TLS+PAM".to_string(),
+        || {
+            if config.system_user_enabled {
+                "TLS+PAM (waiting for Secret Service)".to_string()
+            } else {
+                "waiting for Secret Service".to_string()
+            }
+        },
         |creds| format!("Hybrid/NLA (user={})", creds.username),
     );
 
@@ -93,8 +150,11 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
         config,
         listen_addr,
         tls_identity,
-        validator,
-        primary_creds,
+        auth_state: Arc::new(AsyncRwLock::new(CachedAuthState {
+            validator,
+            primary_creds,
+        })),
+        latest_reset: Arc::new(Mutex::new(None)),
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -184,6 +244,7 @@ async fn handle_connection(
         "Accepted RDP client connection"
     );
 
+    let auth = ctx.resolve_auth().await;
     let input_sender: SharedInputSender = Arc::new(RwLock::new(None));
     let suppressed = Arc::new(AtomicBool::new(false));
     let egfx_state = ctx.config.h264_enabled.then(SharedEgfxState::new);
@@ -193,6 +254,13 @@ async fn handle_connection(
         egfx_state.clone(),
         Arc::clone(&input_sender),
     );
+    // Cancel any previous connection's still-pending portal approval dialog so
+    // reconnecting clients never stack multiple KDE permission popups.
+    if let Ok(mut prev_slot) = ctx.latest_reset.lock()
+        && let Some(prev) = prev_slot.replace(session_reset.clone())
+    {
+        prev.cancel_pending_portal();
+    }
     let input_handler = RdpInputBridge::new(input_sender);
 
     let tls_acceptor = match ctx.tls_identity.make_acceptor() {
@@ -206,7 +274,7 @@ async fn handle_connection(
     // Prefer Hybrid (CredSSP/NLA) whenever a stored/CLI credential is available so
     // Windows RDP clients show their native credential prompt; fall back to TLS + PAM
     // when authenticating purely against system PAM accounts.
-    let mut builder = if ctx.primary_creds.is_some() {
+    let mut builder = if auth.primary_creds.is_some() {
         RdpServer::builder()
             .with_addr(ctx.listen_addr)
             .with_hybrid(tls_acceptor, ctx.tls_identity.pub_key.clone())
@@ -218,7 +286,7 @@ async fn handle_connection(
             .with_tls(tls_acceptor)
             .with_input_handler(input_handler)
             .with_display_handler(display)
-            .with_credential_validator(Some(ctx.validator))
+            .with_credential_validator(Some(auth.validator))
     };
 
     builder = builder
@@ -235,14 +303,17 @@ async fn handle_connection(
     }
 
     let mut server = builder.build();
-    if let Some(creds) = ctx.primary_creds {
+    if let Some(creds) = auth.primary_creds {
         server.set_credentials(Some(creds));
     }
 
     let started = Instant::now();
     let outcome = tokio::select! {
         res = server.run_connection(stream) => Some(res),
-        () = wait_for_shutdown(&mut shutdown_rx) => None,
+        () = wait_for_shutdown(&mut shutdown_rx) => {
+            session_reset.cancel_pending_portal();
+            None
+        }
     };
 
     // Drop `RdpServer` before awaiting `session_reset` so static channels (PipeWire

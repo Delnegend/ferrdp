@@ -7,7 +7,7 @@ use std::thread;
 use anyhow::Result;
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_server::{DesktopSize, DisplayUpdate, RdpServerDisplay, RdpServerDisplayUpdates};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::config::ResolvedConfig;
@@ -81,11 +81,19 @@ impl Drop for LiveSession {
 pub struct SessionResetHandle {
     /// Shared slot owning the connection's live portal, video, and EIS session.
     live_session: Arc<std::sync::Mutex<Option<LiveSession>>>,
+    /// Watch sender cancelling any in-flight XDG portal approval prompt for this connection.
+    portal_cancel: watch::Sender<bool>,
 }
 
 impl SessionResetHandle {
+    /// Signals any in-flight portal prompt to cancel and close its D-Bus session.
+    pub fn cancel_pending_portal(&self) {
+        let _ = self.portal_cancel.send(true);
+    }
+
     /// Tears down any live portal, `PipeWire`, and EIS resources held by this connection.
     pub async fn reset(&self) {
+        self.cancel_pending_portal();
         let old = self.live_session.lock().ok().and_then(|mut g| g.take());
         if let Some(session) = old {
             debug!("Tearing down active portal + PipeWire + EIS session on disconnect");
@@ -124,6 +132,8 @@ pub struct PortalDisplayHandler {
     target_size: Arc<RwLock<DesktopSize>>,
     /// Active portal, `PipeWire`, and EIS session for this connection.
     live_session: Arc<std::sync::Mutex<Option<LiveSession>>>,
+    /// Cancellation watch receiver aborting any pending portal approval prompt.
+    portal_cancel: watch::Receiver<bool>,
 }
 
 impl PortalDisplayHandler {
@@ -146,8 +156,10 @@ impl PortalDisplayHandler {
         );
 
         let live_session = Arc::new(std::sync::Mutex::new(None));
+        let (portal_cancel_tx, portal_cancel_rx) = watch::channel(false);
         let reset_handle = SessionResetHandle {
             live_session: Arc::clone(&live_session),
+            portal_cancel: portal_cancel_tx,
         };
 
         let handler = Self {
@@ -158,6 +170,7 @@ impl PortalDisplayHandler {
             input_sender,
             target_size: Arc::new(RwLock::new(initial_size)),
             live_session,
+            portal_cancel: portal_cancel_rx,
         };
 
         (handler, reset_handle)
@@ -171,7 +184,7 @@ impl PortalDisplayHandler {
             return Ok(Arc::clone(&existing.updates_rx));
         }
 
-        let mut portal = start_portal_session(&self.config).await?;
+        let mut portal = start_portal_session(&self.config, self.portal_cancel.clone()).await?;
         let target = self.target_size.read().map_or(
             DesktopSize {
                 width: portal.initial_width,

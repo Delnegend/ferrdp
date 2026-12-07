@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 
 use std::os::fd::OwnedFd;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use ashpd::desktop::remote_desktop::{
@@ -10,10 +11,15 @@ use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::cli::OperationMode;
 use crate::config::{ResolvedConfig, load_restore_token, save_restore_token};
+
+/// Maximum duration to wait for interactive XDG Desktop Portal approval before
+/// closing the portal session so abandoned prompts do not stack up on the desktop.
+const PORTAL_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Live XDG `RemoteDesktop` + `ScreenCast` portal session holding the `PipeWire`
 /// remote descriptor, stream metadata, and EIS socket descriptor.
@@ -45,13 +51,15 @@ impl ActivePortalSession {
 }
 
 /// Selects input devices and screencast sources on a newly created portal session.
+/// Returns `true` when an existing saved restore token was supplied to the portal.
 async fn configure_portal_session(
     remote: &RemoteDesktop,
     screencast: &Screencast,
     session: &Session<RemoteDesktop>,
     config: &ResolvedConfig,
-) -> Result<()> {
+) -> Result<bool> {
     let restore_token = load_restore_token();
+    let has_restore_token = restore_token.is_some();
     let devices = DeviceType::KEYBOARD | DeviceType::POINTER | DeviceType::TOUCHSCREEN;
     let device_opts = SelectDevicesOptions::default()
         .set_devices(devices)
@@ -90,12 +98,63 @@ async fn configure_portal_session(
         .response()
         .context("ScreenCast SelectSources response")?;
 
-    Ok(())
+    Ok(has_restore_token)
+}
+
+/// Resolves once the cancellation watch channel switches to `true`.
+async fn wait_for_cancel(cancel: &mut watch::Receiver<bool>) {
+    while !*cancel.borrow_and_update() {
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Awaits `RemoteDesktop::start` with an approval timeout and cancellation watch,
+/// returning an error if approval is cancelled or times out.
+async fn await_portal_start(
+    remote: &RemoteDesktop,
+    session: &Session<RemoteDesktop>,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<ashpd::desktop::remote_desktop::SelectedDevices> {
+    tokio::select! {
+        res = tokio::time::timeout(
+            PORTAL_APPROVAL_TIMEOUT,
+            remote.start(session, None, StartOptions::default()),
+        ) => {
+            res.map_or_else(
+                |_| {
+                    warn!(
+                        timeout_secs = PORTAL_APPROVAL_TIMEOUT.as_secs(),
+                        "Timed out waiting for XDG RemoteDesktop portal approval; closing portal session"
+                    );
+                    Err(anyhow::anyhow!(
+                        "timed out waiting for XDG RemoteDesktop portal approval"
+                    ))
+                },
+                |inner| {
+                    inner
+                        .context("starting RemoteDesktop portal session")
+                        .and_then(|req| req.response().context("RemoteDesktop Start response"))
+                },
+            )
+        }
+        () = wait_for_cancel(&mut cancel) => {
+            info!("Cancelled pending XDG RemoteDesktop portal prompt; closing portal session");
+            Err(anyhow::anyhow!("XDG RemoteDesktop portal start cancelled"))
+        }
+    }
 }
 
 /// Opens an XDG Desktop Portal `RemoteDesktop` + `ScreenCast` session matching the
 /// behavior of C++ `KRdp`'s `PortalSession`.
-pub async fn start_portal_session(config: &ResolvedConfig) -> Result<ActivePortalSession> {
+///
+/// Explicitly closes the D-Bus portal session if `cancel` fires or approval times out
+/// so stale permission dialogs never accumulate on the desktop.
+pub async fn start_portal_session(
+    config: &ResolvedConfig,
+    cancel: watch::Receiver<bool>,
+) -> Result<ActivePortalSession> {
     let remote = RemoteDesktop::new()
         .await
         .context("connecting to org.freedesktop.portal.RemoteDesktop")?;
@@ -108,14 +167,27 @@ pub async fn start_portal_session(config: &ResolvedConfig) -> Result<ActivePorta
         .await
         .context("creating RemoteDesktop portal session")?;
 
-    configure_portal_session(&remote, &screencast, &session, config).await?;
+    let has_restore_token =
+        match configure_portal_session(&remote, &screencast, &session, config).await {
+            Ok(has_token) => has_token,
+            Err(err) => {
+                let _ = session.close().await;
+                return Err(err);
+            }
+        };
 
-    let started = remote
-        .start(&session, None, StartOptions::default())
-        .await
-        .context("starting RemoteDesktop portal session")?
-        .response()
-        .context("RemoteDesktop Start response")?;
+    info!(
+        has_restore_token,
+        "Requesting XDG RemoteDesktop + ScreenCast portal session (waiting for desktop approval if prompted)"
+    );
+
+    let started = match await_portal_start(&remote, &session, cancel).await {
+        Ok(started) => started,
+        Err(err) => {
+            let _ = session.close().await;
+            return Err(err);
+        }
+    };
 
     if let Some(token) = started.restore_token()
         && let Err(err) = save_restore_token(token)
@@ -185,4 +257,22 @@ pub async fn start_portal_session(config: &ResolvedConfig) -> Result<ActivePorta
         eis_fd,
         session,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_for_cancel_resolves_when_signaled() {
+        let (tx, mut rx) = watch::channel(false);
+        let waiter = tokio::spawn(async move {
+            wait_for_cancel(&mut rx).await;
+        });
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("cancel waiter should resolve promptly")
+            .expect("cancel task should not panic");
+    }
 }
