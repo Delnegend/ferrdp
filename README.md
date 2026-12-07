@@ -2,7 +2,7 @@
 
 # ferrdp
 
-**Pure-Rust Wayland RDP server with H.264 EGFX video, PipeWire audio, native Linux cursors, and KDE krdpserverrc compatibility.**
+**Pure-Rust Wayland RDP server with hardware H.264 AVC444 video, UDP transport, PipeWire audio, and KDE krdpserverrc compatibility.**
 
 [![CI](https://badgers.space/github/checks/Delnegend/ferrdp/main?corner_radius=0&label=build)](https://github.com/Delnegend/ferrdp/actions)
 [![Release](https://badgers.space/github/release/Delnegend/ferrdp?corner_radius=0&color=ea7233)](https://github.com/Delnegend/ferrdp/releases)
@@ -14,25 +14,29 @@
 
 ## Quick Start
 
-Requires Wayland with XDG Desktop Portal, PipeWire, and build dependencies (`pipewire-devel`, `clang-devel`, `libva-devel`, `pam-devel`, `nasm`), or use `.devcontainer/`.
+Requires Wayland with XDG Desktop Portal and PipeWire. Stop KDE's built-in `krdpserver` first if it is listening on port `3389`, and open TCP + UDP `3389` in your firewall for UDP transport.
 
 ```bash
-# 1. Build the release binary
-cargo build --release
+# 1. Install from Homebrew (Linux x86_64)
+brew install delnegend/tap/ferrdp
 
 # 2. Verify resolved settings (reads ferrdprc or KDE krdpserverrc)
-./target/release/ferrdp --check-config
+ferrdp --check-config
 
-# 3. Start the RDP server
-RUST_LOG=ferrdp=info,ironrdp_server=info ./target/release/ferrdp
+# 3. Start as a background service (or run `ferrdp` in the foreground)
+brew services start ferrdp
 ```
 
 ## Highlights
 
-- Hardware-accelerated VA-API H.264 EGFX video streaming (automatic `OpenH264` software fallback) with full-range BT.709 color, aspect-preserving letterboxing, and bitmap/RFX fallback (`--no-h264`).
-- Desktop audio redirection over `rdpsnd` captured directly from PipeWire (`--no-audio` to disable).
-- Native Linux cursors (`SPA_META_Cursor`), pure-Rust Wayland EIS input (`reis`), and Wayland clipboard sync (`cliprdr`).
-- Drop-in compatibility with KDE Plasma's `krdpserverrc`, `krdp-serverstaterc`, certificates, and Secret Service (`KRDP`) credentials, with Hybrid/NLA and PAM authentication.
+- Hardware VA-API H.264 EGFX streaming (`AVC444` 4:4:4 chroma and `AVC420`, with automatic `OpenH264` software fallback), RTT-driven adaptive quality, dynamic KDE Wayland display/HiDPI scaling, and multi-monitor support.
+- Reliable UDP transport (`MS-RDPEUDP` + `DRDYNVC` Soft-Sync) with automatic TCP fallback.
+- PipeWire audio playback (`AUDIO_PLAYBACK_DVC` and legacy `rdpsnd` with AAC-LC via `libfdk-aac` or PCM fallback) plus client microphone redirection (`AUDIO_INPUT`).
+- Native Linux cursors, Wayland EIS input (high-res smooth scroll and `MS-RDPEI` multi-touch), clipboard sync (text, images, files), localhost WebDAV drive redirection (`rdpdr`), and drop-in KDE `krdpserverrc` / Secret Service / PAM compatibility.
+
+## Documentation
+
+- **[Deployment](docs/deployment.md)**: Installing from Homebrew or source, firewall setup, service management, authentication, and [configuration reference](docs/configuration.md) (CLI flags, `ferrdprc` keys, and `FERRDP_*` environment variables).
 
 ## Upstream
 
