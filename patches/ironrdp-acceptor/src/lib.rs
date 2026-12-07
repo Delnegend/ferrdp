@@ -1,5 +1,25 @@
 #![cfg_attr(doc, doc = include_str!("../README.md"))]
 #![doc(html_logo_url = "https://cdnweb.devolutions.net/images/projects/devolutions/logos/devolutions-icon-shadow.svg")]
+#![allow(
+    missing_docs,
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unreachable,
+    clippy::unimplemented,
+    clippy::unchecked_time_subtraction,
+    clippy::todo,
+    clippy::string_slice,
+    clippy::panic_in_result_fn,
+    clippy::panic,
+    clippy::exit,
+    clippy::missing_docs_in_private_items,
+    clippy::as_conversions
+)]
 
 use ironrdp_async::{Framed, FramedRead, FramedWrite, NetworkClient, StreamWrapper, single_sequence_step};
 use ironrdp_connector::sspi::credssp::EarlyUserAuthResult;
