@@ -1,23 +1,33 @@
 // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory};
 use ironrdp_cliprdr::pdu::{
     ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags,
-    FileContentsRequest, FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
-    OwnedFormatDataResponse,
+    FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataRequest,
+    FormatDataResponse, LockDataId, OwnedFormatDataResponse,
 };
 use ironrdp_pdu::ironrdp_core::impl_as_any;
 use ironrdp_server::{CliprdrServerFactory, ServerEvent, ServerEventSender};
 use tokio::sync::mpsc;
 use tracing::debug;
+
+use crate::clipboard_files::{
+    LocalClipboardFile, RemoteFileDownloader, collect_local_files_from_uri_list, encode_uri_list,
+    serve_file_contents_request,
+};
+
+/// Monotonic batch counter ensuring unique staging directories per remote file copy.
+static REMOTE_FILE_BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Registered RDP clipboard format ID advertised for raw PNG images (`"PNG"`).
 const PNG_FORMAT_ID: ClipboardFormatId = ClipboardFormatId(0xC100);
@@ -66,6 +76,8 @@ impl CliprdrServerFactory for FerrdpCliprdrFactory {}
 /// Kind of remote clipboard payload currently requested from the RDP client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingRemoteFormat {
+    /// File list (`FileGroupDescriptorW`), handled via `on_remote_file_list`.
+    FileList,
     /// Plain Unicode text (`CF_UNICODETEXT`).
     Text,
     /// Raw PNG image bytes (`"PNG"`).
@@ -77,6 +89,10 @@ enum PendingRemoteFormat {
 /// Snapshot of local Wayland clipboard contents cached for RDP `FormatDataRequest` replies.
 #[derive(Debug, Default, Clone)]
 struct LocalClipboardCache {
+    /// Indexed local files backing the active `FileGroupDescriptorW` copy.
+    local_files: Vec<LocalClipboardFile>,
+    /// Locked local file snapshots keyed by RDP `LockDataId`.
+    locked_file_snapshots: HashMap<u32, Vec<LocalClipboardFile>>,
     /// Plain UTF-8 text (LF-normalized) if the local clipboard currently holds text.
     text: Option<String>,
     /// Raw PNG bytes if the local clipboard currently offers `image/png`.
@@ -142,6 +158,8 @@ pub struct WaylandClipboardBackend {
     cache: Arc<Mutex<LocalClipboardCache>>,
     /// Format kind expected in the next `FormatDataResponse` from the RDP client.
     pending_remote: Option<PendingRemoteFormat>,
+    /// Active chunked downloader for remote-to-local clipboard files (cleans up staging dir on drop).
+    remote_downloader: Option<RemoteFileDownloader>,
     /// Background `wl-paste --watch` monitor active while the RDP clipboard channel is open.
     watcher: Option<WatcherHandle>,
     /// Temporary directory path required by `CliprdrBackend`.
@@ -163,6 +181,7 @@ impl WaylandClipboardBackend {
             sender,
             cache: Arc::new(Mutex::new(LocalClipboardCache::default())),
             pending_remote: None,
+            remote_downloader: None,
             watcher: None,
             temp_dir: std::env::temp_dir().to_string_lossy().into_owned(),
         }
@@ -244,6 +263,10 @@ impl CliprdrBackend for WaylandClipboardBackend {
 
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
         ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+            | ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+            | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS
+            | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
+            | ClipboardGeneralCapabilityFlags::HUGE_FILE_SUPPORT_ENABLED
     }
 
     fn on_ready(&mut self) {
@@ -309,6 +332,9 @@ impl CliprdrBackend for WaylandClipboardBackend {
 
         let cache = Arc::clone(&self.cache);
         match kind {
+            PendingRemoteFormat::FileList => {
+                // Handled directly by `on_remote_file_list` once `ironrdp-cliprdr` decodes `PackedFileList`.
+            }
             PendingRemoteFormat::Text => {
                 if let Some(raw_text) = decode_utf16le_nul(response.data()) {
                     let lf_text = normalize_crlf_to_lf(&raw_text);
@@ -369,19 +395,111 @@ impl CliprdrBackend for WaylandClipboardBackend {
         }
     }
 
-    fn on_file_contents_request(&mut self, _request: FileContentsRequest) {}
-    fn on_file_contents_response(&mut self, _response: FileContentsResponse<'_>) {}
-    fn on_lock(&mut self, _data_id: LockDataId) {}
-    fn on_unlock(&mut self, _data_id: LockDataId) {}
+    fn on_remote_file_list(&mut self, files: &[FileDescriptor], clip_data_id: Option<u32>) {
+        self.pending_remote = None;
+        let batch_id = REMOTE_FILE_BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let Some(mut downloader) =
+            RemoteFileDownloader::start(Path::new(&self.temp_dir), batch_id, files, clip_data_id)
+        else {
+            return;
+        };
+
+        if let Some(req) = downloader.next_request() {
+            self.remote_downloader = Some(downloader);
+            self.send(ClipboardMessage::SendFileContentsRequest(req));
+        } else {
+            // Only empty files or directories; publish staged paths to Wayland immediately.
+            publish_staged_files_to_wayland(&self.cache, downloader.top_level_paths());
+            self.remote_downloader = Some(downloader);
+        }
+    }
+
+    fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        let Some(sender) = self.sender.clone() else {
+            return;
+        };
+        let files = self.cache.lock().ok().map_or_default(|guard| {
+            request
+                .data_id
+                .and_then(|id| guard.locked_file_snapshots.get(&id).cloned())
+                .unwrap_or_else(|| guard.local_files.clone())
+        });
+
+        let _ = thread::Builder::new()
+            .name("ferrdp_clip_file".to_string())
+            .spawn(move || {
+                let response = serve_file_contents_request(&files, &request);
+                let _ = sender.send(ServerEvent::Clipboard(
+                    ClipboardMessage::SendFileContentsResponse(response),
+                ));
+            });
+    }
+
+    fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
+        let next = self
+            .remote_downloader
+            .as_mut()
+            .and_then(|dl| dl.handle_response(&response));
+        if let Some(req) = next {
+            self.send(ClipboardMessage::SendFileContentsRequest(req));
+        } else if let Some(ref dl) = self.remote_downloader {
+            publish_staged_files_to_wayland(&self.cache, dl.top_level_paths());
+        }
+    }
+
+    fn on_lock(&mut self, data_id: LockDataId) {
+        if let Ok(mut guard) = self.cache.lock() {
+            let snapshot = guard.local_files.clone();
+            guard.locked_file_snapshots.insert(data_id.0, snapshot);
+        }
+    }
+
+    fn on_unlock(&mut self, data_id: LockDataId) {
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.locked_file_snapshots.remove(&data_id.0);
+        }
+    }
+}
+
+/// Writes staged remote clipboard file paths to Wayland as `text/uri-list` while
+/// recording the payload hash to suppress watcher echo loops.
+fn publish_staged_files_to_wayland(
+    cache: &Arc<Mutex<LocalClipboardCache>>,
+    paths: &[std::path::PathBuf],
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let uri_list = encode_uri_list(paths);
+    let hash = hash_bytes(uri_list.as_bytes());
+    if let Ok(mut guard) = cache.lock() {
+        guard.local_files.clear();
+        guard.text = None;
+        guard.png = None;
+        guard.dib = None;
+        guard.last_remote_hash = Some(hash);
+        guard.last_advertised_hash = Some(hash);
+    }
+    let _ = thread::Builder::new()
+        .name("ferrdp_clip_files_copy".to_string())
+        .spawn(move || {
+            write_wayland_clipboard_bytes(Some("text/uri-list"), uri_list.as_bytes());
+        });
 }
 
 /// Chooses the preferred format to request when the RDP client copies data.
 ///
-/// Prefers `CF_UNICODETEXT` when text is offered (e.g. code, URLs, spreadsheet cells),
-/// falling back to `"PNG"` or `CF_DIB` for image-only copies such as screenshots.
+/// Prefers `FileGroupDescriptorW` when files are copied, then `CF_UNICODETEXT` when text
+/// is offered, falling back to `"PNG"` or `CF_DIB` for image-only copies such as screenshots.
 fn select_remote_format(
     available_formats: &[ClipboardFormat],
 ) -> Option<(ClipboardFormatId, PendingRemoteFormat)> {
+    if let Some(file_fmt) = available_formats.iter().find(|f| {
+        f.name()
+            .is_some_and(|name| name.value() == ClipboardFormatName::FILE_LIST.value())
+    }) {
+        return Some((file_fmt.id(), PendingRemoteFormat::FileList));
+    }
     if available_formats
         .iter()
         .any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT)
@@ -405,7 +523,7 @@ fn select_remote_format(
     None
 }
 
-/// Reads the current local Wayland clipboard (text and/or PNG/BMP image), updates `cache`,
+/// Reads the current local Wayland clipboard (files, text, and/or PNG/BMP image), updates `cache`,
 /// and advertises available formats to the RDP client unless suppressed as a remote echo.
 fn sync_local_wayland_to_rdp(
     cache: &Arc<Mutex<LocalClipboardCache>>,
@@ -413,6 +531,40 @@ fn sync_local_wayland_to_rdp(
     force_advertise: bool,
 ) {
     let types = list_wayland_clipboard_types();
+    if types.iter().any(|t| t == "text/uri-list")
+        && let Some(raw_uris) = read_wayland_clipboard_bytes(Some("text/uri-list"))
+        && let Ok(uri_list) = String::from_utf8(raw_uris)
+    {
+        let content_hash = hash_bytes(uri_list.as_bytes());
+        let local_files = collect_local_files_from_uri_list(&uri_list);
+        if !local_files.is_empty() {
+            let descriptors: Vec<FileDescriptor> = local_files
+                .iter()
+                .map(|entry| entry.descriptor.clone())
+                .collect();
+            let should_send = cache.lock().is_ok_and(|mut guard| {
+                if !force_advertise
+                    && (guard.last_remote_hash == Some(content_hash)
+                        || guard.last_advertised_hash == Some(content_hash))
+                {
+                    return false;
+                }
+                guard.local_files = local_files;
+                guard.text = None;
+                guard.png = None;
+                guard.dib = None;
+                guard.last_advertised_hash = Some(content_hash);
+                true
+            });
+            if should_send {
+                let _ = sender.send(ServerEvent::Clipboard(
+                    ClipboardMessage::SendInitiateFileCopy(descriptors),
+                ));
+            }
+            return;
+        }
+    }
+
     let has_png = types.iter().any(|t| t == "image/png");
     let has_bmp = types.iter().any(|t| t == "image/bmp");
     let has_text = types.is_empty()

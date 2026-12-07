@@ -13,6 +13,8 @@ mod auth;
 mod cli;
 /// Wayland clipboard synchronization (`cliprdr`).
 mod clipboard;
+/// Clipboard file transfer helpers (`MS-RDPECLIP` file streams).
+mod clipboard_files;
 /// Configuration file loading (`ferrdprc` and KDE `krdpserverrc` fallback).
 mod config;
 /// Native Linux cursor conversion and RDP pointer cache management.
