@@ -486,6 +486,10 @@ pub struct RdpServer {
     credential_validator: Option<Arc<dyn CredentialValidator>>,
     local_addr: Option<SocketAddr>,
     autodetect: Option<AutoDetectManager>,
+    /// Whether the connected client advertised `SUPPORT_NET_CHAR_AUTODETECT` (0x0080).
+    autodetect_supported: bool,
+    /// Whether we have logged the initial `NetworkCharacteristicsResult` PDU on this connection.
+    autodetect_logged_initial: bool,
     connection_handler: Option<Box<dyn ConnectionHandler>>,
     /// True while the client has sent `SuppressOutput { desktop_rect: None }`
     /// - the standard RDP "I don't need display updates right now" signal
@@ -641,6 +645,8 @@ impl RdpServer {
             credential_validator: None,
             local_addr: None,
             autodetect: None,
+            autodetect_supported: false,
+            autodetect_logged_initial: false,
             connection_handler,
             display_suppressed: display_suppressed.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
             autodetect_rtt: {
@@ -1370,9 +1376,11 @@ impl RdpServer {
         let mut display_writer = writer.clone();
         let mut event_writer = writer.clone();
         let mut udp_writer = writer.clone();
+        let mut autodetect_writer = writer.clone();
         let ev_receiver = Arc::clone(&self.ev_receiver);
         let udp_tunnel_rx = Arc::clone(&self.udp_tunnel_rx);
         let udp_rx = Arc::clone(&self.udp_rx);
+        let autodetect_enabled = self.autodetect.is_some() && self.autodetect_supported;
         let s = Rc::new(Mutex::new(self));
 
         let this = Rc::clone(&s);
@@ -1566,11 +1574,79 @@ impl RdpServer {
             }
         };
 
+        let this = Rc::clone(&s);
+        let dispatch_autodetect = async move {
+            let Some(msg_ch) = message_channel_id.filter(|_| autodetect_enabled) else {
+                return core::future::pending::<Result<RunState>>().await;
+            };
+
+            // Give initial channel setup and EGFX startup a brief head start, then send an
+            // initial RTT probe + continuous bandwidth window so Windows mstsc.exe lights up
+            // the connection quality bars promptly.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            {
+                let mut this_guard = this.lock().await;
+                if let Some(ref mut ad) = this_guard.autodetect {
+                    let rtt_wire = encode_autodetect_request(ad.send_rtt_request(), msg_ch, user_channel_id)?;
+                    let bw_start_wire = encode_autodetect_request(ad.send_bandwidth_start(), msg_ch, user_channel_id)?;
+                    autodetect_writer.write_all(&rtt_wire).await?;
+                    autodetect_writer.write_all(&bw_start_wire).await?;
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            {
+                let mut this_guard = this.lock().await;
+                if let Some(ref mut ad) = this_guard.autodetect
+                    && let Some(bw_stop) = ad.send_bandwidth_stop()
+                {
+                    let bw_stop_wire = encode_autodetect_request(bw_stop, msg_ch, user_channel_id)?;
+                    autodetect_writer.write_all(&bw_stop_wire).await?;
+                }
+            }
+
+            let mut tick_count: u64 = 0;
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Consume immediate first tick so the next probe runs 5 s later.
+            interval.tick().await;
+
+            loop {
+                interval.tick().await;
+                tick_count = tick_count.wrapping_add(1);
+                let run_bw = tick_count % 6 == 0;
+                {
+                    let mut this_guard = this.lock().await;
+                    if let Some(ref mut ad) = this_guard.autodetect {
+                        ad.expire_stale_probes(crate::autodetect::RTT_PROBE_MAX_AGE);
+                        let rtt_wire = encode_autodetect_request(ad.send_rtt_request(), msg_ch, user_channel_id)?;
+                        autodetect_writer.write_all(&rtt_wire).await?;
+                        if run_bw {
+                            let bw_start_wire =
+                                encode_autodetect_request(ad.send_bandwidth_start(), msg_ch, user_channel_id)?;
+                            autodetect_writer.write_all(&bw_start_wire).await?;
+                        }
+                    }
+                }
+                if run_bw {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let mut this_guard = this.lock().await;
+                    if let Some(ref mut ad) = this_guard.autodetect
+                        && let Some(bw_stop) = ad.send_bandwidth_stop()
+                    {
+                        let bw_stop_wire = encode_autodetect_request(bw_stop, msg_ch, user_channel_id)?;
+                        autodetect_writer.write_all(&bw_stop_wire).await?;
+                    }
+                }
+            }
+        };
+
         let state = tokio::select!(
             state = dispatch_pdu => state,
             state = dispatch_display => state,
             state = dispatch_events => state,
             state = dispatch_udp => state,
+            state = dispatch_autodetect => state,
         );
 
         debug!("End of client loop: {state:?}");
@@ -1627,6 +1703,7 @@ impl RdpServer {
             .await?;
         }
 
+        self.autodetect_supported = result.autodetect_supported;
         self.static_channels = result.static_channels;
         if !result.reactivation {
             for (_type_id, channel, channel_id) in self.static_channels.iter_mut() {
@@ -1886,7 +1963,13 @@ impl RdpServer {
         Ok(false)
     }
 
-    fn handle_message_channel_data(&mut self, data: SendDataRequest<'_>) {
+    async fn handle_message_channel_data(
+        &mut self,
+        data: SendDataRequest<'_>,
+        writer: &mut impl FramedWrite,
+        message_channel_id: u16,
+        user_channel_id: u16,
+    ) -> Result<()> {
         // The MCS message channel carries BasicSecurityHeader-framed PDUs
         // (Multitransport Response and Auto-Detect Response).
         let raw = data.user_data.as_ref();
@@ -1912,17 +1995,31 @@ impl RdpServer {
                     warn!(error = format!("{error:#}"), "Malformed MultitransportResponsePdu");
                 }
             }
-            return;
+            return Ok(());
         }
 
         match decode::<rdp::autodetect::AutoDetectRspPdu>(raw) {
             Ok(pdu) => {
-                if let Some(ref mut ad) = self.autodetect {
+                let netchar = if let Some(ref mut ad) = self.autodetect {
                     if let Some(rtt_ms) = ad.handle_response(&pdu.response) {
                         self.autodetect_rtt.store(rtt_ms, Ordering::Relaxed);
                         debug!(rtt_ms, seq = pdu.response.sequence_number(), "RTT measured");
                     } else {
-                        trace!(seq = pdu.response.sequence_number(), "Unmatched auto-detect response");
+                        debug!(response = ?pdu.response, "Processed auto-detect response");
+                    }
+                    ad.build_netchar_result()
+                } else {
+                    None
+                };
+
+                if let Some(result_req) = netchar {
+                    let wire = encode_autodetect_request(result_req.clone(), message_channel_id, user_channel_id)?;
+                    writer.write_all(&wire).await?;
+                    if !self.autodetect_logged_initial {
+                        self.autodetect_logged_initial = true;
+                        info!(?result_req, "Sent MS-RDPBCGR Auto-Detect NetworkCharacteristicsResult");
+                    } else {
+                        debug!(?result_req, "Updated Auto-Detect NetworkCharacteristicsResult");
                     }
                 }
             }
@@ -1930,6 +2027,7 @@ impl RdpServer {
                 warn!(error = format!("{error:#}"), "Unhandled MCS message channel PDU");
             }
         }
+        Ok(())
     }
 
     /// Sends outgoing `DRDYNVC` messages over the active reliable UDP tunnel when established,
@@ -2094,8 +2192,11 @@ impl RdpServer {
                     return self.handle_io_channel_data(data).await;
                 }
 
-                if message_channel_id == Some(data.channel_id) {
-                    self.handle_message_channel_data(data);
+                if let Some(msg_ch) = message_channel_id
+                    && msg_ch == data.channel_id
+                {
+                    self.handle_message_channel_data(data, writer, msg_ch, user_channel_id)
+                        .await?;
                     return Ok(false);
                 }
 

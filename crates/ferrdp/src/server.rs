@@ -382,6 +382,7 @@ async fn handle_connection(
     builder = builder.with_udp_bootstrap(udp_bootstrap);
 
     let mut server = builder.build();
+    server.enable_autodetect();
     if let Some(creds) = auth.primary_creds {
         server.set_credentials(Some(creds));
     }
@@ -459,5 +460,64 @@ mod tests {
         assert!(server_stream.nodelay().unwrap());
         let sock = SockRef::from(&server_stream);
         assert_eq!(sock.tcp_notsent_lowat().unwrap(), TCP_NOTSENT_LOWAT_BYTES);
+    }
+
+    #[test]
+    fn autodetect_builds_netchar_results_and_ignores_idle_bandwidth() {
+        use ironrdp_pdu::rdp::autodetect::{
+            AutoDetectRequest, AutoDetectResponse, NETCHAR_RESULT_ALL, NETCHAR_RESULT_RTT,
+        };
+        use ironrdp_server::autodetect::AutoDetectManager;
+
+        let mut mgr = AutoDetectManager::new();
+        assert!(mgr.build_netchar_result().is_none());
+
+        let rtt_req = mgr.send_rtt_request();
+        let _ = mgr.handle_response(&AutoDetectResponse::RttResponse {
+            sequence_number: rtt_req.sequence_number(),
+        });
+        let rtt_only = mgr.build_netchar_result().expect("RTT-only netchar result");
+        assert!(matches!(
+            rtt_only,
+            AutoDetectRequest::NetworkCharacteristicsResult {
+                request_type: NETCHAR_RESULT_RTT,
+                base_rtt_ms: Some(_),
+                bandwidth_kbps: None,
+                ..
+            }
+        ));
+
+        let bw_start = mgr.send_bandwidth_start();
+        let bw_stop = mgr.send_bandwidth_stop().expect("paired bandwidth stop");
+        assert_eq!(bw_start.sequence_number(), bw_stop.sequence_number());
+        assert!(mgr.send_bandwidth_stop().is_none());
+
+        // Idle traffic (< 16 KiB) must not overwrite bandwidth with a misleadingly low kbps.
+        let _ = mgr.handle_response(&AutoDetectResponse::BandwidthMeasureResults {
+            sequence_number: bw_start.sequence_number(),
+            response_type: 0x000B,
+            time_delta_ms: 1500,
+            byte_count: 512,
+        });
+        assert!(mgr.bandwidth_kbps().is_none());
+
+        // Real burst (>= 16 KiB): 250_000 bytes / 20 ms = 100_000 kbps (100 Mbps).
+        let _ = mgr.handle_response(&AutoDetectResponse::BandwidthMeasureResults {
+            sequence_number: bw_start.sequence_number(),
+            response_type: 0x000B,
+            time_delta_ms: 20,
+            byte_count: 250_000,
+        });
+        assert_eq!(mgr.bandwidth_kbps(), Some(100_000));
+        let full = mgr.build_netchar_result().expect("full netchar result");
+        assert!(matches!(
+            full,
+            AutoDetectRequest::NetworkCharacteristicsResult {
+                request_type: NETCHAR_RESULT_ALL,
+                base_rtt_ms: Some(_),
+                bandwidth_kbps: Some(100_000),
+                ..
+            }
+        ));
     }
 }

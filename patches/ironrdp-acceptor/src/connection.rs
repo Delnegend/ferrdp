@@ -41,6 +41,7 @@ pub struct Acceptor {
     honor_client_desktop_size: bool,
     multitransport_flags: Option<gcc::MultiTransportFlags>,
     negotiated_multitransport_flags: Option<gcc::MultiTransportFlags>,
+    client_supports_autodetect: bool,
 }
 
 /// Minimum and maximum desktop dimension honored from a client.
@@ -92,6 +93,10 @@ pub struct AcceptorResult {
     /// Negotiated GCC multitransport flags (section 2.2.1.4.6), present when both
     /// client and server advertised compatible UDP multitransport flags.
     pub multitransport_flags: Option<gcc::MultiTransportFlags>,
+    /// True when the client advertised `RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT` (0x0080)
+    /// in Client Core Data (`earlyCapabilityFlags`), meaning it handles `[MS-RDPBCGR]` 2.2.14
+    /// Auto-Detect probes and `NetworkCharacteristicsResult` updates.
+    pub autodetect_supported: bool,
     pub reactivation: bool,
     /// Keyboard layout identifier (KLID) announced by the client in its GCC
     /// Client Core Data (section 2.2.1.3.2, `keyboardLayout`).
@@ -136,6 +141,7 @@ impl Acceptor {
             honor_client_desktop_size: false,
             multitransport_flags: None,
             negotiated_multitransport_flags: None,
+            client_supports_autodetect: false,
         }
     }
 
@@ -215,6 +221,7 @@ impl Acceptor {
             honor_client_desktop_size: consumed.honor_client_desktop_size,
             multitransport_flags: consumed.multitransport_flags,
             negotiated_multitransport_flags: consumed.negotiated_multitransport_flags,
+            client_supports_autodetect: consumed.client_supports_autodetect,
         })
     }
 
@@ -269,6 +276,7 @@ impl Acceptor {
                 io_channel_id: self.io_channel_id,
                 message_channel_id: self.message_channel_id,
                 multitransport_flags: self.negotiated_multitransport_flags,
+                autodetect_supported: self.client_supports_autodetect,
                 keyboard_layout: self.keyboard_layout,
                 reactivation: self.reactivation,
                 credentials: self.received_credentials.take(),
@@ -527,6 +535,8 @@ impl Sequence for Acceptor {
                 let gcc_blocks = settings_initial.conference_create_request.into_gcc_blocks();
                 let early_capability = gcc_blocks.core.optional_data.early_capability_flags;
                 let client_wants_message_channel = gcc_blocks.message_channel.is_some();
+                self.client_supports_autodetect = early_capability
+                    .is_some_and(|flags| flags.contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT));
                 self.keyboard_layout = gcc_blocks.core.keyboard_layout;
                 self.negotiated_multitransport_flags = self
                     .multitransport_flags
