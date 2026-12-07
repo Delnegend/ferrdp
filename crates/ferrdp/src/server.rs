@@ -21,6 +21,7 @@ use crate::config::ResolvedConfig;
 use crate::display::{PortalDisplayHandler, SessionResetHandle};
 use crate::egfx::{FerrdpGfxFactory, SharedEgfxState};
 use crate::input::{RdpInputBridge, SharedInputSender};
+use crate::rdpdr::RdpdrSvcFactory;
 use crate::rdpei::RdpeiDvcFactory;
 use crate::tls::load_or_generate_tls;
 
@@ -306,6 +307,9 @@ async fn handle_connection(
     }
     if ctx.config.mic_enabled {
         builder = builder.with_dvc_factory(Box::new(AudioInputDvcFactory));
+    }
+    if ctx.config.drives_enabled {
+        builder = builder.with_svc_factory(Box::new(RdpdrSvcFactory::new()));
     }
 
     let mut server = builder.build();

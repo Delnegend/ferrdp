@@ -93,6 +93,8 @@ pub struct ResolvedConfig {
     pub audio_enabled: bool,
     /// Whether `AUDIO_INPUT` client microphone redirection is enabled.
     pub mic_enabled: bool,
+    /// Whether `rdpdr` (`MS-RDPEFS`) client drive redirection is enabled.
+    pub drives_enabled: bool,
     /// Whether H.264 EGFX video encoding is enabled.
     pub h264_enabled: bool,
     /// Whether live KDE Wayland display mode/HiDPI scale syncing is enabled.
@@ -181,6 +183,7 @@ impl ResolvedConfig {
             system_user_enabled: rc.system_user_enabled,
             audio_enabled: !cli.no_audio,
             mic_enabled: !cli.no_audio && !cli.no_mic,
+            drives_enabled: !cli.no_drives,
             h264_enabled: !cli.no_h264 && !h264_disabled_env,
             dynamic_display,
             multi_monitor,

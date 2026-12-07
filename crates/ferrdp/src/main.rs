@@ -33,6 +33,10 @@ mod eis;
 mod input;
 /// XDG Desktop Portal `RemoteDesktop` and `ScreenCast` session lifecycle.
 mod portal;
+/// `MS-RDPEFS` (`rdpdr`) client drive/folder redirection Static Virtual Channel.
+mod rdpdr;
+/// Localhost `WebDAV` loopback bridge exposing redirected `RDPDR` client drives.
+mod rdpdr_webdav;
 /// `MS-RDPEI` multi-touch Dynamic Virtual Channel server.
 mod rdpei;
 /// TCP listener, per-connection `RdpServer` isolation, and shutdown coordination.
@@ -70,6 +74,7 @@ async fn main() -> ExitCode {
         println!("adaptive_quality={}", resolved.adaptive_quality);
         println!("audio={}", resolved.audio_enabled);
         println!("mic={}", resolved.mic_enabled);
+        println!("drives={}", resolved.drives_enabled);
         println!("h264_egfx={}", resolved.h264_enabled);
         println!("dynamic_display={}", resolved.dynamic_display);
         println!("multi_monitor={}", resolved.multi_monitor);

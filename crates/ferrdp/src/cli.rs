@@ -157,6 +157,10 @@ pub struct CliArgs {
     #[arg(long = "no-mic")]
     pub no_mic: bool,
 
+    /// Disable `rdpdr` (`MS-RDPEFS`) client drive/folder redirection.
+    #[arg(long = "no-drives")]
+    pub no_drives: bool,
+
     /// Disable H.264 EGFX video encoding and fall back to bitmap/RFX updates.
     #[arg(long = "no-h264")]
     pub no_h264: bool,
