@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use fdk_aac_dyn::{AacEncoder, AacEncoderConfig};
 use ironrdp_rdpsnd::pdu::{AudioFormat, WaveFormat};
 use ironrdp_rdpsnd::server::{
     NegotiatedFormat, RdpsndError, RdpsndServerHandler, RdpsndServerMessage,
@@ -195,6 +196,136 @@ impl PcmChunker {
     }
 }
 
+/// Default AAC stereo bitrate in bits per second (`128 kbps`, matching `mstsc.exe`'s `16000 B/s`).
+const DEFAULT_AAC_BITRATE_BPS: u32 = 128_000;
+
+/// Resolves the requested AAC bitrate from `FERRDP_AUDIO_BITRATE` (clamped to `64..=256 kbps`).
+fn resolve_aac_bitrate_bps() -> u32 {
+    std::env::var("FERRDP_AUDIO_BITRATE")
+        .ok()
+        .and_then(|val| val.trim().parse::<u32>().ok())
+        .map_or(DEFAULT_AAC_BITRATE_BPS, |bps| bps.clamp(64_000, 256_000))
+}
+
+/// Active RDP `rdpsnd` encoding pipeline selected during format negotiation.
+enum AudioPacketizer {
+    /// Zero-copy low-latency uncompressed linear PCM pass-through.
+    Pcm(PcmChunker),
+    /// Fixed-frame (`1024` samples/channel) `WAVE_FORMAT_AAC_MS` raw AAC-LC encoder.
+    Aac(AacPacketizer),
+}
+
+impl AudioPacketizer {
+    /// Feeds S16LE PCM bytes from `PipeWire` and invokes `emit` for each encoded `rdpsnd` packet.
+    fn push_bytes(&mut self, bytes: &[u8], base_timestamp_ms: u32, emit: impl FnMut(&[u8], u32)) {
+        match self {
+            Self::Pcm(chunker) => chunker.push_bytes(bytes, base_timestamp_ms, emit),
+            Self::Aac(packetizer) => packetizer.push_bytes(bytes, base_timestamp_ms, emit),
+        }
+    }
+}
+
+/// Accumulates S16LE PCM callbacks into `1024`-frame AAC-LC access units (`TT_MP4_RAW`),
+/// with the same silence-tail gating as [`PcmChunker`].
+pub struct AacPacketizer {
+    /// Underlying FDK AAC raw-frame encoder.
+    encoder: AacEncoder,
+    /// Input PCM sample rate and channel layout.
+    config: PcmConfig,
+    /// Number of interleaved `i16` samples required per AAC frame (`frame_length * channels`).
+    samples_per_block: usize,
+    /// Leftover byte when a callback delivers an odd byte count.
+    pending_byte: Option<u8>,
+    /// Buffered interleaved `i16` samples awaiting a full AAC frame.
+    pending_samples: Vec<i16>,
+    /// Reusable output buffer for each encoded raw AAC-LC packet.
+    out_buf: Vec<u8>,
+    /// Consecutive silent frames emitted before gating idle audio.
+    silence_tail_frames: usize,
+    /// Silent frames emitted since the last audible frame.
+    silent_frames_emitted: usize,
+}
+
+impl AacPacketizer {
+    /// Wraps an initialized [`AacEncoder`] into a streaming packetizer.
+    pub fn new(config: PcmConfig, encoder: AacEncoder) -> Self {
+        let frame_len = encoder.frame_length().max(1);
+        let samples_per_block = frame_len.saturating_mul(usize::from(config.channels).max(1));
+        let silence_tail_frames = config.frames_for_ms(SILENCE_TAIL_MS).max(frame_len);
+        Self {
+            encoder,
+            config,
+            samples_per_block,
+            pending_byte: None,
+            pending_samples: Vec::with_capacity(samples_per_block.saturating_mul(2)),
+            out_buf: Vec::with_capacity(2048),
+            silence_tail_frames,
+            silent_frames_emitted: silence_tail_frames,
+        }
+    }
+
+    /// Consumes S16LE PCM bytes and emits compressed raw AAC-LC access units as full frames arrive.
+    pub fn push_bytes(
+        &mut self,
+        bytes: &[u8],
+        base_timestamp_ms: u32,
+        mut emit: impl FnMut(&[u8], u32),
+    ) {
+        if bytes.is_empty() || self.samples_per_block == 0 {
+            return;
+        }
+
+        let mut iter = bytes.iter().copied();
+        if let Some(lo) = self.pending_byte.take()
+            && let Some(hi) = iter.next()
+        {
+            self.pending_samples.push(i16::from_le_bytes([lo, hi]));
+        }
+        while let Some(lo) = iter.next() {
+            if let Some(hi) = iter.next() {
+                self.pending_samples.push(i16::from_le_bytes([lo, hi]));
+            } else {
+                self.pending_byte = Some(lo);
+            }
+        }
+
+        let frame_len = self.encoder.frame_length().max(1);
+        let mut emitted_frames = 0u64;
+        while self.pending_samples.len() >= self.samples_per_block {
+            let block: Vec<i16> = self
+                .pending_samples
+                .drain(..self.samples_per_block)
+                .collect();
+            let delta_ms = emitted_frames
+                .saturating_mul(1000)
+                .checked_div(u64::from(self.config.sample_rate))
+                .unwrap_or(0);
+            let ts_ms =
+                base_timestamp_ms.wrapping_add(u32::try_from(delta_ms & 0xFFFF_FFFF).unwrap_or(0));
+            emitted_frames =
+                emitted_frames.saturating_add(u64::try_from(frame_len).unwrap_or(u64::MAX));
+
+            let is_silent = block.iter().all(|&s| s == 0);
+            if is_silent {
+                if self.silent_frames_emitted >= self.silence_tail_frames {
+                    continue;
+                }
+                self.silent_frames_emitted = self.silent_frames_emitted.saturating_add(frame_len);
+            } else {
+                self.silent_frames_emitted = 0;
+            }
+
+            if let Err(err) = self.encoder.encode_frame(&block, &mut self.out_buf) {
+                warn!(error = %err, "AAC audio frame encoding failed");
+                continue;
+            }
+            if !self.out_buf.is_empty() {
+                emit(&self.out_buf, ts_ms);
+            }
+        }
+    }
+}
+
 /// Error returned when `PipeWire` audio capture initialization fails.
 #[derive(Debug)]
 struct AudioInitError(String);
@@ -272,33 +403,72 @@ impl fmt::Debug for PipeWireSoundHandler {
 }
 
 impl PipeWireSoundHandler {
-    /// Creates a new `rdpsnd` handler advertising standard 16-bit PCM formats.
+    /// Creates a new `rdpsnd` handler advertising AAC-LC (`WAVE_FORMAT_AAC_MS`) when
+    /// `libfdk-aac.so.2` is available, followed by uncompressed 16-bit PCM fallbacks.
     ///
     /// Prefers `44.1 kHz` stereo first because classic Windows `mstsc.exe` plays back on a
-    /// native `44.1 kHz` audio endpoint without resampling (advertising `48 kHz` first causes
-    /// ~8% slowdown and lower pitch). Set `FERRDP_AUDIO_RATE=48000` to prefer `48 kHz`.
+    /// native `44.1 kHz` audio endpoint without resampling. Set `FERRDP_AUDIO_RATE=48000`
+    /// to prefer `48 kHz`, or `FERRDP_AUDIO_CODEC=pcm` to force uncompressed PCM.
     fn new(sender: Option<mpsc::UnboundedSender<ServerEvent>>) -> Self {
         let prefer_48k = std::env::var("FERRDP_AUDIO_RATE").is_ok_and(|v| v.trim() == "48000");
-        let formats = if prefer_48k {
-            vec![
-                pcm_audio_format(2, 48_000, 16),
-                pcm_audio_format(2, 44_100, 16),
-                pcm_audio_format(1, 48_000, 16),
-                pcm_audio_format(1, 44_100, 16),
-            ]
-        } else {
-            vec![
-                pcm_audio_format(2, 44_100, 16),
-                pcm_audio_format(2, 48_000, 16),
-                pcm_audio_format(1, 44_100, 16),
-                pcm_audio_format(1, 48_000, 16),
-            ]
-        };
+        let force_pcm =
+            std::env::var("FERRDP_AUDIO_CODEC").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pcm"));
+        let bitrate_bps = resolve_aac_bitrate_bps();
+        let formats = build_offered_formats(
+            fdk_aac_dyn::is_available(),
+            prefer_48k,
+            force_pcm,
+            bitrate_bps,
+        );
         Self {
             formats,
             sender,
             running: None,
         }
+    }
+}
+
+/// Builds the preference-ordered list of `rdpsnd` audio formats advertised to the client.
+fn build_offered_formats(
+    aac_available: bool,
+    prefer_48k: bool,
+    force_pcm: bool,
+    aac_bitrate_bps: u32,
+) -> Vec<AudioFormat> {
+    let mut formats = Vec::with_capacity(6);
+    if aac_available && !force_pcm {
+        if prefer_48k {
+            formats.push(aac_audio_format(2, 48_000, aac_bitrate_bps));
+            formats.push(aac_audio_format(2, 44_100, aac_bitrate_bps));
+        } else {
+            formats.push(aac_audio_format(2, 44_100, aac_bitrate_bps));
+            formats.push(aac_audio_format(2, 48_000, aac_bitrate_bps));
+        }
+    }
+    if prefer_48k {
+        formats.push(pcm_audio_format(2, 48_000, 16));
+        formats.push(pcm_audio_format(2, 44_100, 16));
+        formats.push(pcm_audio_format(1, 48_000, 16));
+        formats.push(pcm_audio_format(1, 44_100, 16));
+    } else {
+        formats.push(pcm_audio_format(2, 44_100, 16));
+        formats.push(pcm_audio_format(2, 48_000, 16));
+        formats.push(pcm_audio_format(1, 44_100, 16));
+        formats.push(pcm_audio_format(1, 48_000, 16));
+    }
+    formats
+}
+
+/// Builds an `ironrdp_rdpsnd::pdu::AudioFormat` descriptor for `WAVE_FORMAT_AAC_MS` (`0xA106`).
+const fn aac_audio_format(channels: u16, sample_rate: u32, bitrate_bps: u32) -> AudioFormat {
+    AudioFormat {
+        format: WaveFormat::AAC_MS,
+        n_channels: channels,
+        n_samples_per_sec: sample_rate,
+        n_avg_bytes_per_sec: bitrate_bps / 8,
+        n_block_align: 4,
+        bits_per_sample: 16,
+        data: None,
     }
 }
 
@@ -341,9 +511,43 @@ impl RdpsndServerHandler for PipeWireSoundHandler {
         };
         if !config.is_valid() {
             return Err(Box::new(AudioInitError(format!(
-                "unsupported negotiated PCM format: {config:?}"
+                "unsupported negotiated audio format: {config:?}"
             ))));
         }
+
+        let (packetizer, codec_label, bitrate_bps) = if fmt.format == WaveFormat::AAC_MS {
+            let bitrate = fmt
+                .n_avg_bytes_per_sec
+                .saturating_mul(8)
+                .clamp(64_000, 256_000);
+            let encoder = AacEncoder::new(AacEncoderConfig {
+                sample_rate: config.sample_rate,
+                channels: config.channels,
+                bitrate_bps: bitrate,
+            })
+            .map_err(|err| -> Box<dyn RdpsndError> {
+                Box::new(AudioInitError(format!("initializing AAC encoder: {err}")))
+            })?;
+            (
+                AudioPacketizer::Aac(AacPacketizer::new(config, encoder)),
+                "aac",
+                bitrate,
+            )
+        } else if fmt.format == WaveFormat::PCM {
+            (
+                AudioPacketizer::Pcm(PcmChunker::new(config, MAX_PACKET_FRAMES)),
+                "pcm",
+                config
+                    .sample_rate
+                    .saturating_mul(u32::from(config.channels))
+                    .saturating_mul(u32::from(config.bits_per_sample)),
+            )
+        } else {
+            return Err(Box::new(AudioInitError(format!(
+                "unsupported negotiated wave format: {}",
+                fmt.format
+            ))));
+        };
 
         let Some(sender) = self.sender.clone() else {
             return Err(Box::new(AudioInitError(
@@ -361,7 +565,14 @@ impl RdpsndServerHandler for PipeWireSoundHandler {
         let thread = thread::Builder::new()
             .name("ferrdp_audio_pw".to_string())
             .spawn(move || {
-                run_audio_capture_loop(config, quantum_frames, sender, stop_rx, &ready_tx);
+                run_audio_capture_loop(
+                    config,
+                    packetizer,
+                    quantum_frames,
+                    sender,
+                    stop_rx,
+                    &ready_tx,
+                );
             })
             .map_err(|e| -> Box<dyn RdpsndError> {
                 Box::new(AudioInitError(format!(
@@ -372,6 +583,8 @@ impl RdpsndServerHandler for PipeWireSoundHandler {
         match ready_rx.recv() {
             Ok(Ok(())) => {
                 info!(
+                    codec = codec_label,
+                    bitrate_bps,
                     sample_rate = config.sample_rate,
                     channels = config.channels,
                     bits = config.bits_per_sample,
@@ -414,8 +627,8 @@ impl Drop for PipeWireSoundHandler {
 struct ListenerState {
     /// Target RDP negotiated PCM format used to detect `PipeWire` format/rate mismatches.
     config: PcmConfig,
-    /// Fixed-duration packet chunker and silence gate.
-    chunker: PcmChunker,
+    /// Active PCM pass-through chunker or AAC-LC frame encoder.
+    packetizer: AudioPacketizer,
     /// Server event channel receiving `RdpsndServerMessage::Wave` packets.
     sender: mpsc::UnboundedSender<ServerEvent>,
     /// Monotonic capture start instant for true wall-clock `dwAudioTimeStamp` values.
@@ -524,7 +737,7 @@ fn process_audio_buffer(stream: &pw::stream::Stream, state: &mut ListenerState) 
         );
     }
     let now_ms = u32::try_from(state.started_at.elapsed().as_millis() & 0xFFFF_FFFF).unwrap_or(0);
-    state.chunker.push_bytes(pcm, now_ms, |pkt, ts_ms| {
+    state.packetizer.push_bytes(pcm, now_ms, |pkt, ts_ms| {
         if state
             .sender
             .send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(
@@ -541,6 +754,7 @@ fn process_audio_buffer(stream: &pw::stream::Stream, state: &mut ListenerState) 
 /// Runs the dedicated `PipeWire` sink-monitor capture loop until [`ControlMessage::Stop`].
 fn run_audio_capture_loop(
     config: PcmConfig,
+    packetizer: AudioPacketizer,
     quantum_frames: usize,
     sender: mpsc::UnboundedSender<ServerEvent>,
     stop_rx: pw::channel::Receiver<ControlMessage>,
@@ -590,7 +804,7 @@ fn run_audio_capture_loop(
 
     let state = ListenerState {
         config,
-        chunker: PcmChunker::new(config, MAX_PACKET_FRAMES),
+        packetizer,
         sender,
         started_at: Instant::now(),
         logged_first_callback: false,
@@ -687,5 +901,74 @@ mod tests {
             emitted.push((pkt.len(), ts));
         });
         assert_eq!(emitted, vec![(q512_bytes, 21), (q1024_bytes, 32)]);
+    }
+
+    #[test]
+    fn offers_aac_before_pcm_when_available_and_honors_pcm_override() {
+        let with_aac = build_offered_formats(true, false, false, 128_000);
+        assert_eq!(with_aac.len(), 6);
+        assert_eq!(with_aac[0].format, WaveFormat::AAC_MS);
+        assert_eq!(with_aac[0].n_samples_per_sec, 44_100);
+        assert_eq!(with_aac[0].n_avg_bytes_per_sec, 16_000);
+        assert_eq!(with_aac[0].data, None);
+        assert_eq!(with_aac[1].format, WaveFormat::AAC_MS);
+        assert_eq!(with_aac[1].n_samples_per_sec, 48_000);
+        assert_eq!(with_aac[2].format, WaveFormat::PCM);
+
+        let forced_pcm = build_offered_formats(true, false, true, 128_000);
+        assert_eq!(forced_pcm.len(), 4);
+        assert!(forced_pcm.iter().all(|f| f.format == WaveFormat::PCM));
+
+        let no_aac = build_offered_formats(false, true, false, 128_000);
+        assert_eq!(no_aac.len(), 4);
+        assert_eq!(no_aac[0].n_samples_per_sec, 48_000);
+    }
+
+    #[test]
+    fn packetizes_pcm_chunks_into_aac_frames_and_gates_silence() {
+        if !fdk_aac_dyn::is_available() {
+            return;
+        }
+        let cfg = PcmConfig {
+            sample_rate: 44_100,
+            channels: 2,
+            bits_per_sample: 16,
+        };
+        let encoder = AacEncoder::new(AacEncoderConfig {
+            sample_rate: cfg.sample_rate,
+            channels: cfg.channels,
+            bitrate_bps: 128_000,
+        })
+        .expect("fdk-aac encoder should initialize");
+        let mut packetizer = AacPacketizer::new(cfg, encoder);
+
+        let mut packets = Vec::new();
+        // Initial silence must be gated with zero emitted packets.
+        packetizer.push_bytes(&vec![0u8; 4096 * 2], 0, |pkt, ts| {
+            packets.push((pkt.len(), ts));
+        });
+        assert_eq!(packets, Vec::<(usize, u32)>::new());
+
+        // Feed 4096 frames (8 * 512-frame PipeWire callbacks) of audible stereo PCM.
+        let mut chunk = Vec::with_capacity(512 * 4);
+        for i in 0..512i16 {
+            let sample = i.saturating_mul(40);
+            chunk.extend_from_slice(&sample.to_le_bytes());
+            chunk.extend_from_slice(&sample.to_le_bytes());
+        }
+        for idx in 0..8u32 {
+            packetizer.push_bytes(&chunk, idx.saturating_mul(11), |pkt, ts| {
+                packets.push((pkt.len(), ts));
+            });
+        }
+        assert!(
+            packets.len() >= 3,
+            "expected at least 3 AAC access units from 4096 frames, got {}",
+            packets.len()
+        );
+        assert!(
+            packets.iter().all(|(len, _)| *len > 0 && *len < 1500),
+            "each compressed AAC access unit should be compact: {packets:?}"
+        );
     }
 }

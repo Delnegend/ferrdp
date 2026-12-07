@@ -11,6 +11,7 @@ ashpd.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 clap.workspace = true
+fdk-aac-dyn.workspace = true
 futures-util.workspace = true
 ironrdp-cliprdr.workspace = true
 ironrdp-displaycontrol.workspace = true

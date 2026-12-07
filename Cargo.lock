@@ -1022,6 +1022,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fdk-aac-dyn"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "ferrdp"
 version = "0.1.0"
 dependencies = [
@@ -1030,6 +1037,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "clap",
+ "fdk-aac-dyn",
  "futures-util",
  "ironrdp-cliprdr",
  "ironrdp-displaycontrol",

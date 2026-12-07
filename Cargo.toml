@@ -16,6 +16,7 @@ async-trait = "0.1"
 bindgen = "0.72"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+fdk-aac-dyn = { path = "crates/fdk-aac-dyn" }
 futures-util = "0.3"
 ironrdp-cliprdr = "0.7"
 ironrdp-displaycontrol = "0.8"
