@@ -11,6 +11,7 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::config::ResolvedConfig;
+use crate::display_layout::{DynamicDisplayController, ParsedMonitorLayout, parse_monitor_layout};
 use crate::egfx::{EgfxH264Submitter, SharedEgfxState};
 use crate::eis::{PointerMappingState, run_eis_client};
 use crate::input::SharedInputSender;
@@ -83,6 +84,8 @@ pub struct SessionResetHandle {
     live_session: Arc<std::sync::Mutex<Option<LiveSession>>>,
     /// Watch sender cancelling any in-flight XDG portal approval prompt for this connection.
     portal_cancel: watch::Sender<bool>,
+    /// Controller restoring any live Wayland output mode/scale adjustments on disconnect.
+    dynamic_display: Arc<std::sync::Mutex<DynamicDisplayController>>,
 }
 
 impl SessionResetHandle {
@@ -99,6 +102,13 @@ impl SessionResetHandle {
             debug!("Tearing down active portal + PipeWire + EIS session on disconnect");
             session.shutdown().await;
         }
+        let controller = Arc::clone(&self.dynamic_display);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut ctrl) = controller.lock() {
+                ctrl.restore();
+            }
+        })
+        .await;
     }
 }
 
@@ -134,6 +144,10 @@ pub struct PortalDisplayHandler {
     live_session: Arc<std::sync::Mutex<Option<LiveSession>>>,
     /// Cancellation watch receiver aborting any pending portal approval prompt.
     portal_cancel: watch::Receiver<bool>,
+    /// Most recent `MS-RDPEDISP` monitor layout received from the client.
+    client_layout: Arc<RwLock<Option<ParsedMonitorLayout>>>,
+    /// Optional dynamic Wayland display mode/HiDPI scale controller with disconnect restore.
+    dynamic_display: Arc<std::sync::Mutex<DynamicDisplayController>>,
 }
 
 impl PortalDisplayHandler {
@@ -157,9 +171,11 @@ impl PortalDisplayHandler {
 
         let live_session = Arc::new(std::sync::Mutex::new(None));
         let (portal_cancel_tx, portal_cancel_rx) = watch::channel(false);
+        let dynamic_display = Arc::new(std::sync::Mutex::new(DynamicDisplayController::default()));
         let reset_handle = SessionResetHandle {
             live_session: Arc::clone(&live_session),
             portal_cancel: portal_cancel_tx,
+            dynamic_display: Arc::clone(&dynamic_display),
         };
 
         let handler = Self {
@@ -171,9 +187,35 @@ impl PortalDisplayHandler {
             target_size: Arc::new(RwLock::new(initial_size)),
             live_session,
             portal_cancel: portal_cancel_rx,
+            client_layout: Arc::new(RwLock::new(None)),
+            dynamic_display,
         };
 
         (handler, reset_handle)
+    }
+
+    /// Applies the negotiated layout to KDE Wayland when `dynamic_display` is enabled.
+    async fn apply_initial_dynamic_display(&self, target: DesktopSize) {
+        if !self.config.dynamic_display {
+            return;
+        }
+        let layout = self.client_layout.read().ok().and_then(|g| g.clone());
+        let controller = Arc::clone(&self.dynamic_display);
+        let monitor_index = self.config.monitor_index;
+        let scale = layout.as_ref().and_then(|l| l.scale_percent);
+        let orientation = layout.as_ref().and_then(|l| l.orientation);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut ctrl) = controller.lock() {
+                ctrl.apply(
+                    target.width,
+                    target.height,
+                    scale,
+                    orientation,
+                    monitor_index,
+                );
+            }
+        })
+        .await;
     }
 
     /// Starts the portal, EIS, and `PipeWire` capture session once per connection and returns its update receiver.
@@ -192,6 +234,8 @@ impl PortalDisplayHandler {
             },
             |s| *s,
         );
+
+        self.apply_initial_dynamic_display(target).await;
 
         if let Ok(mut map) = self.pointer_mapping.write() {
             map.stream_width = u32::from(target.width);
@@ -309,32 +353,69 @@ impl RdpServerDisplay for PortalDisplayHandler {
     }
 
     fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
-        if let Some(monitor) = layout.monitors().first() {
-            let (raw_w, raw_h) = monitor.dimensions();
-            let width = u16::try_from(raw_w).unwrap_or(1920);
-            let height = u16::try_from(raw_h).unwrap_or(1080);
-            if width < 200 || height < 200 {
-                return;
+        let Some(parsed) = parse_monitor_layout(&layout) else {
+            return;
+        };
+        let new_size = parsed.desktop_size;
+        let size_changed = self.target_size.write().is_ok_and(|mut cur| {
+            let diff = *cur != new_size;
+            *cur = new_size;
+            diff
+        });
+        let layout_changed = self.client_layout.write().is_ok_and(|mut cur| {
+            let diff = cur.as_ref() != Some(&parsed);
+            *cur = Some(parsed.clone());
+            diff
+        });
+        if !size_changed && !layout_changed {
+            return;
+        }
+
+        if let Some(ref egfx) = self.egfx {
+            egfx.set_monitors(parsed.gfx_monitors.clone());
+        }
+
+        if size_changed && let Ok(mut map) = self.pointer_mapping.write() {
+            map.stream_width = u32::from(new_size.width);
+            map.stream_height = u32::from(new_size.height);
+            // Reset stale letterbox bounds until the next captured frame recomputes them.
+            map.viewport_x = 0;
+            map.viewport_y = 0;
+            map.viewport_width = u32::from(new_size.width);
+            map.viewport_height = u32::from(new_size.height);
+        }
+
+        info!(
+            width = new_size.width,
+            height = new_size.height,
+            monitors = parsed.gfx_monitors.len(),
+            scale_percent = ?parsed.scale_percent,
+            orientation = ?parsed.orientation,
+            dynamic_display = self.config.dynamic_display,
+            "Applying client monitor layout update"
+        );
+
+        if self.config.dynamic_display {
+            let controller = Arc::clone(&self.dynamic_display);
+            let monitor_index = self.config.monitor_index;
+            let scale = parsed.scale_percent;
+            let orientation = parsed.orientation;
+            if let Ok(mut ctrl) = controller.lock() {
+                ctrl.apply(
+                    new_size.width,
+                    new_size.height,
+                    scale,
+                    orientation,
+                    monitor_index,
+                );
             }
-            let new_size = DesktopSize { width, height };
-            let changed = self.target_size.write().is_ok_and(|mut cur| {
-                let diff = *cur != new_size;
-                *cur = new_size;
-                diff
-            });
-            if !changed {
-                return;
-            }
-            if let Ok(mut map) = self.pointer_mapping.write() {
-                map.stream_width = u32::from(width);
-                map.stream_height = u32::from(height);
-            }
-            info!(width, height, "Applying client monitor layout resize");
-            if let Ok(guard) = self.live_session.lock()
-                && let Some(session) = guard.as_ref()
-            {
-                let _ = session.updates_tx.try_send(DisplayUpdate::Resize(new_size));
-            }
+        }
+
+        if size_changed
+            && let Ok(guard) = self.live_session.lock()
+            && let Some(session) = guard.as_ref()
+        {
+            let _ = session.updates_tx.try_send(DisplayUpdate::Resize(new_size));
         }
     }
 }

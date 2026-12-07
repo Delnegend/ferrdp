@@ -21,6 +21,8 @@ mod config;
 mod cursor;
 /// `ironrdp-server` display backend bridging XDG Portal, `PipeWire`, and EIS.
 mod display;
+/// `MS-RDPEDISP` monitor layout parsing and dynamic Wayland output scaling/resize.
+mod display_layout;
 /// Hardware-compatible H.264 AVC420 EGFX graphics pipeline encoder and pacing.
 mod egfx;
 /// Pure-Rust Wayland EIS input injection via `reis`.
@@ -64,6 +66,7 @@ async fn main() -> ExitCode {
         println!("adaptive_quality={}", resolved.adaptive_quality);
         println!("audio={}", resolved.audio_enabled);
         println!("h264_egfx={}", resolved.h264_enabled);
+        println!("dynamic_display={}", resolved.dynamic_display);
         println!("pam_auth={}", resolved.system_user_enabled);
         println!("auth_configured={}", resolved.has_any_auth_source());
         return ExitCode::SUCCESS;

@@ -153,6 +153,11 @@ pub struct CliArgs {
     #[arg(long = "no-h264")]
     pub no_h264: bool,
 
+    /// Dynamically adjust KDE Wayland output mode, `HiDPI` scale, and rotation to match the client
+    /// (automatically restored on disconnect).
+    #[arg(long = "dynamic-display")]
+    pub dynamic_display: bool,
+
     /// Validate CLI arguments and `ferrdprc`/`krdpserverrc`, print resolved settings, and exit.
     #[arg(long = "check-config")]
     pub check_config: bool,

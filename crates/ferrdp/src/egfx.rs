@@ -78,6 +78,10 @@ struct EgfxSlot {
     surface_id: Option<u16>,
     /// Encoded dimensions `(width, height)` of the currently mapped EGFX surface.
     surface_size: (u16, u16),
+    /// Normalized monitor layout reported by the client via `MS-RDPEDISP`.
+    monitors: Vec<Monitor>,
+    /// Set when `monitors` changed so the next submission re-emits `ResetGraphics`.
+    monitors_dirty: bool,
 }
 
 impl SharedEgfxState {
@@ -90,9 +94,21 @@ impl SharedEgfxState {
                 wake: None,
                 surface_id: None,
                 surface_size: (0, 0),
+                monitors: Vec::new(),
+                monitors_dirty: false,
             })),
             egfx_ready: Arc::new(AtomicBool::new(false)),
             acked_frames: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Updates the client-negotiated monitor rectangles advertised in `ResetGraphics`.
+    pub fn set_monitors(&self, monitors: Vec<Monitor>) {
+        if let Ok(mut slot) = self.inner.lock()
+            && slot.monitors != monitors
+        {
+            slot.monitors = monitors;
+            slot.monitors_dirty = true;
         }
     }
 
@@ -470,14 +486,21 @@ impl EgfxH264Submitter {
         enc_w: u16,
         enc_h: u16,
     ) -> std::result::Result<PreparedSubmission, SubmitOutcome> {
-        let (gfx_handle, sender, mut surface_id, prev_size) = {
+        let (gfx_handle, sender, mut surface_id, prev_size, configured_monitors, monitors_dirty) = {
             let Ok(slot) = self.shared.inner.lock() else {
                 return Err(SubmitOutcome::Deferred);
             };
             let (Some(srv), Some(tx)) = (slot.server.clone(), slot.sender.clone()) else {
                 return Err(SubmitOutcome::Deferred);
             };
-            (srv, tx, slot.surface_id, slot.surface_size)
+            (
+                srv,
+                tx,
+                slot.surface_id,
+                slot.surface_size,
+                slot.monitors.clone(),
+                slot.monitors_dirty,
+            )
         };
 
         let (channel_id, needs_keyframe, use_avc444, target_qp, setup_dvc_messages) = {
@@ -514,15 +537,19 @@ impl EgfxH264Submitter {
             let use_avc444 = !self.avc444_disabled && gfx.supports_avc444();
             let mut keyframe = false;
             let mut setup_msgs = Vec::new();
-            if surface_id.is_none() || prev_size != (enc_w, enc_h) {
-                let primary_monitor = Monitor {
-                    left: 0,
-                    top: 0,
-                    right: i32::from(enc_w).saturating_sub(1),
-                    bottom: i32::from(enc_h).saturating_sub(1),
-                    flags: MonitorFlags::PRIMARY,
+            if surface_id.is_none() || prev_size != (enc_w, enc_h) || monitors_dirty {
+                let monitors = if configured_monitors.is_empty() {
+                    vec![Monitor {
+                        left: 0,
+                        top: 0,
+                        right: i32::from(enc_w).saturating_sub(1),
+                        bottom: i32::from(enc_h).saturating_sub(1),
+                        flags: MonitorFlags::PRIMARY,
+                    }]
+                } else {
+                    configured_monitors
                 };
-                gfx.resize_with_monitors(enc_w, enc_h, vec![primary_monitor]);
+                gfx.resize_with_monitors(enc_w, enc_h, monitors);
                 let Some(new_sid) = gfx.create_surface(enc_w, enc_h) else {
                     return Err(SubmitOutcome::Deferred);
                 };
@@ -535,6 +562,7 @@ impl EgfxH264Submitter {
                 if let Ok(mut slot) = self.shared.inner.lock() {
                     slot.surface_id = surface_id;
                     slot.surface_size = (enc_w, enc_h);
+                    slot.monitors_dirty = false;
                 }
             }
             (cid, keyframe, use_avc444, target_qp, setup_msgs)

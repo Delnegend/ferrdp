@@ -34,6 +34,8 @@ pub struct ServerRcConfig {
     pub autostart: bool,
     /// When `true`, default to `RemoteAccess` mode instead of `SharedAccess`.
     pub exclusive_mode: bool,
+    /// When `true`, dynamically adjust KDE Wayland output mode/HiDPI scale to match the client.
+    pub dynamic_display: bool,
 }
 
 impl Default for ServerRcConfig {
@@ -49,6 +51,7 @@ impl Default for ServerRcConfig {
             system_user_enabled: false,
             autostart: false,
             exclusive_mode: false,
+            dynamic_display: false,
         }
     }
 }
@@ -87,6 +90,8 @@ pub struct ResolvedConfig {
     pub audio_enabled: bool,
     /// Whether H.264 EGFX video encoding is enabled.
     pub h264_enabled: bool,
+    /// Whether live KDE Wayland display mode/HiDPI scale syncing is enabled.
+    pub dynamic_display: bool,
 }
 
 impl ResolvedConfig {
@@ -136,6 +141,16 @@ impl ResolvedConfig {
         let h264_disabled_env = ["FERRDP_DISABLE_H264", "KRDP_DISABLE_H264"]
             .iter()
             .any(|name| env::var(name).is_ok_and(|v| !v.is_empty() && v != "0"));
+        let dynamic_display_env =
+            env::var("FERRDP_DYNAMIC_DISPLAY").is_ok_and(|v| !v.is_empty() && v != "0");
+        let dynamic_display = cli.dynamic_display
+            || rc.dynamic_display
+            || dynamic_display_env
+            || virtual_monitor.is_some()
+            || matches!(
+                mode,
+                OperationMode::RemoteAccess | OperationMode::AdditionalDisplay
+            );
 
         Ok(Self {
             address: cli.address.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
@@ -153,6 +168,7 @@ impl ResolvedConfig {
             system_user_enabled: rc.system_user_enabled,
             audio_enabled: !cli.no_audio,
             h264_enabled: !cli.no_h264 && !h264_disabled_env,
+            dynamic_display,
         })
     }
 
@@ -275,6 +291,9 @@ pub fn parse_server_rc(content: &str) -> ServerRcConfig {
     }
     if let Some(v) = general.get("ExclusiveMode").and_then(|s| parse_bool(s)) {
         cfg.exclusive_mode = v;
+    }
+    if let Some(v) = general.get("DynamicDisplay").and_then(|s| parse_bool(s)) {
+        cfg.dynamic_display = v;
     }
     cfg
 }
