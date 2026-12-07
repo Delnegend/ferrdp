@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-exclude = ["patches/ironrdp-pdu"]
+exclude = ["patches/ironrdp-pdu", "patches/ironrdp-server"]
 default-members = ["crates/ferrdp"]
 
 [workspace.package]
@@ -71,6 +71,7 @@ missing_docs = "deny"
 
 [patch.crates-io]
 ironrdp-pdu = { path = "patches/ironrdp-pdu" }
+ironrdp-server = { path = "patches/ironrdp-server" }
 
 [profile.release]
 lto = "thin"
