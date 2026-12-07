@@ -18,6 +18,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .allowlist_type("_VA.*")
         .allowlist_var("VA_.*")
         .allowlist_var("H264_.*")
+        .allowlist_var("HEVC_.*")
         .derive_default(true)
         .prepend_enum_name(false)
         .layout_tests(false);

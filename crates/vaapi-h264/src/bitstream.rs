@@ -12,8 +12,8 @@ pub struct PackedNal {
     pub bit_length: u32,
 }
 
-/// Bit-level writer for H.264 Raw Byte Sequence Payload (RBSP) syntax elements.
-struct BitWriter {
+/// Bit-level writer for H.264/HEVC Raw Byte Sequence Payload (RBSP) syntax elements.
+pub struct BitWriter {
     /// Raw RBSP bytes prior to emulation-prevention escaping.
     buf: Vec<u8>,
     /// Number of valid bits currently written in the last byte (`0..=8`).
@@ -22,7 +22,7 @@ struct BitWriter {
 
 impl BitWriter {
     /// Creates an empty bit writer.
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             buf: Vec::with_capacity(64),
             bits_in_last: 0,
@@ -30,7 +30,7 @@ impl BitWriter {
     }
 
     /// Appends a single bit (`0` or `1`).
-    fn write_bit(&mut self, bit: bool) {
+    pub fn write_bit(&mut self, bit: bool) {
         if self.bits_in_last == 0 || self.bits_in_last == 8 {
             self.buf.push(0);
             self.bits_in_last = 0;
@@ -43,7 +43,7 @@ impl BitWriter {
     }
 
     /// Appends the least-significant `count` bits of `value` in MSB-first order.
-    fn write_bits(&mut self, value: u32, count: u8) {
+    pub fn write_bits(&mut self, value: u32, count: u8) {
         for shift in (0..count).rev() {
             let bit = ((value >> shift) & 1) != 0;
             self.write_bit(bit);
@@ -51,7 +51,7 @@ impl BitWriter {
     }
 
     /// Appends an unsigned Exp-Golomb code `ue(v)`.
-    fn write_ue(&mut self, value: u32) {
+    pub fn write_ue(&mut self, value: u32) {
         let code_num = u64::from(value).saturating_add(1);
         let leading_zeros = 63u32.saturating_sub(code_num.leading_zeros());
         for _ in 0..leading_zeros {
@@ -64,7 +64,7 @@ impl BitWriter {
     }
 
     /// Appends a signed Exp-Golomb code `se(v)`.
-    fn write_se(&mut self, value: i32) {
+    pub fn write_se(&mut self, value: i32) {
         let mapped = if value <= 0 {
             value.unsigned_abs().saturating_mul(2)
         } else {
@@ -73,8 +73,8 @@ impl BitWriter {
         self.write_ue(mapped);
     }
 
-    /// Appends `rbsp_trailing_bits()` (`rbsp_stop_one_bit` followed by zero alignment bits).
-    fn write_rbsp_trailing_bits(&mut self) {
+    /// Appends `rbsp_trailing_bits()` / `byte_alignment()` (`1` bit followed by zero alignment bits).
+    pub fn write_rbsp_trailing_bits(&mut self) {
         self.write_bit(true);
         while self.bits_in_last != 0 && self.bits_in_last < 8 {
             self.write_bit(false);
@@ -82,7 +82,7 @@ impl BitWriter {
     }
 
     /// Total number of significant bits written to the RBSP buffer.
-    fn bit_len(&self) -> usize {
+    pub fn bit_len(&self) -> usize {
         if self.buf.is_empty() {
             return 0;
         }
@@ -93,9 +93,9 @@ impl BitWriter {
             .saturating_add(usize::from(self.bits_in_last))
     }
 
-    /// Wraps the RBSP payload in a 4-byte Annex-B start code and `nal_header`, applying
-    /// H.264 start-code emulation prevention (`00 00 03`) and computing `bit_length`.
-    fn into_annex_b(self, nal_header: u8) -> PackedNal {
+    /// Wraps the RBSP payload in a 4-byte Annex-B start code and arbitrary `nal_header` bytes
+    /// (1 byte for H.264, 2 bytes for HEVC), applying `00 00 03` emulation prevention.
+    pub fn into_annex_b_header(self, nal_header: &[u8]) -> PackedNal {
         let raw_bits = self.bit_len();
         let trailing_pad_bits = if self.bits_in_last == 0 || self.bits_in_last == 8 {
             0usize
@@ -103,8 +103,14 @@ impl BitWriter {
             usize::from(8u8.saturating_sub(self.bits_in_last))
         };
 
-        let mut out = Vec::with_capacity(self.buf.len().saturating_add(8));
-        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, nal_header]);
+        let mut out = Vec::with_capacity(
+            self.buf
+                .len()
+                .saturating_add(nal_header.len())
+                .saturating_add(8),
+        );
+        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        out.extend_from_slice(nal_header);
 
         let mut zero_run = 0u8;
         let mut inserted_epb = 0usize;
@@ -122,8 +128,8 @@ impl BitWriter {
             }
         }
 
-        // Prefix is 4-byte start code + 1-byte NAL header = 40 bits.
-        let total_bits = 40usize
+        let prefix_bits = 4usize.saturating_add(nal_header.len()).saturating_mul(8);
+        let total_bits = prefix_bits
             .saturating_add(raw_bits)
             .saturating_add(inserted_epb.saturating_mul(8));
         debug_assert_eq!(
@@ -137,6 +143,11 @@ impl BitWriter {
             bytes: out,
             bit_length,
         }
+    }
+
+    /// Wraps the RBSP payload in a 4-byte Annex-B start code and 1-byte H.264 `nal_header`.
+    fn into_annex_b(self, nal_header: u8) -> PackedNal {
+        self.into_annex_b_header(&[nal_header])
     }
 }
 
