@@ -6,17 +6,40 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use fdk_aac_dyn::{AacEncoder, AacEncoderConfig};
-use ironrdp_rdpsnd::pdu::{AudioFormat, WaveFormat};
+use ironrdp_core::{
+    Decode, Encode, EncodeResult, ReadCursor, WriteCursor, encode_vec, ensure_size, impl_as_any,
+};
+use ironrdp_dvc::{
+    DrdynvcServer, DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor, encode_dvc_messages,
+};
+use ironrdp_pdu::PduResult;
+use ironrdp_rdpsnd::pdu::{
+    AudioFormat, ServerAudioFormatPdu, ServerAudioOutputPdu, TrainingPdu, Version, Wave2Pdu,
+    WaveFormat, WavePdu,
+};
 use ironrdp_rdpsnd::server::{
     NegotiatedFormat, RdpsndError, RdpsndServerHandler, RdpsndServerMessage,
 };
-use ironrdp_server::{ServerEvent, ServerEventSender, SoundServerFactory};
+use ironrdp_server::{DvcServerFactory, ServerEvent, ServerEventSender, SoundServerFactory};
+use ironrdp_svc::ChannelFlags;
 use libspa::param::audio::{AudioFormat as SpaAudioFormat, AudioInfoRaw};
 use libspa::pod::Pod;
 use pipewire as pw;
 use pw::properties::properties;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
+
+/// Official `MS-RDPEA` Dynamic Virtual Channel name used by Windows App and modern `mstsc.exe`.
+pub const AUDIO_PLAYBACK_DVC_NAME: &str = "AUDIO_PLAYBACK_DVC";
+
+/// `MS-RDPEA` `SNDPROLOG` message type: audio format and version negotiation (`SNDC_FORMATS`).
+const SNDC_FORMATS: u8 = 0x07;
+/// `MS-RDPEA` `SNDPROLOG` message type: training / training confirmation (`SNDC_TRAINING`).
+const SNDC_TRAINING: u8 = 0x06;
+/// `MS-RDPEA` `SNDPROLOG` message type: client quality mode (`SNDC_QUALITYMODE`).
+const SNDC_QUALITYMODE: u8 = 0x0C;
+/// `MS-RDPEA` `SNDPROLOG` message type: wave playback confirmation (`SNDC_WAVECONFIRM`).
+const SNDC_WAVECONFIRM: u8 = 0x05;
 
 /// Ensures `pipewire::init()` is called once per process for audio capture.
 static PW_INIT: Once = Once::new();
@@ -352,17 +375,201 @@ struct RunningCapture {
     thread: JoinHandle<()>,
 }
 
+impl RunningCapture {
+    /// Stops the `PipeWire` mainloop and waits for the worker thread to exit.
+    fn stop(self) {
+        let _ = self.stop_tx.send(ControlMessage::Stop);
+        let _ = self.thread.join();
+    }
+}
+
+/// Which RDP transport currently owns the connection's single `PipeWire` audio capture stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioTransport {
+    /// Legacy static virtual channel (`rdpsnd`).
+    Static,
+    /// Modern dynamic virtual channel (`AUDIO_PLAYBACK_DVC`, routed over UDP when active).
+    Dynamic,
+}
+
+/// Inner state synchronized inside [`AudioCoordinator`].
+struct AudioCoordinatorInner {
+    /// Active transport owning `capture`, if any.
+    owner: Option<AudioTransport>,
+    /// Single active `PipeWire` audio capture worker for the RDP connection.
+    capture: Option<RunningCapture>,
+}
+
+/// Per-connection coordinator ensuring static `rdpsnd` and dynamic `AUDIO_PLAYBACK_DVC`
+/// never spawn duplicate `PipeWire` capture streams, preferring `AUDIO_PLAYBACK_DVC`.
+#[derive(Clone)]
+pub struct AudioCoordinator {
+    /// Synchronized ownership and active capture thread handle.
+    inner: Arc<Mutex<AudioCoordinatorInner>>,
+}
+
+impl AudioCoordinator {
+    /// Creates a fresh idle [`AudioCoordinator`] for one RDP connection.
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(AudioCoordinatorInner {
+                owner: None,
+                capture: None,
+            })),
+        }
+    }
+
+    /// Returns `true` when `AUDIO_PLAYBACK_DVC` has already claimed audio playback.
+    fn is_dynamic_active(&self) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|g| g.owner == Some(AudioTransport::Dynamic))
+    }
+
+    /// Stops any existing capture and installs `capture` under `owner`.
+    ///
+    /// Returns `false` (and immediately stops `capture`) if `owner` is [`AudioTransport::Static`]
+    /// while [`AudioTransport::Dynamic`] already owns the session.
+    fn install(&self, owner: AudioTransport, capture: RunningCapture) -> bool {
+        let prev = {
+            let Ok(mut guard) = self.inner.lock() else {
+                capture.stop();
+                return false;
+            };
+            if owner == AudioTransport::Static && guard.owner == Some(AudioTransport::Dynamic) {
+                drop(guard);
+                capture.stop();
+                return false;
+            }
+            guard.owner = Some(owner);
+            guard.capture.replace(capture)
+        };
+        if let Some(old) = prev {
+            old.stop();
+        }
+        true
+    }
+
+    /// Stops the active capture if it is currently owned by `owner`.
+    fn stop_if_owner(&self, owner: AudioTransport) {
+        let prev = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            if guard.owner != Some(owner) {
+                return;
+            }
+            guard.owner = None;
+            guard.capture.take()
+        };
+        if let Some(old) = prev {
+            debug!(?owner, "Stopping PipeWire audio capture");
+            old.stop();
+        }
+    }
+}
+
+/// Destination for encoded `MS-RDPEA` wave packets emitted by the `PipeWire` capture thread.
+enum AudioWaveTarget {
+    /// Legacy static `rdpsnd` channel via `ServerEvent::Rdpsnd`.
+    Static {
+        /// Server event channel.
+        sender: mpsc::UnboundedSender<ServerEvent>,
+    },
+    /// Dynamic `AUDIO_PLAYBACK_DVC` channel via `ServerEvent::Drdynvc` (UDP-eligible).
+    Dynamic {
+        /// Assigned `DRDYNVC` channel ID for `AUDIO_PLAYBACK_DVC`.
+        channel_id: u32,
+        /// Negotiated `wFormatNo` index in the client's format table.
+        format_no: u16,
+        /// Whether to emit `SNDC_WAVE2` (`wVersion >= 8`) rather than legacy `SNDC_WAVE`.
+        use_wave2: bool,
+        /// Wrapping 8-bit `cBlockNo` sequence counter.
+        block_no: u8,
+        /// Server event channel.
+        sender: mpsc::UnboundedSender<ServerEvent>,
+    },
+}
+
+impl AudioWaveTarget {
+    /// Sends one encoded PCM or AAC wave packet to the RDP server event loop.
+    fn send_wave(&mut self, data: &[u8], ts_ms: u32) {
+        match self {
+            Self::Static { sender } => {
+                if sender
+                    .send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(
+                        data.to_vec(),
+                        ts_ms,
+                    )))
+                    .is_err()
+                {
+                    warn!("RDP server event channel closed while streaming static rdpsnd audio");
+                }
+            }
+            Self::Dynamic {
+                channel_id,
+                format_no,
+                use_wave2,
+                block_no,
+                sender,
+            } => {
+                let seq = *block_no;
+                *block_no = block_no.wrapping_add(1);
+                let pdu = if *use_wave2 {
+                    ServerAudioOutputPdu::Wave2(Wave2Pdu {
+                        block_no: seq,
+                        timestamp: 0,
+                        audio_timestamp: ts_ms,
+                        format_no: *format_no,
+                        data: data.into(),
+                    })
+                } else {
+                    ServerAudioOutputPdu::Wave(WavePdu {
+                        block_no: seq,
+                        format_no: *format_no,
+                        timestamp: 0,
+                        data: data.into(),
+                    })
+                };
+                let Ok(raw_bytes) = encode_vec(&pdu) else {
+                    warn!("Failed serializing AUDIO_PLAYBACK_DVC wave PDU");
+                    return;
+                };
+                let dvc_msg: DvcMessage = Box::new(RawAudioPlaybackPdu {
+                    name: "AUDIO_PLAYBACK_DVC::Wave",
+                    bytes: raw_bytes,
+                });
+                match encode_dvc_messages(*channel_id, vec![dvc_msg], ChannelFlags::SHOW_PROTOCOL) {
+                    Ok(messages) => {
+                        if sender.send(ServerEvent::Drdynvc(messages)).is_err() {
+                            warn!(
+                                "RDP server event channel closed while streaming AUDIO_PLAYBACK_DVC"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Failed framing AUDIO_PLAYBACK_DVC wave DVC message");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Factory wired into `ironrdp_server::RdpServer::builder().with_sound_factory(...)`.
 pub struct PipeWireSoundFactory {
     /// Shared server event sender populated by `ironrdp-server`.
     sender: Arc<Mutex<Option<mpsc::UnboundedSender<ServerEvent>>>>,
+    /// Per-connection audio transport coordinator shared with [`AudioPlaybackDvcFactory`].
+    coordinator: AudioCoordinator,
 }
 
 impl PipeWireSoundFactory {
-    /// Creates a new `PipeWire` audio server factory.
-    pub fn new() -> Self {
+    /// Creates a new `PipeWire` audio server factory linked to `coordinator`.
+    pub fn new(coordinator: AudioCoordinator) -> Self {
         Self {
             sender: Arc::new(Mutex::new(None)),
+            coordinator,
         }
     }
 }
@@ -378,18 +585,18 @@ impl ServerEventSender for PipeWireSoundFactory {
 impl SoundServerFactory for PipeWireSoundFactory {
     fn build_backend(&self) -> Box<dyn RdpsndServerHandler> {
         let sender = self.sender.lock().ok().and_then(|g| g.clone());
-        Box::new(PipeWireSoundHandler::new(sender))
+        Box::new(PipeWireSoundHandler::new(sender, self.coordinator.clone()))
     }
 }
 
 /// `ironrdp-rdpsnd` server handler capturing desktop audio from `PipeWire`.
 pub struct PipeWireSoundHandler {
-    /// Advertised uncompressed PCM formats ordered by preference.
+    /// Advertised audio formats ordered by preference.
     formats: Vec<AudioFormat>,
     /// Server event channel used to emit `RdpsndServerMessage::Wave` packets.
     sender: Option<mpsc::UnboundedSender<ServerEvent>>,
-    /// Active `PipeWire` capture thread when streaming has started.
-    running: Option<RunningCapture>,
+    /// Per-connection transport coordinator shared with `AUDIO_PLAYBACK_DVC`.
+    coordinator: AudioCoordinator,
 }
 
 impl fmt::Debug for PipeWireSoundHandler {
@@ -397,8 +604,11 @@ impl fmt::Debug for PipeWireSoundHandler {
         f.debug_struct("PipeWireSoundHandler")
             .field("formats", &self.formats.len())
             .field("sender", &self.sender.is_some())
-            .field("running", &self.running.is_some())
-            .finish()
+            .field(
+                "coordinator_dvc_active",
+                &self.coordinator.is_dynamic_active(),
+            )
+            .finish_non_exhaustive()
     }
 }
 
@@ -409,23 +619,30 @@ impl PipeWireSoundHandler {
     /// Prefers `44.1 kHz` stereo first because classic Windows `mstsc.exe` plays back on a
     /// native `44.1 kHz` audio endpoint without resampling. Set `FERRDP_AUDIO_RATE=48000`
     /// to prefer `48 kHz`, or `FERRDP_AUDIO_CODEC=pcm` to force uncompressed PCM.
-    fn new(sender: Option<mpsc::UnboundedSender<ServerEvent>>) -> Self {
-        let prefer_48k = std::env::var("FERRDP_AUDIO_RATE").is_ok_and(|v| v.trim() == "48000");
-        let force_pcm =
-            std::env::var("FERRDP_AUDIO_CODEC").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pcm"));
-        let bitrate_bps = resolve_aac_bitrate_bps();
-        let formats = build_offered_formats(
-            fdk_aac_dyn::is_available(),
-            prefer_48k,
-            force_pcm,
-            bitrate_bps,
-        );
+    fn new(
+        sender: Option<mpsc::UnboundedSender<ServerEvent>>,
+        coordinator: AudioCoordinator,
+    ) -> Self {
         Self {
-            formats,
+            formats: build_configured_offered_formats(),
             sender,
-            running: None,
+            coordinator,
         }
     }
+}
+
+/// Resolves the advertised `rdpsnd` format list from host capabilities and environment overrides.
+fn build_configured_offered_formats() -> Vec<AudioFormat> {
+    let prefer_48k = std::env::var("FERRDP_AUDIO_RATE").is_ok_and(|v| v.trim() == "48000");
+    let force_pcm =
+        std::env::var("FERRDP_AUDIO_CODEC").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pcm"));
+    let bitrate_bps = resolve_aac_bitrate_bps();
+    build_offered_formats(
+        fdk_aac_dyn::is_available(),
+        prefer_48k,
+        force_pcm,
+        bitrate_bps,
+    )
 }
 
 /// Builds the preference-ordered list of `rdpsnd` audio formats advertised to the client.
@@ -503,51 +720,10 @@ impl RdpsndServerHandler for PipeWireSoundHandler {
     fn start(&mut self, negotiated: &NegotiatedFormat) -> Result<(), Box<dyn RdpsndError>> {
         self.stop();
 
-        let fmt = negotiated.format();
-        let config = PcmConfig {
-            sample_rate: fmt.n_samples_per_sec,
-            channels: fmt.n_channels,
-            bits_per_sample: fmt.bits_per_sample,
-        };
-        if !config.is_valid() {
-            return Err(Box::new(AudioInitError(format!(
-                "unsupported negotiated audio format: {config:?}"
-            ))));
+        if self.coordinator.is_dynamic_active() {
+            debug!("AUDIO_PLAYBACK_DVC already active; skipping legacy static rdpsnd capture");
+            return Ok(());
         }
-
-        let (packetizer, codec_label, bitrate_bps) = if fmt.format == WaveFormat::AAC_MS {
-            let bitrate = fmt
-                .n_avg_bytes_per_sec
-                .saturating_mul(8)
-                .clamp(64_000, 256_000);
-            let encoder = AacEncoder::new(AacEncoderConfig {
-                sample_rate: config.sample_rate,
-                channels: config.channels,
-                bitrate_bps: bitrate,
-            })
-            .map_err(|err| -> Box<dyn RdpsndError> {
-                Box::new(AudioInitError(format!("initializing AAC encoder: {err}")))
-            })?;
-            (
-                AudioPacketizer::Aac(AacPacketizer::new(config, encoder)),
-                "aac",
-                bitrate,
-            )
-        } else if fmt.format == WaveFormat::PCM {
-            (
-                AudioPacketizer::Pcm(PcmChunker::new(config, MAX_PACKET_FRAMES)),
-                "pcm",
-                config
-                    .sample_rate
-                    .saturating_mul(u32::from(config.channels))
-                    .saturating_mul(u32::from(config.bits_per_sample)),
-            )
-        } else {
-            return Err(Box::new(AudioInitError(format!(
-                "unsupported negotiated wave format: {}",
-                fmt.format
-            ))));
-        };
 
         let Some(sender) = self.sender.clone() else {
             return Err(Box::new(AudioInitError(
@@ -555,65 +731,19 @@ impl RdpsndServerHandler for PipeWireSoundHandler {
             )));
         };
 
-        PW_INIT.call_once(pw::init);
+        let capture = start_pipewire_capture(
+            negotiated.format(),
+            AudioWaveTarget::Static { sender },
+            "static-rdpsnd",
+        )
+        .map_err(|msg| -> Box<dyn RdpsndError> { Box::new(AudioInitError(msg)) })?;
 
-        let target_latency_ms = resolve_audio_latency_ms();
-        let quantum_frames = preferred_quantum_frames(config.sample_rate, target_latency_ms);
-        let (stop_tx, stop_rx) = pw::channel::channel::<ControlMessage>();
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-
-        let thread = thread::Builder::new()
-            .name("ferrdp_audio_pw".to_string())
-            .spawn(move || {
-                run_audio_capture_loop(
-                    config,
-                    packetizer,
-                    quantum_frames,
-                    sender,
-                    stop_rx,
-                    &ready_tx,
-                );
-            })
-            .map_err(|e| -> Box<dyn RdpsndError> {
-                Box::new(AudioInitError(format!(
-                    "spawning PipeWire audio thread: {e}"
-                )))
-            })?;
-
-        match ready_rx.recv() {
-            Ok(Ok(())) => {
-                info!(
-                    codec = codec_label,
-                    bitrate_bps,
-                    sample_rate = config.sample_rate,
-                    channels = config.channels,
-                    bits = config.bits_per_sample,
-                    quantum_frames,
-                    target_latency_ms,
-                    "Started low-latency PipeWire rdpsnd audio capture"
-                );
-                self.running = Some(RunningCapture { stop_tx, thread });
-                Ok(())
-            }
-            Ok(Err(msg)) => {
-                let _ = thread.join();
-                Err(Box::new(AudioInitError(msg)))
-            }
-            Err(_) => {
-                let _ = thread.join();
-                Err(Box::new(AudioInitError(
-                    "PipeWire audio capture thread exited early".to_string(),
-                )))
-            }
-        }
+        let _ = self.coordinator.install(AudioTransport::Static, capture);
+        Ok(())
     }
 
     fn stop(&mut self) {
-        if let Some(running) = self.running.take() {
-            debug!("Stopping PipeWire rdpsnd audio capture");
-            let _ = running.stop_tx.send(ControlMessage::Stop);
-            let _ = running.thread.join();
-        }
+        self.coordinator.stop_if_owner(AudioTransport::Static);
     }
 }
 
@@ -623,14 +753,443 @@ impl Drop for PipeWireSoundHandler {
     }
 }
 
+/// Pre-serialized outgoing `MS-RDPEA` DVC PDU wrapper implementing [`DvcEncode`].
+struct RawAudioPlaybackPdu {
+    /// PDU name for diagnostic logging.
+    name: &'static str,
+    /// Complete serialized `SNDPROLOG` + payload bytes.
+    bytes: Vec<u8>,
+}
+
+impl Encode for RawAudioPlaybackPdu {
+    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        ensure_size!(in: dst, size: self.bytes.len());
+        dst.write_slice(&self.bytes);
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn size(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+impl DvcEncode for RawAudioPlaybackPdu {}
+
+/// Handshake state for the `AUDIO_PLAYBACK_DVC` dynamic virtual channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioDvcState {
+    /// Channel created, waiting for `DvcProcessor::start`.
+    Init,
+    /// Sent `ServerAudioFormats`; waiting for client's `SNDC_FORMATS`.
+    WaitingForClientFormats,
+    /// Received `SNDC_FORMATS` (`wVersion >= 6`); waiting for `SNDC_QUALITYMODE` (or `SNDC_TRAINING`).
+    WaitingForQualityMode,
+    /// Sent `SNDC_TRAINING`; waiting for client's `SNDC_TRAINING` confirmation.
+    WaitingForTrainingConfirm,
+    /// Handshake complete; streaming desktop audio waves over `AUDIO_PLAYBACK_DVC`.
+    Ready,
+}
+
+/// Decoded `MS-RDPEA` `CLIENT_AUDIO_VERSION_AND_FORMATS` payload with open `u16` version support
+/// (handling versions `2..=10+` without rejecting newer Windows App protocol versions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedClientAudioFormats {
+    /// Client-advertised `MS-RDPEA` protocol version (`wVersion`).
+    version: u16,
+    /// Client capability flags (`dwFlags`, bit 0 = `TSSNDCAPS_ALIVE`).
+    flags: u32,
+    /// Audio formats accepted by the client in wire order (`wFormatNo` = index).
+    formats: Vec<AudioFormat>,
+}
+
+/// Parses `CLIENT_AUDIO_VERSION_AND_FORMATS` body bytes following the 4-byte `SNDPROLOG`.
+fn parse_client_audio_formats_body(body: &[u8]) -> Option<ParsedClientAudioFormats> {
+    let header = body.get(..20)?;
+    let flags = u32::from_le_bytes([
+        *header.first()?,
+        *header.get(1)?,
+        *header.get(2)?,
+        *header.get(3)?,
+    ]);
+    let n_formats = usize::from(u16::from_le_bytes([*header.get(14)?, *header.get(15)?]));
+    let version = u16::from_le_bytes([*header.get(17)?, *header.get(18)?]);
+    let rest = body.get(20..)?;
+    let mut cursor = ReadCursor::new(rest);
+    let mut formats = Vec::with_capacity(n_formats.min(64));
+    for _ in 0..n_formats {
+        formats.push(AudioFormat::decode(&mut cursor).ok()?);
+    }
+    Some(ParsedClientAudioFormats {
+        version,
+        flags,
+        formats,
+    })
+}
+
+/// Intersects `server_formats` (kept in server preference order) with `client_formats`,
+/// returning `(format, client_wformat_no)` pairs matching `MS-RDPEA` format identity fields.
+fn intersect_audio_formats(
+    server_formats: &[AudioFormat],
+    client_formats: &[AudioFormat],
+) -> Vec<(AudioFormat, u16)> {
+    server_formats
+        .iter()
+        .filter_map(|srv| {
+            client_formats
+                .iter()
+                .position(|cli| {
+                    cli.format == srv.format
+                        && cli.n_channels == srv.n_channels
+                        && cli.n_samples_per_sec == srv.n_samples_per_sec
+                        && cli.bits_per_sample == srv.bits_per_sample
+                        && cli.data == srv.data
+                })
+                .and_then(|idx| u16::try_from(idx).ok())
+                .map(|wformat_no| (srv.clone(), wformat_no))
+        })
+        .collect()
+}
+
+/// Factory registering the `AUDIO_PLAYBACK_DVC` dynamic virtual channel with `ironrdp-server`.
+pub struct AudioPlaybackDvcFactory {
+    /// Shared server event sender populated by `ironrdp-server`.
+    sender: Arc<Mutex<Option<mpsc::UnboundedSender<ServerEvent>>>>,
+    /// Per-connection audio transport coordinator shared with [`PipeWireSoundFactory`].
+    coordinator: AudioCoordinator,
+}
+
+impl AudioPlaybackDvcFactory {
+    /// Creates a new `AUDIO_PLAYBACK_DVC` factory linked to `coordinator`.
+    pub fn new(coordinator: AudioCoordinator) -> Self {
+        Self {
+            sender: Arc::new(Mutex::new(None)),
+            coordinator,
+        }
+    }
+}
+
+impl ServerEventSender for AudioPlaybackDvcFactory {
+    fn set_sender(&mut self, sender: mpsc::UnboundedSender<ServerEvent>) {
+        if let Ok(mut guard) = self.sender.lock() {
+            *guard = Some(sender);
+        }
+    }
+}
+
+impl DvcServerFactory for AudioPlaybackDvcFactory {
+    fn attach_dvc(&self, dvc: DrdynvcServer) -> DrdynvcServer {
+        let sender = self.sender.lock().ok().and_then(|g| g.clone());
+        dvc.with_dynamic_channel(AudioPlaybackDvcServer::new(
+            sender,
+            self.coordinator.clone(),
+        ))
+    }
+}
+
+/// Server-side `MS-RDPEA` processor running over the `AUDIO_PLAYBACK_DVC` dynamic virtual channel.
+///
+/// Required by modern Microsoft **Windows App** clients and preferred by `mstsc.exe`, allowing
+/// audio playback waves to travel over the reliable UDP tunnel alongside EGFX video.
+struct AudioPlaybackDvcServer {
+    /// Advertised audio formats ordered by preference.
+    formats: Vec<AudioFormat>,
+    /// Server event channel for sending `ServerEvent::Drdynvc` waves.
+    sender: Option<mpsc::UnboundedSender<ServerEvent>>,
+    /// Per-connection transport coordinator shared with legacy static `rdpsnd`.
+    coordinator: AudioCoordinator,
+    /// Active handshake state.
+    state: AudioDvcState,
+    /// Negotiated client `MS-RDPEA` protocol version (`wVersion`).
+    client_version: u16,
+    /// Common formats `(format, client_wformat_no)` in server preference order.
+    common_formats: Vec<(AudioFormat, u16)>,
+    /// Whether this processor should spawn real `PipeWire` capture on training confirmation.
+    enable_pipewire: bool,
+}
+
+impl AudioPlaybackDvcServer {
+    /// Creates a new `AUDIO_PLAYBACK_DVC` processor for one connection.
+    fn new(
+        sender: Option<mpsc::UnboundedSender<ServerEvent>>,
+        coordinator: AudioCoordinator,
+    ) -> Self {
+        Self {
+            formats: build_configured_offered_formats(),
+            sender,
+            coordinator,
+            state: AudioDvcState::Init,
+            client_version: 8,
+            common_formats: Vec::new(),
+            enable_pipewire: true,
+        }
+    }
+
+    /// Encodes `ServerAudioOutputPdu::Training` into a `DvcMessage`.
+    fn build_training_message() -> Option<DvcMessage> {
+        let pdu = ServerAudioOutputPdu::Training(TrainingPdu {
+            timestamp: 4231,
+            data: Vec::new(),
+        });
+        let bytes = encode_vec(&pdu).ok()?;
+        Some(Box::new(RawAudioPlaybackPdu {
+            name: "AUDIO_PLAYBACK_DVC::Training",
+            bytes,
+        }))
+    }
+
+    /// Starts `PipeWire` audio capture for the best negotiated format on `channel_id`.
+    fn activate_capture(&mut self, channel_id: u32) {
+        self.state = AudioDvcState::Ready;
+        let Some((fmt, format_no)) = self.common_formats.first().cloned() else {
+            warn!("AUDIO_PLAYBACK_DVC has no common audio formats with client; audio disabled");
+            return;
+        };
+        if !self.enable_pipewire {
+            return;
+        }
+        let Some(sender) = self.sender.clone() else {
+            warn!("AUDIO_PLAYBACK_DVC missing RDP server event sender");
+            return;
+        };
+        let target = AudioWaveTarget::Dynamic {
+            channel_id,
+            format_no,
+            use_wave2: self.client_version >= 8,
+            block_no: 0,
+            sender,
+        };
+        match start_pipewire_capture(&fmt, target, "audio-playback-dvc") {
+            Ok(capture) => {
+                let _ = self.coordinator.install(AudioTransport::Dynamic, capture);
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed starting PipeWire capture for AUDIO_PLAYBACK_DVC");
+            }
+        }
+    }
+}
+
+impl_as_any!(AudioPlaybackDvcServer);
+
+impl DvcProcessor for AudioPlaybackDvcServer {
+    fn channel_name(&self) -> &'static str {
+        AUDIO_PLAYBACK_DVC_NAME
+    }
+
+    fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        let pdu = ServerAudioOutputPdu::AudioFormat(ServerAudioFormatPdu {
+            version: Version::V8,
+            formats: self.formats.clone(),
+        });
+        let Ok(bytes) = encode_vec(&pdu) else {
+            warn!("Failed serializing AUDIO_PLAYBACK_DVC ServerAudioFormats");
+            return Ok(Vec::new());
+        };
+        self.state = AudioDvcState::WaitingForClientFormats;
+        debug!(
+            channel_id,
+            formats = self.formats.len(),
+            "Opened AUDIO_PLAYBACK_DVC; sent ServerAudioFormats"
+        );
+        Ok(vec![Box::new(RawAudioPlaybackPdu {
+            name: "AUDIO_PLAYBACK_DVC::ServerAudioFormats",
+            bytes,
+        })])
+    }
+
+    fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        let Some(&msg_type) = payload.first() else {
+            return Ok(Vec::new());
+        };
+        let Some(body) = payload.get(4..) else {
+            return Ok(Vec::new());
+        };
+
+        match (self.state, msg_type) {
+            (AudioDvcState::WaitingForClientFormats, SNDC_FORMATS) => {
+                let Some(client) = parse_client_audio_formats_body(body) else {
+                    warn!(
+                        len = payload.len(),
+                        "Malformed CLIENT_AUDIO_VERSION_AND_FORMATS on AUDIO_PLAYBACK_DVC"
+                    );
+                    return Ok(Vec::new());
+                };
+                self.client_version = client.version;
+                self.common_formats = intersect_audio_formats(&self.formats, &client.formats);
+                info!(
+                    channel_id,
+                    version = client.version,
+                    flags = format_args!("0x{:08x}", client.flags),
+                    client_formats = client.formats.len(),
+                    common_formats = self.common_formats.len(),
+                    "Negotiated AUDIO_PLAYBACK_DVC formats with client"
+                );
+                debug!(
+                    client_formats = ?client.formats,
+                    common = ?self.common_formats,
+                    "AUDIO_PLAYBACK_DVC format details"
+                );
+                if client.version >= 6 {
+                    self.state = AudioDvcState::WaitingForQualityMode;
+                    Ok(Vec::new())
+                } else {
+                    self.state = AudioDvcState::WaitingForTrainingConfirm;
+                    Ok(Self::build_training_message().into_iter().collect())
+                }
+            }
+            (AudioDvcState::WaitingForQualityMode, SNDC_QUALITYMODE) => {
+                debug!(
+                    channel_id,
+                    "Received AUDIO_PLAYBACK_DVC QualityMode; sending Training"
+                );
+                self.state = AudioDvcState::WaitingForTrainingConfirm;
+                Ok(Self::build_training_message().into_iter().collect())
+            }
+            (
+                AudioDvcState::WaitingForTrainingConfirm | AudioDvcState::WaitingForQualityMode,
+                SNDC_TRAINING,
+            ) => {
+                debug!(channel_id, "Received AUDIO_PLAYBACK_DVC TrainingConfirm");
+                self.activate_capture(channel_id);
+                Ok(Vec::new())
+            }
+            (AudioDvcState::Ready, SNDC_WAVECONFIRM) => {
+                trace!(channel_id, "Received AUDIO_PLAYBACK_DVC WaveConfirm");
+                Ok(Vec::new())
+            }
+            (state, other) => {
+                debug!(
+                    channel_id,
+                    ?state,
+                    msg_type = format_args!("0x{other:02x}"),
+                    "Ignoring unexpected AUDIO_PLAYBACK_DVC PDU"
+                );
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn close(&mut self, channel_id: u32) {
+        debug!(channel_id, "AUDIO_PLAYBACK_DVC channel closed");
+        self.coordinator.stop_if_owner(AudioTransport::Dynamic);
+        self.state = AudioDvcState::Init;
+    }
+}
+
+impl DvcServerProcessor for AudioPlaybackDvcServer {}
+
+impl Drop for AudioPlaybackDvcServer {
+    fn drop(&mut self) {
+        self.coordinator.stop_if_owner(AudioTransport::Dynamic);
+    }
+}
+
+/// Validates `fmt`, initializes the PCM or AAC packetizer, and spawns the `PipeWire` capture thread.
+fn start_pipewire_capture(
+    fmt: &AudioFormat,
+    target: AudioWaveTarget,
+    transport_label: &'static str,
+) -> Result<RunningCapture, String> {
+    let config = PcmConfig {
+        sample_rate: fmt.n_samples_per_sec,
+        channels: fmt.n_channels,
+        bits_per_sample: fmt.bits_per_sample,
+    };
+    if !config.is_valid() {
+        return Err(format!("unsupported negotiated audio format: {config:?}"));
+    }
+
+    let (packetizer, codec_label, bitrate_bps) = if fmt.format == WaveFormat::AAC_MS {
+        let bitrate = fmt
+            .n_avg_bytes_per_sec
+            .saturating_mul(8)
+            .clamp(64_000, 256_000);
+        let encoder = AacEncoder::new(AacEncoderConfig {
+            sample_rate: config.sample_rate,
+            channels: config.channels,
+            bitrate_bps: bitrate,
+        })
+        .map_err(|err| format!("initializing AAC encoder: {err}"))?;
+        (
+            AudioPacketizer::Aac(AacPacketizer::new(config, encoder)),
+            "aac",
+            bitrate,
+        )
+    } else if fmt.format == WaveFormat::PCM {
+        (
+            AudioPacketizer::Pcm(PcmChunker::new(config, MAX_PACKET_FRAMES)),
+            "pcm",
+            config
+                .sample_rate
+                .saturating_mul(u32::from(config.channels))
+                .saturating_mul(u32::from(config.bits_per_sample)),
+        )
+    } else {
+        return Err(format!(
+            "unsupported negotiated wave format: {}",
+            fmt.format
+        ));
+    };
+
+    PW_INIT.call_once(pw::init);
+
+    let target_latency_ms = resolve_audio_latency_ms();
+    let quantum_frames = preferred_quantum_frames(config.sample_rate, target_latency_ms);
+    let (stop_tx, stop_rx) = pw::channel::channel::<ControlMessage>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+    let thread = thread::Builder::new()
+        .name("ferrdp_audio_pw".to_string())
+        .spawn(move || {
+            run_audio_capture_loop(
+                config,
+                packetizer,
+                quantum_frames,
+                target,
+                stop_rx,
+                &ready_tx,
+            );
+        })
+        .map_err(|e| format!("spawning PipeWire audio thread: {e}"))?;
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => {
+            info!(
+                transport = transport_label,
+                codec = codec_label,
+                bitrate_bps,
+                sample_rate = config.sample_rate,
+                channels = config.channels,
+                bits = config.bits_per_sample,
+                quantum_frames,
+                target_latency_ms,
+                "Started low-latency PipeWire audio capture"
+            );
+            Ok(RunningCapture { stop_tx, thread })
+        }
+        Ok(Err(msg)) => {
+            let _ = thread.join();
+            Err(msg)
+        }
+        Err(_) => {
+            let _ = thread.join();
+            Err("PipeWire audio capture thread exited early".to_string())
+        }
+    }
+}
+
 /// State stored inside the `PipeWire` audio stream process callback.
 struct ListenerState {
     /// Target RDP negotiated PCM format used to detect `PipeWire` format/rate mismatches.
     config: PcmConfig,
     /// Active PCM pass-through chunker or AAC-LC frame encoder.
     packetizer: AudioPacketizer,
-    /// Server event channel receiving `RdpsndServerMessage::Wave` packets.
-    sender: mpsc::UnboundedSender<ServerEvent>,
+    /// Destination emitting encoded `MS-RDPEA` waves over static `rdpsnd` or `AUDIO_PLAYBACK_DVC`.
+    target: AudioWaveTarget,
     /// Monotonic capture start instant for true wall-clock `dwAudioTimeStamp` values.
     started_at: Instant,
     /// Whether the first captured callback's frame count has been logged.
@@ -738,16 +1297,7 @@ fn process_audio_buffer(stream: &pw::stream::Stream, state: &mut ListenerState) 
     }
     let now_ms = u32::try_from(state.started_at.elapsed().as_millis() & 0xFFFF_FFFF).unwrap_or(0);
     state.packetizer.push_bytes(pcm, now_ms, |pkt, ts_ms| {
-        if state
-            .sender
-            .send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(
-                pkt.to_vec(),
-                ts_ms,
-            )))
-            .is_err()
-        {
-            warn!("RDP server event channel closed while streaming audio");
-        }
+        state.target.send_wave(pkt, ts_ms);
     });
 }
 
@@ -756,7 +1306,7 @@ fn run_audio_capture_loop(
     config: PcmConfig,
     packetizer: AudioPacketizer,
     quantum_frames: usize,
-    sender: mpsc::UnboundedSender<ServerEvent>,
+    target: AudioWaveTarget,
     stop_rx: pw::channel::Receiver<ControlMessage>,
     ready_tx: &std::sync::mpsc::SyncSender<Result<(), String>>,
 ) {
@@ -805,7 +1355,7 @@ fn run_audio_capture_loop(
     let state = ListenerState {
         config,
         packetizer,
-        sender,
+        target,
         started_at: Instant::now(),
         logged_first_callback: false,
     };
@@ -970,5 +1520,99 @@ mod tests {
             packets.iter().all(|(len, _)| *len > 0 && *len < 1500),
             "each compressed AAC access unit should be compact: {packets:?}"
         );
+    }
+
+    #[test]
+    fn audio_playback_dvc_negotiates_v9_client_and_maps_client_format_index() {
+        let mut server = AudioPlaybackDvcServer {
+            formats: build_offered_formats(true, false, false, 128_000),
+            sender: None,
+            coordinator: AudioCoordinator::new(),
+            state: AudioDvcState::Init,
+            client_version: 8,
+            common_formats: Vec::new(),
+            enable_pipewire: false,
+        };
+
+        let start_msgs = server.start(7).expect("start should succeed");
+        assert_eq!(start_msgs.len(), 1);
+        assert_eq!(server.state, AudioDvcState::WaitingForClientFormats);
+        let mut start_wire = vec![0u8; start_msgs[0].size()];
+        start_msgs[0]
+            .encode(&mut WriteCursor::new(&mut start_wire))
+            .unwrap();
+        assert_eq!(start_wire.first().copied(), Some(SNDC_FORMATS));
+
+        // Build a Windows App-style ClientAudioFormats with wVersion = 9 (beyond ironrdp-rdpsnd V8)
+        // where PCM 44.1 kHz is at client index 0 and AAC_MS 44.1 kHz is at client index 2.
+        let client_fmts = vec![
+            pcm_audio_format(2, 44_100, 16),
+            pcm_audio_format(1, 48_000, 16),
+            aac_audio_format(2, 44_100, 96_000),
+        ];
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u32.to_le_bytes()); // TSSNDCAPS_ALIVE
+        body.extend_from_slice(&0u32.to_le_bytes()); // volume
+        body.extend_from_slice(&0u32.to_le_bytes()); // pitch
+        body.extend_from_slice(&0u16.to_be_bytes()); // dgram_port
+        body.extend_from_slice(&u16::try_from(client_fmts.len()).unwrap().to_le_bytes());
+        body.push(0); // block_no
+        body.extend_from_slice(&9u16.to_le_bytes()); // wVersion = 9
+        body.push(0); // pad
+        for fmt in &client_fmts {
+            body.extend_from_slice(&encode_vec(fmt).unwrap());
+        }
+        let mut pdu = Vec::with_capacity(4 + body.len());
+        pdu.push(SNDC_FORMATS);
+        pdu.push(0);
+        pdu.extend_from_slice(&u16::try_from(body.len()).unwrap().to_le_bytes());
+        pdu.extend_from_slice(&body);
+
+        let reply1 = server.process(7, &pdu).unwrap();
+        assert!(reply1.is_empty());
+        assert_eq!(server.state, AudioDvcState::WaitingForQualityMode);
+        assert_eq!(server.client_version, 9);
+        // Server prefers AAC_MS 44.1 kHz (client wFormatNo = 2) over PCM 44.1 kHz (wFormatNo = 0).
+        assert_eq!(server.common_formats.first().map(|(_, idx)| *idx), Some(2));
+        assert_eq!(
+            server.common_formats.first().map(|(f, _)| f.format),
+            Some(WaveFormat::AAC_MS)
+        );
+
+        // Client sends QualityMode -> server responds with SNDC_TRAINING.
+        let quality_pdu = [SNDC_QUALITYMODE, 0, 4, 0, 2, 0, 0, 0];
+        let training_msgs = server.process(7, &quality_pdu).unwrap();
+        assert_eq!(training_msgs.len(), 1);
+        assert_eq!(server.state, AudioDvcState::WaitingForTrainingConfirm);
+        let mut training_wire = vec![0u8; training_msgs[0].size()];
+        training_msgs[0]
+            .encode(&mut WriteCursor::new(&mut training_wire))
+            .unwrap();
+        assert_eq!(training_wire.first().copied(), Some(SNDC_TRAINING));
+
+        // Client confirms Training -> channel transitions to Ready.
+        let confirm_pdu = [SNDC_TRAINING, 0, 4, 0, 0x87, 0x10, 0, 0];
+        let ready_reply = server.process(7, &confirm_pdu).unwrap();
+        assert!(ready_reply.is_empty());
+        assert_eq!(server.state, AudioDvcState::Ready);
+    }
+
+    #[test]
+    fn audio_playback_dvc_emits_framed_wave2_drdynvc_messages() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut target = AudioWaveTarget::Dynamic {
+            channel_id: 9,
+            format_no: 2,
+            use_wave2: true,
+            block_no: 0,
+            sender: tx,
+        };
+        target.send_wave(&[0xAA, 0xBB, 0xCC, 0xDD], 1234);
+        target.send_wave(&[0x11, 0x22], 1255);
+
+        let ev1 = rx.try_recv().expect("first wave event");
+        let ev2 = rx.try_recv().expect("second wave event");
+        assert!(matches!(ev1, ServerEvent::Drdynvc(ref msgs) if !msgs.is_empty()));
+        assert!(matches!(ev2, ServerEvent::Drdynvc(ref msgs) if !msgs.is_empty()));
     }
 }

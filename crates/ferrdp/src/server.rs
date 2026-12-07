@@ -13,7 +13,7 @@ use tokio::sync::{RwLock as AsyncRwLock, watch};
 use tokio::task::{JoinHandle, LocalSet};
 use tracing::{debug, info, warn};
 
-use crate::audio::PipeWireSoundFactory;
+use crate::audio::{AudioCoordinator, AudioPlaybackDvcFactory, PipeWireSoundFactory};
 use crate::audio_input::AudioInputDvcFactory;
 use crate::auth::{MultiUserValidator, load_user_accounts};
 use crate::clipboard::FerrdpCliprdrFactory;
@@ -358,7 +358,12 @@ async fn handle_connection(
     }
 
     if ctx.config.audio_enabled {
-        builder = builder.with_sound_factory(Some(Box::new(PipeWireSoundFactory::new())));
+        let audio_coordinator = AudioCoordinator::new();
+        builder = builder
+            .with_sound_factory(Some(Box::new(PipeWireSoundFactory::new(
+                audio_coordinator.clone(),
+            ))))
+            .with_dvc_factory(Box::new(AudioPlaybackDvcFactory::new(audio_coordinator)));
     }
     if ctx.config.mic_enabled {
         builder = builder.with_dvc_factory(Box::new(AudioInputDvcFactory));
