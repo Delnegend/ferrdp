@@ -521,6 +521,8 @@ pub struct RdpServer {
     udp_soft_sync_sent: bool,
     /// Authenticated UDP sender waiting on `DYNVC_SOFT_SYNC_RESPONSE` before activating.
     udp_pending_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// Outgoing `DRDYNVC` messages buffered after `SOFT_SYNC_TCP_FLUSHED` until `DYNVC_SOFT_SYNC_RESPONSE`.
+    udp_soft_sync_queue: Vec<SvcMessage>,
     /// Active UDP sender carrying outgoing unframed `DRDYNVC` PDUs (EGFX, DisplayControl, etc.).
     udp_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
 }
@@ -654,6 +656,7 @@ impl RdpServer {
             udp_soft_sync_negotiated: false,
             udp_soft_sync_sent: false,
             udp_pending_tx: None,
+            udp_soft_sync_queue: Vec::new(),
             udp_tx: None,
         }
     }
@@ -1456,6 +1459,7 @@ impl RdpServer {
         let this = Rc::clone(&s);
         let dispatch_udp = async move {
             let mut soft_sync_deadline: Option<tokio::time::Instant> = None;
+            let mut soft_sync_confirm_deadline: Option<tokio::time::Instant> = None;
 
             // Phase 1: wait for the client to complete RDPEUDP + TLS + RDPEMT tunnel creation.
             {
@@ -1473,8 +1477,13 @@ impl RdpServer {
                             this_guard
                                 .maybe_advance_udp_soft_sync(&mut udp_writer, user_channel_id, false)
                                 .await?;
-                            if this_guard.udp_tx.is_none() && !this_guard.udp_soft_sync_sent {
-                                soft_sync_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                            if this_guard.udp_tx.is_none() {
+                                if this_guard.udp_soft_sync_sent {
+                                    soft_sync_confirm_deadline =
+                                        Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                                } else {
+                                    soft_sync_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                                }
                             }
                         }
                         Err(_) => {
@@ -1492,15 +1501,28 @@ impl RdpServer {
             };
 
             loop {
-                let maybe_payload = if let Some(deadline) = soft_sync_deadline {
+                let active_deadline = soft_sync_confirm_deadline.or(soft_sync_deadline);
+                let maybe_payload = if let Some(deadline) = active_deadline {
                     tokio::select! {
                         payload = incoming.recv() => payload,
                         () = tokio::time::sleep_until(deadline) => {
-                            soft_sync_deadline = None;
                             let mut this_guard = this.lock().await;
-                            this_guard
-                                .maybe_advance_udp_soft_sync(&mut udp_writer, user_channel_id, true)
-                                .await?;
+                            if soft_sync_confirm_deadline.is_some() {
+                                soft_sync_confirm_deadline = None;
+                                if this_guard.udp_tx.is_none() && this_guard.udp_soft_sync_sent {
+                                    warn!("DYNVC_SOFT_SYNC_RESPONSE timed out; flushing queued DVC traffic on TCP");
+                                    this_guard.abort_udp_soft_sync(&mut udp_writer, user_channel_id).await?;
+                                }
+                            } else {
+                                soft_sync_deadline = None;
+                                this_guard
+                                    .maybe_advance_udp_soft_sync(&mut udp_writer, user_channel_id, true)
+                                    .await?;
+                                if this_guard.udp_tx.is_none() && this_guard.udp_soft_sync_sent {
+                                    soft_sync_confirm_deadline =
+                                        Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                                }
+                            }
                             continue;
                         }
                     }
@@ -1513,6 +1535,7 @@ impl RdpServer {
                     this_guard.udp_tx = None;
                     this_guard.udp_pending_tx = None;
                     warn!("Reliable UDP tunnel closed; falling back to TCP DRDYNVC");
+                    this_guard.abort_udp_soft_sync(&mut udp_writer, user_channel_id).await?;
                     *rx_guard = None;
                     return core::future::pending::<Result<RunState>>().await;
                 };
@@ -1526,8 +1549,14 @@ impl RdpServer {
                 this_guard
                     .maybe_advance_udp_soft_sync(&mut udp_writer, user_channel_id, false)
                     .await?;
-                if this_guard.udp_tx.is_some() || this_guard.udp_soft_sync_sent {
+                if this_guard.udp_tx.is_some() {
                     soft_sync_deadline = None;
+                    soft_sync_confirm_deadline = None;
+                } else if this_guard.udp_soft_sync_sent {
+                    soft_sync_deadline = None;
+                    if soft_sync_confirm_deadline.is_none() {
+                        soft_sync_confirm_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                    }
                 }
                 if !response_pdus.is_empty() {
                     this_guard
@@ -1938,12 +1967,31 @@ impl RdpServer {
             return Ok(());
         }
 
+        // Per [MS-RDPEDYC] 2.2.5.1, once DYNVC_SOFT_SYNC_REQUEST(SOFT_SYNC_TCP_FLUSHED) has
+        // been sent over TCP, no further DRDYNVC traffic may be sent on TCP. Buffer messages
+        // until DYNVC_SOFT_SYNC_RESPONSE arrives and flush them in exact FIFO order on UDP.
+        if self.udp_soft_sync_sent {
+            self.udp_soft_sync_queue.extend(messages);
+            return Ok(());
+        }
+
         let Some(drdynvc_channel_id) = self.get_channel_id_by_type::<dvc::DrdynvcServer>() else {
             warn!("No DRDYNVC channel, dropping DVC message");
             return Ok(());
         };
         let data = server_encode_svc_messages(messages, drdynvc_channel_id, user_channel_id)?;
         writer.write_all(&data).await?;
+        Ok(())
+    }
+
+    /// Aborts a pending Soft-Sync transition and flushes any buffered `DRDYNVC` messages on TCP.
+    async fn abort_udp_soft_sync(&mut self, writer: &mut impl FramedWrite, user_channel_id: u16) -> Result<()> {
+        self.udp_soft_sync_sent = false;
+        self.udp_pending_tx = None;
+        let queued = core::mem::take(&mut self.udp_soft_sync_queue);
+        if !queued.is_empty() {
+            self.send_drdynvc_messages(queued, writer, user_channel_id).await?;
+        }
         Ok(())
     }
 
@@ -1984,6 +2032,10 @@ impl RdpServer {
                     channels = ?opened,
                     "Activated reliable UDP tunnel for DRDYNVC without Soft-Sync"
                 );
+                let queued = core::mem::take(&mut self.udp_soft_sync_queue);
+                if !queued.is_empty() {
+                    self.send_drdynvc_messages(queued, writer, user_channel_id).await?;
+                }
             }
             return Ok(());
         }
@@ -1992,8 +2044,13 @@ impl RdpServer {
             self.udp_tx = self.udp_pending_tx.take();
             info!(
                 channels = ?opened,
+                buffered = self.udp_soft_sync_queue.len(),
                 "Activated reliable UDP tunnel for DRDYNVC after Soft-Sync confirmation"
             );
+            let queued = core::mem::take(&mut self.udp_soft_sync_queue);
+            if !queued.is_empty() {
+                self.send_drdynvc_messages(queued, writer, user_channel_id).await?;
+            }
             return Ok(());
         }
 

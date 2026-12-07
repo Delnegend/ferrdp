@@ -448,6 +448,9 @@ struct PreparedSubmission {
     use_avc444: bool,
     /// Target quantization parameter for this frame.
     target_qp: u8,
+    /// Any `ResetGraphics` + `CreateSurface` + `MapSurfaceToOutput` PDUs to send atomically
+    /// ahead of the upcoming IDR keyframe.
+    setup_dvc_messages: Vec<ironrdp_dvc::DvcMessage>,
 }
 
 /// Checks whether a boolean environment variable override is explicitly enabled.
@@ -647,15 +650,6 @@ impl EgfxH264Submitter {
             (cid, sid, keyframe, use_avc444, target_qp, setup_msgs)
         };
 
-        if !setup_dvc_messages.is_empty()
-            && let Ok(messages) =
-                encode_dvc_messages(channel_id, setup_dvc_messages, ChannelFlags::SHOW_PROTOCOL)
-        {
-            let _ = sender.send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
-                messages,
-            }));
-        }
-
         Ok(PreparedSubmission {
             gfx_handle,
             sender,
@@ -664,7 +658,48 @@ impl EgfxH264Submitter {
             needs_keyframe,
             use_avc444,
             target_qp,
+            setup_dvc_messages,
         })
+    }
+
+    /// Rolls back keyframe, hash, and unsent surface-setup state when a frame cannot be queued.
+    fn abort_unsubmitted_frame(&mut self, has_setup: bool) {
+        self.force_next_keyframe = true;
+        self.last_frame_hash = None;
+        if has_setup {
+            self.shared.reset_surface_state();
+        }
+    }
+
+    /// Queues an encoded H.264 payload onto `gfx_handle` and drains the resulting EGFX PDUs.
+    fn queue_encoded_frame(
+        gfx_handle: &GfxServerHandle,
+        surface_id: u16,
+        payload: &EncodedEgfxPayload,
+        region: Avc420Region,
+        timestamp_ms: u32,
+    ) -> Option<Vec<ironrdp_dvc::DvcMessage>> {
+        let mut gfx = gfx_handle.lock().ok()?;
+        if !gfx.is_ready() || !gfx.supports_avc420() {
+            return None;
+        }
+        let queued = match payload {
+            EncodedEgfxPayload::Avc420(bytes) => {
+                gfx.send_avc420_frame(surface_id, bytes, &[region], timestamp_ms)
+            }
+            EncodedEgfxPayload::Avc444 { luma, chroma } => gfx.send_avc444_frame(
+                surface_id,
+                luma,
+                std::slice::from_ref(&region),
+                Some(chroma),
+                Some(std::slice::from_ref(&region)),
+                timestamp_ms,
+            ),
+        };
+        queued?;
+        let msgs = gfx.drain_output();
+        drop(gfx);
+        (!msgs.is_empty()).then_some(msgs)
     }
 
     /// Submits a raw desktop frame over EGFX H.264 (`AVC444` when supported, else `AVC420`),
@@ -689,6 +724,7 @@ impl EgfxH264Submitter {
             Err(outcome) => return outcome,
         };
 
+        let has_setup = !prep.setup_dvc_messages.is_empty();
         let force_keyframe = prep.needs_keyframe || self.force_next_keyframe;
         let payload = match self.encode_frame_h264(
             frame,
@@ -699,8 +735,16 @@ impl EgfxH264Submitter {
             prep.target_qp,
         ) {
             Ok(Some(payload)) => payload,
-            Ok(None) => return SubmitOutcome::Sent,
+            Ok(None) => {
+                if has_setup {
+                    self.shared.reset_surface_state();
+                }
+                return SubmitOutcome::Sent;
+            }
             Err(err) => {
+                if has_setup {
+                    self.shared.reset_surface_state();
+                }
                 warn!(error = %err, "H.264 frame encoding failed; falling back to bitmap");
                 return SubmitOutcome::FallbackToBitmap;
             }
@@ -713,45 +757,25 @@ impl EgfxH264Submitter {
                 ("avc444", luma.len().saturating_add(chroma.len()))
             }
         };
-        let dvc_messages = {
-            let Ok(mut gfx) = prep.gfx_handle.lock() else {
-                self.force_next_keyframe = true;
-                self.last_frame_hash = None;
-                return SubmitOutcome::Deferred;
-            };
-            if !gfx.is_ready() || !gfx.supports_avc420() {
-                self.force_next_keyframe = true;
-                self.last_frame_hash = None;
-                return SubmitOutcome::Deferred;
-            }
-            let queued = match &payload {
-                EncodedEgfxPayload::Avc420(bytes) => {
-                    gfx.send_avc420_frame(prep.surface_id, bytes, &[region], timestamp_ms)
-                }
-                EncodedEgfxPayload::Avc444 { luma, chroma } => gfx.send_avc444_frame(
-                    prep.surface_id,
-                    luma,
-                    std::slice::from_ref(&region),
-                    Some(chroma),
-                    Some(std::slice::from_ref(&region)),
-                    timestamp_ms,
-                ),
-            };
-            if queued.is_none() {
-                self.force_next_keyframe = true;
-                self.last_frame_hash = None;
-                return SubmitOutcome::Deferred;
-            }
-            gfx.drain_output()
+        let Some(dvc_messages) = Self::queue_encoded_frame(
+            &prep.gfx_handle,
+            prep.surface_id,
+            &payload,
+            region,
+            timestamp_ms,
+        ) else {
+            self.abort_unsubmitted_frame(has_setup);
+            return SubmitOutcome::Deferred;
         };
 
-        if dvc_messages.is_empty() {
-            self.force_next_keyframe = true;
-            self.last_frame_hash = None;
-            return SubmitOutcome::Deferred;
-        }
+        let mut all_dvc_messages = prep.setup_dvc_messages;
+        all_dvc_messages.extend(dvc_messages);
 
-        match encode_dvc_messages(prep.channel_id, dvc_messages, ChannelFlags::SHOW_PROTOCOL) {
+        match encode_dvc_messages(
+            prep.channel_id,
+            all_dvc_messages,
+            ChannelFlags::SHOW_PROTOCOL,
+        ) {
             Ok(messages) => {
                 self.force_next_keyframe = false;
                 if force_keyframe {

@@ -1527,4 +1527,65 @@ mod tests {
             let _ = std::fs::write(dump_path, &stream);
         }
     }
+
+    #[test]
+    fn encodes_adaptive_qp_and_dual_avc444_streams_cleanly() {
+        let main_cfg = VaapiEncoderConfig {
+            width: 1918,
+            height: 1154,
+            fps: 60,
+            qp: 23,
+            bitrate_bps: 12_000_000,
+            rate_control: VaapiRateControl::Cqp,
+        };
+        let aux_cfg = VaapiEncoderConfig {
+            height: 1168,
+            ..main_cfg
+        };
+        let (Ok(mut main_enc), Ok(mut aux_enc)) = (
+            VaapiH264Encoder::new(main_cfg),
+            VaapiH264Encoder::new(aux_cfg),
+        ) else {
+            return;
+        };
+
+        let w = 1918usize;
+        let mut main_y = vec![40u8; w.saturating_mul(1154)];
+        let main_uv = vec![128u8; w.saturating_mul(1154 / 2)];
+        let mut aux_y = vec![128u8; w.saturating_mul(1168)];
+        let aux_uv = vec![128u8; w.saturating_mul(1168 / 2)];
+        let mut main_stream = Vec::new();
+        let mut aux_stream = Vec::new();
+        let qps = [23u8, 25, 29, 33, 27, 23];
+
+        for frame_idx in 0usize..30 {
+            let qp = qps.get(frame_idx % qps.len()).copied().unwrap_or(23);
+            let row = frame_idx.saturating_mul(16);
+            if let Some(slice) =
+                main_y.get_mut(row.saturating_mul(w)..row.saturating_add(16).saturating_mul(w))
+            {
+                slice.fill(220);
+            }
+            if let Some(slice) =
+                aux_y.get_mut(row.saturating_mul(w)..row.saturating_add(16).saturating_mul(w))
+            {
+                slice.fill(160);
+            }
+            let m = main_enc
+                .encode_nv12_with_qp(&main_y, &main_uv, frame_idx == 0, Some(qp))
+                .unwrap_or_else(|e| panic!("main encode failed on frame {frame_idx}: {e}"));
+            let a = aux_enc
+                .encode_nv12_with_qp(&aux_y, &aux_uv, frame_idx == 0, Some(qp))
+                .unwrap_or_else(|e| panic!("aux encode failed on frame {frame_idx}: {e}"));
+            main_stream.extend_from_slice(&m);
+            aux_stream.extend_from_slice(&a);
+        }
+
+        if let Ok(prefix) = std::env::var("VAAPI_DUMP_DUAL_PREFIX")
+            && !prefix.is_empty()
+        {
+            let _ = std::fs::write(format!("{prefix}_main.h264"), &main_stream);
+            let _ = std::fs::write(format!("{prefix}_aux.h264"), &aux_stream);
+        }
+    }
 }
