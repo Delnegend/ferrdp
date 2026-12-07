@@ -487,21 +487,25 @@ mod tests {
             }
         ));
 
-        let bw_start = mgr.send_bandwidth_start();
-        let bw_stop = mgr.send_bandwidth_stop().expect("paired bandwidth stop");
+        let (bw_start, bw_stop) = mgr
+            .next_bandwidth_burst()
+            .expect("initial paired bandwidth burst");
         assert_eq!(bw_start.sequence_number(), bw_stop.sequence_number());
-        assert!(mgr.send_bandwidth_stop().is_none());
+        assert!(
+            mgr.next_bandwidth_burst().is_none(),
+            "cooldown must prevent immediate repeat"
+        );
 
-        // Idle traffic (< 16 KiB) must not overwrite bandwidth with a misleadingly low kbps.
+        // Idle traffic (< 32 KiB) must not overwrite bandwidth with a misleadingly low kbps.
         let _ = mgr.handle_response(&AutoDetectResponse::BandwidthMeasureResults {
             sequence_number: bw_start.sequence_number(),
             response_type: 0x000B,
             time_delta_ms: 1500,
-            byte_count: 512,
+            byte_count: 16 * 1024,
         });
         assert!(mgr.bandwidth_kbps().is_none());
 
-        // Real burst (>= 16 KiB): 250_000 bytes / 20 ms = 100_000 kbps (100 Mbps).
+        // Real burst (>= 32 KiB): 250_000 bytes / 20 ms = 100_000 kbps (100 Mbps).
         let _ = mgr.handle_response(&AutoDetectResponse::BandwidthMeasureResults {
             sequence_number: bw_start.sequence_number(),
             response_type: 0x000B,
