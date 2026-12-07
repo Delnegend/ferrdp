@@ -39,6 +39,12 @@ mod rdpdr;
 mod rdpdr_webdav;
 /// `MS-RDPEI` multi-touch Dynamic Virtual Channel server.
 mod rdpei;
+/// `MS-RDPEMT` multitransport tunnel framing over TLS-on-`MS-RDPEUDP`.
+#[allow(dead_code)]
+mod rdpemt;
+/// Reliable `MS-RDPEUDP` v1 (`UDP_FECR`) datagram transport.
+#[allow(dead_code)]
+mod rdpeudp;
 /// TCP listener, per-connection `RdpServer` isolation, and shutdown coordination.
 mod server;
 /// TLS certificate loading and automatic self-signed pair generation.
