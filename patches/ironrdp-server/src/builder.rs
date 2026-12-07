@@ -13,7 +13,7 @@ use super::gfx::GfxServerFactory;
 use super::handler::{KeyboardEvent, MouseEvent, RdpServerInputHandler};
 use super::server::{
     ConnectionHandler, CredentialValidator, DvcServerFactory, RdpServer, RdpServerOptions, RdpServerSecurity,
-    SvcServerFactory,
+    SvcServerFactory, UdpBootstrap,
 };
 use crate::{DisplayUpdate, RdpServerDisplayUpdates, SoundServerFactory};
 
@@ -48,6 +48,7 @@ pub struct BuilderDone {
     display_suppressed: Option<Arc<AtomicBool>>,
     autodetect_rtt: Option<Arc<AtomicU32>>,
     honor_client_desktop_size: bool,
+    udp_bootstrap: Option<UdpBootstrap>,
 }
 
 pub struct RdpServerBuilder<State> {
@@ -151,6 +152,7 @@ impl RdpServerBuilder<WantsDisplay> {
                 display_suppressed: None,
                 autodetect_rtt: None,
                 honor_client_desktop_size: false,
+                udp_bootstrap: None,
             },
         }
     }
@@ -175,6 +177,7 @@ impl RdpServerBuilder<WantsDisplay> {
                 display_suppressed: None,
                 autodetect_rtt: None,
                 honor_client_desktop_size: false,
+                udp_bootstrap: None,
             },
         }
     }
@@ -310,6 +313,12 @@ impl RdpServerBuilder<BuilderDone> {
         self
     }
 
+    /// Configures per-connection `MS-RDPBCGR` multitransport UDP bootstrap parameters.
+    pub fn with_udp_bootstrap(mut self, bootstrap: Option<UdpBootstrap>) -> Self {
+        self.state.udp_bootstrap = bootstrap;
+        self
+    }
+
     pub fn build(self) -> RdpServer {
         let mut server = RdpServer::new(
             RdpServerOptions {
@@ -330,6 +339,7 @@ impl RdpServerBuilder<BuilderDone> {
             self.state.svc_factories,
             self.state.display_suppressed,
             self.state.autodetect_rtt,
+            self.state.udp_bootstrap,
         );
         server.set_credential_validator(self.state.credential_validator);
         server

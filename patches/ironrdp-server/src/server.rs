@@ -10,17 +10,20 @@ use ironrdp_acceptor::{Acceptor, AcceptorResult, BeginResult, DesktopSize};
 use ironrdp_async::Framed;
 use ironrdp_cliprdr::CliprdrServer;
 use ironrdp_cliprdr::backend::ClipboardMessage;
-use ironrdp_core::{decode, encode_vec, impl_as_any};
+use ironrdp_core::{Decode as _, ReadCursor, decode, encode_vec, impl_as_any};
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_displaycontrol::server::{DisplayControlHandler, DisplayControlServer};
 use ironrdp_dvc as dvc;
-use ironrdp_pdu::gcc::ChannelName;
+use ironrdp_pdu::gcc::{ChannelName, MultiTransportFlags};
 use ironrdp_pdu::input::InputEventPdu;
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent};
 use ironrdp_pdu::mcs::{SendDataIndication, SendDataRequest};
 use ironrdp_pdu::rdp::capability_sets::{BitmapCodecs, CapabilitySet, CmdFlags, CodecProperty, GeneralExtraFlags};
 pub use ironrdp_pdu::rdp::client_info::Credentials;
-use ironrdp_pdu::rdp::headers::{ServerDeactivateAll, ShareControlPdu};
+use ironrdp_pdu::rdp::headers::{
+    BasicSecurityHeader, BasicSecurityHeaderFlags, ServerDeactivateAll, ShareControlPdu,
+};
+use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu, RequestedProtocol};
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, ServerSetErrorInfoPdu};
 use ironrdp_pdu::x224::X224;
 use ironrdp_pdu::{Action, PduResult, decode_err, mcs, nego, rdp};
@@ -36,7 +39,7 @@ use tokio::net::TcpSocket;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task;
 use tokio_rustls::TlsAcceptor;
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::autodetect::{AutoDetectManager, RttSnapshot};
 use crate::clipboard::CliprdrServerFactory;
@@ -503,6 +506,43 @@ pub struct RdpServer {
     /// so display backends can read a fresh, frame-traffic-independent network
     /// RTT for flow control.
     autodetect_rtt: Arc<AtomicU32>,
+
+    /// Optional per-connection UDP multitransport bootstrap (`RequestID` + cookie + tunnel receiver).
+    udp_bootstrap: Option<UdpBootstrap>,
+    /// Shared handle to the oneshot receiving the authenticated [`UdpTunnel`] once established.
+    udp_tunnel_rx: Arc<Mutex<Option<oneshot::Receiver<UdpTunnel>>>>,
+    /// Shared handle to the incoming UDP `DRDYNVC` PDU receiver (preserved across reactivations).
+    udp_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>>,
+    /// Whether `MultitransportRequestPdu` has already been sent for this TCP connection.
+    udp_request_sent: bool,
+    /// Whether client + server negotiated `SOFT_SYNC_TCP_TO_UDP`.
+    udp_soft_sync_negotiated: bool,
+    /// Whether `DYNVC_SOFT_SYNC_REQUEST` has already been sent over TCP `DRDYNVC`.
+    udp_soft_sync_sent: bool,
+    /// Authenticated UDP sender waiting on `DYNVC_SOFT_SYNC_RESPONSE` before activating.
+    udp_pending_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// Active UDP sender carrying outgoing unframed `DRDYNVC` PDUs (EGFX, DisplayControl, etc.).
+    udp_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+}
+
+/// Authenticated `MS-RDPEMT` reliable UDP tunnel carrying raw unframed `DRDYNVC` PDUs.
+#[derive(Debug)]
+pub struct UdpTunnel {
+    /// Outgoing unframed `DRDYNVC` PDUs (server -> client over UDP).
+    pub tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// Incoming unframed `DRDYNVC` PDUs (client -> server over UDP).
+    pub rx: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+/// Per-connection multitransport bootstrap handle passed to [`RdpServer`].
+#[derive(Debug)]
+pub struct UdpBootstrap {
+    /// Unique request ID advertised in `MultitransportRequestPdu`.
+    pub request_id: u32,
+    /// 16-byte random security cookie advertised in `MultitransportRequestPdu`.
+    pub security_cookie: [u8; 16],
+    /// One-shot channel delivering the authenticated [`UdpTunnel`] once established.
+    pub tunnel_rx: oneshot::Receiver<UdpTunnel>,
 }
 
 #[derive(Debug)]
@@ -560,6 +600,7 @@ impl RdpServer {
         mut svc_factories: Vec<Box<dyn SvcServerFactory>>,
         display_suppressed: Option<Arc<AtomicBool>>,
         autodetect_rtt: Option<Arc<AtomicU32>>,
+        udp_bootstrap: Option<UdpBootstrap>,
     ) -> Self {
         let (ev_sender, ev_receiver) = ServerEvent::create_channel();
         if let Some(cliprdr) = cliprdr_factory.as_mut() {
@@ -606,6 +647,14 @@ impl RdpServer {
                 handle.store(u32::MAX, Ordering::Relaxed);
                 handle
             },
+            udp_bootstrap,
+            udp_tunnel_rx: Arc::new(Mutex::new(None)),
+            udp_rx: Arc::new(Mutex::new(None)),
+            udp_request_sent: false,
+            udp_soft_sync_negotiated: false,
+            udp_soft_sync_sent: false,
+            udp_pending_tx: None,
+            udp_tx: None,
         }
     }
 
@@ -738,7 +787,12 @@ impl RdpServer {
         }
 
         let dcs_backend = DisplayControlBackend::new(Arc::clone(&self.display));
-        let dvc = dvc::DrdynvcServer::new()
+        let dvc_base = if self.udp_bootstrap.is_some() {
+            dvc::DrdynvcServer::new().with_caps_version(dvc::pdu::CapsVersion::V3)
+        } else {
+            dvc::DrdynvcServer::new()
+        };
+        let dvc = dvc_base
             .with_dynamic_channel(AInputHandler {
                 handler: Arc::clone(&self.handler),
             })
@@ -876,6 +930,13 @@ impl RdpServer {
         let capabilities = capabilities::capabilities(&self.opts, size);
         let mut acceptor = Acceptor::new(self.opts.security.flag(), size, capabilities, self.creds.clone());
         acceptor.set_honor_client_desktop_size(self.opts.honor_client_desktop_size);
+        if self.udp_bootstrap.is_some() {
+            acceptor.set_multitransport_flags(Some(
+                MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR
+                    | MultiTransportFlags::TRANSPORT_TYPE_UDP_PREFERRED
+                    | MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP,
+            ));
+        }
 
         self.attach_channels(&mut acceptor);
 
@@ -1245,32 +1306,17 @@ impl RdpServer {
                         let request = build_echo_request(payload)?;
                         let messages =
                             dvc::encode_dvc_messages(echo_channel_id, vec![request], ChannelFlags::SHOW_PROTOCOL)?;
-
-                        let drdynvc_channel_id = self
-                            .get_channel_id_by_type::<dvc::DrdynvcServer>()
-                            .context("DRDYNVC channel not found")?;
-
-                        let data = server_encode_svc_messages(messages, drdynvc_channel_id, user_channel_id)?;
-                        writer.write_all(&data).await?;
+                        self.send_drdynvc_messages(messages, writer, user_channel_id).await?;
                     }
                 },
                 #[cfg(feature = "egfx")]
                 ServerEvent::Egfx(msg) => match msg {
                     EgfxServerMessage::SendMessages { messages } => {
-                        let drdynvc_channel_id = self
-                            .get_channel_id_by_type::<dvc::DrdynvcServer>()
-                            .context("DRDYNVC channel not found")?;
-                        let data = server_encode_svc_messages(messages, drdynvc_channel_id, user_channel_id)?;
-                        writer.write_all(&data).await?;
+                        self.send_drdynvc_messages(messages, writer, user_channel_id).await?;
                     }
                 },
                 ServerEvent::Drdynvc(messages) => {
-                    let Some(drdynvc_channel_id) = self.get_channel_id_by_type::<dvc::DrdynvcServer>() else {
-                        warn!("No DRDYNVC channel, dropping DVC message");
-                        continue;
-                    };
-                    let data = server_encode_svc_messages(messages, drdynvc_channel_id, user_channel_id)?;
-                    writer.write_all(&data).await?;
+                    self.send_drdynvc_messages(messages, writer, user_channel_id).await?;
                 }
                 ServerEvent::Svc { channel_name, messages } => {
                     let channel_id = self.static_channels.iter().find_map(|(type_id, svc)| {
@@ -1320,7 +1366,10 @@ impl RdpServer {
         let mut writer = SharedWriter::new(writer);
         let mut display_writer = writer.clone();
         let mut event_writer = writer.clone();
+        let mut udp_writer = writer.clone();
         let ev_receiver = Arc::clone(&self.ev_receiver);
+        let udp_tunnel_rx = Arc::clone(&self.udp_tunnel_rx);
+        let udp_rx = Arc::clone(&self.udp_rx);
         let s = Rc::new(Mutex::new(self));
 
         let this = Rc::clone(&s);
@@ -1404,10 +1453,95 @@ impl RdpServer {
             }
         };
 
+        let this = Rc::clone(&s);
+        let dispatch_udp = async move {
+            let mut soft_sync_deadline: Option<tokio::time::Instant> = None;
+
+            // Phase 1: wait for the client to complete RDPEUDP + TLS + RDPEMT tunnel creation.
+            {
+                let mut tunnel_rx_guard = udp_tunnel_rx.lock().await;
+                if let Some(ref mut rx) = *tunnel_rx_guard {
+                    match rx.await {
+                        Ok(tunnel) => {
+                            *tunnel_rx_guard = None;
+                            {
+                                let mut rx_slot = udp_rx.lock().await;
+                                *rx_slot = Some(tunnel.rx);
+                            }
+                            let mut this_guard = this.lock().await;
+                            this_guard.udp_pending_tx = Some(tunnel.tx);
+                            this_guard
+                                .maybe_advance_udp_soft_sync(&mut udp_writer, user_channel_id, false)
+                                .await?;
+                            if this_guard.udp_tx.is_none() && !this_guard.udp_soft_sync_sent {
+                                soft_sync_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                            }
+                        }
+                        Err(_) => {
+                            *tunnel_rx_guard = None;
+                            debug!("UDP tunnel bootstrap channel closed before connecting; staying on TCP");
+                        }
+                    }
+                }
+            }
+
+            // Phase 2: pump incoming DRDYNVC PDUs arriving over the authenticated UDP tunnel.
+            let mut rx_guard = udp_rx.lock().await;
+            let Some(ref mut incoming) = *rx_guard else {
+                return core::future::pending::<Result<RunState>>().await;
+            };
+
+            loop {
+                let maybe_payload = if let Some(deadline) = soft_sync_deadline {
+                    tokio::select! {
+                        payload = incoming.recv() => payload,
+                        () = tokio::time::sleep_until(deadline) => {
+                            soft_sync_deadline = None;
+                            let mut this_guard = this.lock().await;
+                            this_guard
+                                .maybe_advance_udp_soft_sync(&mut udp_writer, user_channel_id, true)
+                                .await?;
+                            continue;
+                        }
+                    }
+                } else {
+                    incoming.recv().await
+                };
+
+                let Some(payload) = maybe_payload else {
+                    let mut this_guard = this.lock().await;
+                    this_guard.udp_tx = None;
+                    this_guard.udp_pending_tx = None;
+                    warn!("Reliable UDP tunnel closed; falling back to TCP DRDYNVC");
+                    *rx_guard = None;
+                    return core::future::pending::<Result<RunState>>().await;
+                };
+
+                let mut this_guard = this.lock().await;
+                let response_pdus = if let Some(drdynvc) = this_guard.get_svc_processor::<dvc::DrdynvcServer>() {
+                    drdynvc.process(&payload)?
+                } else {
+                    Vec::new()
+                };
+                this_guard
+                    .maybe_advance_udp_soft_sync(&mut udp_writer, user_channel_id, false)
+                    .await?;
+                if this_guard.udp_tx.is_some() || this_guard.udp_soft_sync_sent {
+                    soft_sync_deadline = None;
+                }
+                if !response_pdus.is_empty() {
+                    this_guard
+                        .send_drdynvc_messages(response_pdus, &mut udp_writer, user_channel_id)
+                        .await?;
+                }
+            }
+        };
+
         let state = tokio::select!(
             state = dispatch_pdu => state,
             state = dispatch_display => state,
             state = dispatch_events => state,
+            state = dispatch_udp => state,
         );
 
         debug!("End of client loop: {state:?}");
@@ -1475,6 +1609,28 @@ impl RdpServer {
                 let response = server_encode_svc_messages(svc_responses, channel_id, result.user_channel_id)?;
                 writer.write_all(&response).await?;
             }
+        }
+
+        if !self.udp_request_sent
+            && let (Some(msg_ch), Some(flags)) = (result.message_channel_id, result.multitransport_flags)
+            && flags.contains(MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR)
+            && let Some(boot) = self.udp_bootstrap.take()
+        {
+            self.udp_soft_sync_negotiated = flags.contains(MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP);
+            let req = encode_multitransport_request(
+                boot.request_id,
+                boot.security_cookie,
+                msg_ch,
+                result.user_channel_id,
+            )?;
+            writer.write_all(&req).await?;
+            *self.udp_tunnel_rx.lock().await = Some(boot.tunnel_rx);
+            self.udp_request_sent = true;
+            info!(
+                request_id = boot.request_id,
+                soft_sync = self.udp_soft_sync_negotiated,
+                "Sent MS-RDPBCGR MultitransportRequestPdu for reliable UDP"
+            );
         }
 
         let mut update_codecs = UpdateEncoderCodecs::new();
@@ -1702,10 +1858,35 @@ impl RdpServer {
     }
 
     fn handle_message_channel_data(&mut self, data: SendDataRequest<'_>) {
-        // The MCS message channel currently carries only the auto-detect
-        // response. It is framed by a Basic Security Header (SEC_AUTODETECT_RSP),
-        // not a Share Control header.
-        match decode::<rdp::autodetect::AutoDetectRspPdu>(data.user_data.as_ref()) {
+        // The MCS message channel carries BasicSecurityHeader-framed PDUs
+        // (Multitransport Response and Auto-Detect Response).
+        let raw = data.user_data.as_ref();
+        if let Ok(sec_hdr) = BasicSecurityHeader::decode(&mut ReadCursor::new(raw))
+            && sec_hdr.flags.contains(BasicSecurityHeaderFlags::TRANSPORT_RSP)
+        {
+            match decode::<MultitransportResponsePdu>(raw) {
+                Ok(pdu) => {
+                    if pdu.is_success() {
+                        info!(
+                            request_id = pdu.request_id,
+                            "Client confirmed multitransport UDP setup (S_OK)"
+                        );
+                    } else {
+                        warn!(
+                            request_id = pdu.request_id,
+                            hr = format_args!("0x{:08x}", pdu.hr_response),
+                            "Client declined multitransport UDP setup; continuing on TCP"
+                        );
+                    }
+                }
+                Err(error) => {
+                    warn!(error = format!("{error:#}"), "Malformed MultitransportResponsePdu");
+                }
+            }
+            return;
+        }
+
+        match decode::<rdp::autodetect::AutoDetectRspPdu>(raw) {
             Ok(pdu) => {
                 if let Some(ref mut ad) = self.autodetect {
                     if let Some(rtt_ms) = ad.handle_response(&pdu.response) {
@@ -1720,6 +1901,119 @@ impl RdpServer {
                 warn!(error = format!("{error:#}"), "Unhandled MCS message channel PDU");
             }
         }
+    }
+
+    /// Sends outgoing `DRDYNVC` messages over the active reliable UDP tunnel when established,
+    /// falling back automatically to the TCP `DRDYNVC` static virtual channel.
+    async fn send_drdynvc_messages(
+        &mut self,
+        messages: Vec<SvcMessage>,
+        writer: &mut impl FramedWrite,
+        user_channel_id: u16,
+    ) -> Result<()> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+
+        if let Some(ref udp_tx) = self.udp_tx {
+            let mut failed_idx = None;
+            for (idx, msg) in messages.iter().enumerate() {
+                let raw = msg.encode_unframed_pdu().context("encoding unframed DRDYNVC PDU for UDP")?;
+                if udp_tx.send(raw).is_err() {
+                    failed_idx = Some(idx);
+                    break;
+                }
+            }
+            let Some(start) = failed_idx else {
+                return Ok(());
+            };
+            warn!("UDP DRDYNVC send failed; falling back to TCP");
+            self.udp_tx = None;
+            let remaining: Vec<SvcMessage> = messages.into_iter().skip(start).collect();
+            let Some(drdynvc_channel_id) = self.get_channel_id_by_type::<dvc::DrdynvcServer>() else {
+                return Ok(());
+            };
+            let data = server_encode_svc_messages(remaining, drdynvc_channel_id, user_channel_id)?;
+            writer.write_all(&data).await?;
+            return Ok(());
+        }
+
+        let Some(drdynvc_channel_id) = self.get_channel_id_by_type::<dvc::DrdynvcServer>() else {
+            warn!("No DRDYNVC channel, dropping DVC message");
+            return Ok(());
+        };
+        let data = server_encode_svc_messages(messages, drdynvc_channel_id, user_channel_id)?;
+        writer.write_all(&data).await?;
+        Ok(())
+    }
+
+    /// Advances the `MS-RDPEDYC` Soft-Sync handshake once the UDP tunnel is connected,
+    /// migrating opened dynamic channels from TCP `DRDYNVC` onto `UDP_FECR`.
+    async fn maybe_advance_udp_soft_sync(
+        &mut self,
+        writer: &mut impl FramedWrite,
+        user_channel_id: u16,
+        force_send: bool,
+    ) -> Result<()> {
+        if self.udp_tx.is_some() || self.udp_pending_tx.is_none() {
+            return Ok(());
+        }
+
+        let Some(drdynvc_channel_id) = self.get_channel_id_by_type::<dvc::DrdynvcServer>() else {
+            return Ok(());
+        };
+
+        let (client_v3, settled, confirmed, opened) = {
+            let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>() else {
+                return Ok(());
+            };
+            (
+                drdynvc.client_caps_version() == Some(dvc::pdu::CapsVersion::V3),
+                drdynvc.all_channels_settled(),
+                drdynvc
+                    .soft_sync_confirmed_tunnels()
+                    .contains(&dvc::pdu::TUNNELTYPE_UDPFECR),
+                drdynvc.opened_channel_ids(),
+            )
+        };
+
+        if !self.udp_soft_sync_negotiated || !client_v3 {
+            if !opened.is_empty() || force_send {
+                self.udp_tx = self.udp_pending_tx.take();
+                info!(
+                    channels = ?opened,
+                    "Activated reliable UDP tunnel for DRDYNVC without Soft-Sync"
+                );
+            }
+            return Ok(());
+        }
+
+        if confirmed {
+            self.udp_tx = self.udp_pending_tx.take();
+            info!(
+                channels = ?opened,
+                "Activated reliable UDP tunnel for DRDYNVC after Soft-Sync confirmation"
+            );
+            return Ok(());
+        }
+
+        if !self.udp_soft_sync_sent && (settled || (force_send && !opened.is_empty())) {
+            let soft_sync_msg = {
+                let Some(drdynvc) = self.get_svc_processor::<dvc::DrdynvcServer>() else {
+                    return Ok(());
+                };
+                drdynvc.build_soft_sync_request(dvc::pdu::TUNNELTYPE_UDPFECR)?
+            };
+            let wire = server_encode_svc_messages(vec![soft_sync_msg], drdynvc_channel_id, user_channel_id)?;
+            writer.write_all(&wire).await?;
+            self.udp_soft_sync_sent = true;
+            info!(
+                channels = ?opened,
+                "Sent DYNVC_SOFT_SYNC_REQUEST to migrate DRDYNVC channels to UDP_FECR"
+            );
+        }
+
+        Ok(())
     }
 
     async fn handle_x224(
@@ -1749,9 +2043,19 @@ impl RdpServer {
                 }
 
                 if let Some(svc) = self.static_channels.get_by_channel_id_mut(data.channel_id) {
+                    let is_drdynvc = svc.channel_name() == dvc::DrdynvcServer::NAME;
                     let response_pdus = svc.process(&data.user_data)?;
-                    let response = server_encode_svc_messages(response_pdus, data.channel_id, user_channel_id)?;
-                    writer.write_all(&response).await?;
+                    if !response_pdus.is_empty() {
+                        if is_drdynvc {
+                            self.send_drdynvc_messages(response_pdus, writer, user_channel_id).await?;
+                        } else {
+                            let response = server_encode_svc_messages(response_pdus, data.channel_id, user_channel_id)?;
+                            writer.write_all(&response).await?;
+                        }
+                    }
+                    if is_drdynvc {
+                        self.maybe_advance_udp_soft_sync(writer, user_channel_id, false).await?;
+                    }
                 } else {
                     warn!(channel_id = data.channel_id, "Unexpected channel received: ID",);
                 }
@@ -1844,6 +2148,30 @@ impl RdpServer {
         debug!(?creds, "Changing credentials");
         self.creds = creds
     }
+}
+
+/// Encode a server-initiated Multitransport Request PDU (`UDP_FECR`) for the MCS message channel.
+fn encode_multitransport_request(
+    request_id: u32,
+    security_cookie: [u8; 16],
+    message_channel_id: u16,
+    user_channel_id: u16,
+) -> Result<Vec<u8>> {
+    let pdu = MultitransportRequestPdu {
+        security_header: BasicSecurityHeader {
+            flags: BasicSecurityHeaderFlags::TRANSPORT_REQ,
+        },
+        request_id,
+        requested_protocol: RequestedProtocol::UdpFecR,
+        security_cookie,
+    };
+    let user_data = encode_vec(&pdu)?.into();
+    let mcs_pdu = SendDataIndication {
+        initiator_id: user_channel_id,
+        channel_id: message_channel_id,
+        user_data,
+    };
+    Ok(encode_vec(&X224(mcs_pdu))?)
 }
 
 /// Encode a server-initiated Auto-Detect Request PDU for the MCS message channel.

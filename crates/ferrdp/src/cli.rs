@@ -165,6 +165,10 @@ pub struct CliArgs {
     #[arg(long = "no-h264")]
     pub no_h264: bool,
 
+    /// Disable `MS-RDPEUDP` reliable UDP transport and keep all `DRDYNVC` traffic on TCP.
+    #[arg(long = "no-udp")]
+    pub no_udp: bool,
+
     /// Dynamically adjust KDE Wayland output mode, `HiDPI` scale, and rotation to match the client
     /// (automatically restored on disconnect).
     #[arg(long = "dynamic-display")]

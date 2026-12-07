@@ -23,6 +23,8 @@ use crate::egfx::{FerrdpGfxFactory, SharedEgfxState};
 use crate::input::{RdpInputBridge, SharedInputSender};
 use crate::rdpdr::RdpdrSvcFactory;
 use crate::rdpei::RdpeiDvcFactory;
+use crate::rdpemt::{UdpTransportRegistry, run_rdpemt_listener};
+use crate::rdpeudp::UdpMuxListener;
 use crate::tls::load_or_generate_tls;
 
 /// Maximum number of queued TCP connections on the listening socket.
@@ -54,6 +56,8 @@ struct ConnectionContext {
     auth_state: Arc<AsyncRwLock<CachedAuthState>>,
     /// Handle to the most recent connection so a new arrival cancels any stale portal prompt.
     latest_reset: Arc<Mutex<Option<SessionResetHandle>>>,
+    /// Optional shared `MS-RDPEMT` UDP multitransport cookie registry.
+    udp_registry: Option<UdpTransportRegistry>,
 }
 
 impl ConnectionContext {
@@ -127,17 +131,16 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
 
     let listen_addr = SocketAddr::new(config.address, config.port);
     let listener = bind_tcp_listener(listen_addr)?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let auth_mode = primary_creds.as_ref().map_or_else(
-        || {
-            if config.system_user_enabled {
-                "TLS+PAM (waiting for Secret Service)".to_string()
-            } else {
-                "waiting for Secret Service".to_string()
-            }
-        },
-        |creds| format!("Hybrid/NLA (user={})", creds.username),
+    let (udp_registry, udp_listener_task) = start_udp_listener(
+        config.udp_enabled,
+        listen_addr,
+        Arc::clone(&tls_identity),
+        shutdown_rx.clone(),
     );
+
+    let auth_mode = describe_auth_mode(primary_creds.as_ref(), config.system_user_enabled);
 
     info!(
         addr = %listen_addr,
@@ -146,6 +149,7 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
         quality = config.quality,
         h264_egfx = config.h264_enabled,
         audio = config.audio_enabled,
+        udp = udp_registry.is_some(),
         "ferrdp listening for RDP connections"
     );
 
@@ -158,9 +162,9 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
             primary_creds,
         })),
         latest_reset: Arc::new(Mutex::new(None)),
+        udp_registry,
     };
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let local = LocalSet::new();
 
     local
@@ -197,10 +201,61 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
             for handle in active_tasks {
                 let _ = handle.await;
             }
+            if let Some(udp_task) = udp_listener_task {
+                let _ = udp_task.await;
+            }
         })
         .await;
 
     Ok(())
+}
+
+/// Formats a human-readable summary of the active startup authentication mode.
+fn describe_auth_mode(primary_creds: Option<&Credentials>, system_user_enabled: bool) -> String {
+    primary_creds.map_or_else(
+        || {
+            if system_user_enabled {
+                "TLS+PAM (waiting for Secret Service)".to_string()
+            } else {
+                "waiting for Secret Service".to_string()
+            }
+        },
+        |creds| format!("Hybrid/NLA (user={})", creds.username),
+    )
+}
+
+/// Optionally binds the `MS-RDPEUDP` v1 listener and spawns the `MS-RDPEMT` tunnel acceptor.
+fn start_udp_listener(
+    enabled: bool,
+    listen_addr: SocketAddr,
+    tls_identity: Arc<TlsIdentityCtx>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> (Option<UdpTransportRegistry>, Option<JoinHandle<()>>) {
+    if !enabled {
+        return (None, None);
+    }
+    match UdpMuxListener::bind(listen_addr, shutdown_rx.clone()) {
+        Ok(mux) => {
+            let bound = mux.local_addr();
+            let registry = UdpTransportRegistry::new();
+            let task = tokio::spawn(run_rdpemt_listener(
+                mux,
+                tls_identity,
+                registry.clone(),
+                shutdown_rx,
+            ));
+            debug!(addr = %bound, "Bound MS-RDPEUDP v1 reliable UDP listener");
+            (Some(registry), Some(task))
+        }
+        Err(err) => {
+            warn!(
+                addr = %listen_addr,
+                error = %err,
+                "Failed binding RDPEUDP listener; continuing in TCP-only mode"
+            );
+            (None, None)
+        }
+    }
 }
 
 /// Binds the TCP listening socket with `SO_REUSEADDR` and `SO_KEEPALIVE`.
@@ -311,6 +366,15 @@ async fn handle_connection(
     if ctx.config.drives_enabled {
         builder = builder.with_svc_factory(Box::new(RdpdrSvcFactory::new()));
     }
+
+    // Register a per-connection (request_id, security_cookie) slot for MS-RDPBCGR UDP
+    // bootstrap; dropping `_udp_pending` on disconnect cleans up any unused entry.
+    let (_udp_pending, udp_bootstrap) =
+        ctx.udp_registry.as_ref().map_or((None, None), |registry| {
+            let (pending, bootstrap) = registry.register_bootstrap();
+            (Some(pending), Some(bootstrap))
+        });
+    builder = builder.with_udp_bootstrap(udp_bootstrap);
 
     let mut server = builder.build();
     if let Some(creds) = auth.primary_creds {

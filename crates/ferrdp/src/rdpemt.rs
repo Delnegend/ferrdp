@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use ironrdp_server::TlsIdentityCtx;
 use ironrdp_server::tokio_rustls::TlsAcceptor;
+use ironrdp_server::{TlsIdentityCtx, UdpBootstrap, UdpTunnel};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
@@ -223,15 +223,6 @@ where
     Ok(())
 }
 
-/// Bidirectional unframed `DRDYNVC` PDU channels bridged to an authenticated `MS-RDPEMT` tunnel.
-#[derive(Debug)]
-pub struct UdpTunnelChannels {
-    /// Sends outgoing raw unframed `DRDYNVC` PDUs over the UDP tunnel.
-    pub tx: mpsc::UnboundedSender<Vec<u8>>,
-    /// Receives incoming raw unframed `DRDYNVC` PDUs from the UDP tunnel.
-    pub rx: mpsc::UnboundedReceiver<Vec<u8>>,
-}
-
 /// Registry key matching an incoming `RDP_TUNNEL_CREATEREQUEST` to a waiting TCP RDP session.
 type PendingKey = (u32, [u8; 16]);
 
@@ -241,7 +232,7 @@ pub struct UdpTransportRegistry {
     /// Monotonic counter generating distinct non-zero request IDs.
     next_request_id: Arc<AtomicU32>,
     /// Active awaiting sessions keyed by `(request_id, security_cookie)`.
-    pending: Arc<Mutex<HashMap<PendingKey, oneshot::Sender<UdpTunnelChannels>>>>,
+    pending: Arc<Mutex<HashMap<PendingKey, oneshot::Sender<UdpTunnel>>>>,
 }
 
 impl UdpTransportRegistry {
@@ -256,7 +247,7 @@ impl UdpTransportRegistry {
 
     /// Registers a new pending UDP tunnel bootstrap entry for a TCP RDP connection.
     #[must_use]
-    pub fn register(&self) -> (UdpPendingRegistration, oneshot::Receiver<UdpTunnelChannels>) {
+    pub fn register(&self) -> (UdpPendingRegistration, oneshot::Receiver<UdpTunnel>) {
         let mut request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         if request_id == 0 {
             request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
@@ -277,12 +268,24 @@ impl UdpTransportRegistry {
         (reg, rx)
     }
 
+    /// Registers a pending slot and packages it as an `ironrdp-server` [`UdpBootstrap`].
+    #[must_use]
+    pub fn register_bootstrap(&self) -> (UdpPendingRegistration, UdpBootstrap) {
+        let (reg, tunnel_rx) = self.register();
+        let bootstrap = UdpBootstrap {
+            request_id: reg.request_id(),
+            security_cookie: reg.security_cookie(),
+            tunnel_rx,
+        };
+        (reg, bootstrap)
+    }
+
     /// Consumes a pending tunnel slot if `(request_id, security_cookie)` matches.
     fn take(
         &self,
         request_id: u32,
         security_cookie: [u8; 16],
-    ) -> Option<oneshot::Sender<UdpTunnelChannels>> {
+    ) -> Option<oneshot::Sender<UdpTunnel>> {
         self.pending
             .lock()
             .ok()
@@ -426,7 +429,7 @@ async fn handle_rdpemt_connection(
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (in_tx, in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     if deliver_tx
-        .send(UdpTunnelChannels {
+        .send(UdpTunnel {
             tx: out_tx,
             rx: in_rx,
         })
@@ -729,5 +732,83 @@ mod tests {
         assert_eq!(got, client_pdu);
 
         let _ = shutdown_tx.send(true);
+    }
+
+    #[test]
+    fn drdynvc_v3_soft_sync_request_and_response_roundtrip() {
+        use ironrdp_core::{decode, encode_vec};
+        use ironrdp_dvc::pdu::{
+            CapabilitiesResponsePdu, CapsVersion, DrdynvcClientPdu, DrdynvcServerPdu,
+            SoftSyncResponsePdu, TUNNELTYPE_UDPFECR,
+        };
+        use ironrdp_dvc::{DrdynvcServer, DvcMessage, DvcProcessor, DvcServerProcessor};
+        use ironrdp_pdu::PduResult;
+        use ironrdp_svc::SvcProcessor as _;
+
+        struct DummyDvc;
+        ironrdp_core::impl_as_any!(DummyDvc);
+        impl DvcProcessor for DummyDvc {
+            fn channel_name(&self) -> &'static str {
+                "Test::Dummy"
+            }
+            fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+                Ok(Vec::new())
+            }
+            fn process(&mut self, _channel_id: u32, _payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+                Ok(Vec::new())
+            }
+        }
+        impl DvcServerProcessor for DummyDvc {}
+
+        let mut dvc = DrdynvcServer::new()
+            .with_caps_version(CapsVersion::V3)
+            .with_dynamic_channel(DummyDvc);
+
+        // Start advertises DYNVC_CAPS_VERSION3.
+        let start_msgs = dvc.start().unwrap();
+        assert_eq!(start_msgs.len(), 1);
+        let caps_bytes = start_msgs[0].encode_unframed_pdu().unwrap();
+        let caps_pdu: DrdynvcServerPdu = decode(&caps_bytes).unwrap();
+        assert!(matches!(
+            caps_pdu,
+            DrdynvcServerPdu::Capabilities(ref c) if c.version() == CapsVersion::V3
+        ));
+
+        // Client replies with Caps V3 -> server issues CreateRequest.
+        let client_caps = encode_vec(&DrdynvcClientPdu::Capabilities(
+            CapabilitiesResponsePdu::new(CapsVersion::V3),
+        ))
+        .unwrap();
+        let create_msgs = dvc.process(&client_caps).unwrap();
+        assert_eq!(create_msgs.len(), 1);
+        assert_eq!(dvc.client_caps_version(), Some(CapsVersion::V3));
+        assert!(!dvc.all_channels_settled());
+
+        // Client accepts channel 0 -> channels are settled.
+        let create_rsp = [0x10, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let _ = dvc.process(&create_rsp).unwrap();
+        assert!(dvc.all_channels_settled());
+        assert_eq!(dvc.opened_channel_ids(), vec![0]);
+
+        // Server builds Soft-Sync Request for UDP_FECR.
+        let soft_sync_msg = dvc.build_soft_sync_request(TUNNELTYPE_UDPFECR).unwrap();
+        let soft_sync_raw = soft_sync_msg.encode_unframed_pdu().unwrap();
+        let decoded_req: DrdynvcServerPdu = decode(&soft_sync_raw).unwrap();
+        match decoded_req {
+            DrdynvcServerPdu::SoftSyncRequest(req) => {
+                assert_eq!(req.channel_lists.len(), 1);
+                assert_eq!(req.channel_lists[0].tunnel_type, TUNNELTYPE_UDPFECR);
+                assert_eq!(req.channel_lists[0].channel_ids, vec![0]);
+            }
+            other => assert_eq!(format!("{other:?}"), "SoftSyncRequest"),
+        }
+
+        // Client confirms Soft-Sync Response for UDP_FECR.
+        let soft_sync_rsp = encode_vec(&DrdynvcClientPdu::SoftSyncResponse(
+            SoftSyncResponsePdu::new(vec![TUNNELTYPE_UDPFECR]),
+        ))
+        .unwrap();
+        let _ = dvc.process(&soft_sync_rsp).unwrap();
+        assert_eq!(dvc.soft_sync_confirmed_tunnels(), &[TUNNELTYPE_UDPFECR]);
     }
 }

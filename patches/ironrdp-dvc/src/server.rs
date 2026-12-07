@@ -125,6 +125,7 @@ pub struct DrdynvcServer {
     dynamic_channels: DynamicChannelAllocator,
     type_id_to_channel_id: BTreeMap<TypeId, u32>,
     caps_version: CapsVersion,
+    client_caps_version: Option<CapsVersion>,
     soft_sync_confirmed_tunnels: Vec<u32>,
 }
 
@@ -151,6 +152,7 @@ impl DrdynvcServer {
             dynamic_channels: DynamicChannelAllocator::new(),
             type_id_to_channel_id: BTreeMap::new(),
             caps_version: CapsVersion::V2,
+            client_caps_version: None,
             soft_sync_confirmed_tunnels: Vec::new(),
         }
     }
@@ -181,6 +183,25 @@ impl DrdynvcServer {
             }],
         ));
         as_svc_msg_with_flag(pdu)
+    }
+
+    /// Returns `true` when at least one dynamic channel is opened and none remain
+    /// in the `Pending` or `Creation` states.
+    pub fn all_channels_settled(&self) -> bool {
+        let mut any_opened = false;
+        for (_, c) in &self.dynamic_channels {
+            match c.state {
+                ChannelState::Pending | ChannelState::Creation => return false,
+                ChannelState::Opened => any_opened = true,
+                ChannelState::CreationFailed(_) => {}
+            }
+        }
+        any_opened
+    }
+
+    /// Returns the `DYNVC_CAPS_RSP` version reported by the client, if received.
+    pub fn client_caps_version(&self) -> Option<CapsVersion> {
+        self.client_caps_version
     }
 
     /// Returns tunnels confirmed by the client via `DYNVC_SOFT_SYNC_RESPONSE`.
@@ -317,6 +338,7 @@ impl SvcProcessor for DrdynvcServer {
         match pdu {
             DrdynvcClientPdu::Capabilities(caps_resp) => {
                 debug!("Got DVC Capabilities Response PDU: {caps_resp:?}");
+                self.client_caps_version = Some(caps_resp.version());
                 for (id, c) in &mut self.dynamic_channels {
                     if c.state != ChannelState::Pending {
                         continue;

@@ -16,6 +16,7 @@ fn run_ferrdp(args: &[&str]) -> io::Result<Output> {
         .env("XDG_DATA_HOME", dir.path())
         .env_remove("FERRDP_DISABLE_H264")
         .env_remove("KRDP_DISABLE_H264")
+        .env_remove("FERRDP_DISABLE_UDP")
         .output()
 }
 
@@ -56,6 +57,7 @@ fn check_config_prints_resolved_settings() {
     assert!(stdout.contains("adaptive_quality=false\n"));
     assert!(stdout.contains("audio=true\n"));
     assert!(stdout.contains("h264_egfx=true\n"));
+    assert!(stdout.contains("udp=true\n"));
     assert!(stdout.contains("auth_configured=true\n"));
 }
 
@@ -68,6 +70,7 @@ fn no_h264_and_no_audio_flags_disable_streams() {
         "secret",
         "--no-h264",
         "--no-audio",
+        "--no-udp",
         "--check-config",
     ])
     .expect("running ferrdp binary");
@@ -75,6 +78,7 @@ fn no_h264_and_no_audio_flags_disable_streams() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("audio=false\n"));
     assert!(stdout.contains("h264_egfx=false\n"));
+    assert!(stdout.contains("udp=false\n"));
 }
 
 #[test]

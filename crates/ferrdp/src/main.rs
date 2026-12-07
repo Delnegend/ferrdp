@@ -40,10 +40,8 @@ mod rdpdr_webdav;
 /// `MS-RDPEI` multi-touch Dynamic Virtual Channel server.
 mod rdpei;
 /// `MS-RDPEMT` multitransport tunnel framing over TLS-on-`MS-RDPEUDP`.
-#[allow(dead_code)]
 mod rdpemt;
 /// Reliable `MS-RDPEUDP` v1 (`UDP_FECR`) datagram transport.
-#[allow(dead_code)]
 mod rdpeudp;
 /// TCP listener, per-connection `RdpServer` isolation, and shutdown coordination.
 mod server;
@@ -82,6 +80,7 @@ async fn main() -> ExitCode {
         println!("mic={}", resolved.mic_enabled);
         println!("drives={}", resolved.drives_enabled);
         println!("h264_egfx={}", resolved.h264_enabled);
+        println!("udp={}", resolved.udp_enabled);
         println!("dynamic_display={}", resolved.dynamic_display);
         println!("multi_monitor={}", resolved.multi_monitor);
         println!("pam_auth={}", resolved.system_user_enabled);

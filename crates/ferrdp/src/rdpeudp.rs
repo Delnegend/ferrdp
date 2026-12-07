@@ -64,8 +64,6 @@ pub const FLAG_DATA: u16 = 0x0008;
 pub const FLAG_FEC: u16 = 0x0010;
 /// `RDPUDP_FEC_HEADER` flag: congestion notification (`RDPUDP_FLAG_CN`).
 pub const FLAG_CN: u16 = 0x0020;
-/// `RDPUDP_FEC_HEADER` flag: congestion window reset (`RDPUDP_FLAG_CWR`).
-pub const FLAG_CWR: u16 = 0x0040;
 /// `RDPUDP_FEC_HEADER` flag: Ack-of-AckVector header follows (`RDPUDP_FLAG_AOA`).
 pub const FLAG_AOA: u16 = 0x0080;
 /// `RDPUDP_FEC_HEADER` flag: lossy mode requested (`RDPUDP_FLAG_SYNLOSSY`).
