@@ -1699,4 +1699,152 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn server_completes_handshake_with_mtu_padded_syn_and_bare_8_byte_ack() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut listener = UdpMuxListener::bind("127.0.0.1:0".parse().unwrap(), shutdown_rx)
+            .expect("bind loopback UDP listener");
+        let server_addr = listener.local_addr();
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_isn = 0x0A0B_0C0Du32;
+        let syn_pkt = RdpeudpPacket {
+            header: FecHeader {
+                sn_source_ack: 0xFFFF_FFFF,
+                receive_window_size: DEFAULT_RECV_WINDOW,
+                flags: FLAG_SYN | FLAG_SYNEX,
+            },
+            syn_data: Some(SynData {
+                initial_seq_num: client_isn,
+                upstream_mtu: MAX_MTU,
+                downstream_mtu: MAX_MTU,
+            }),
+            correlation_id: None,
+            syn_ex: Some(SynDataEx {
+                flags: RDPUDP_VERSION_INFO_VALID,
+                udp_version: 0x0002,
+            }),
+            ack_vector: None,
+            ack_of_acks: None,
+            source_header: None,
+            payload: Bytes::new(),
+        };
+        let mut syn_wire = BytesMut::from(syn_pkt.encode().unwrap().as_ref());
+        syn_wire.resize(usize::from(MAX_MTU), 0);
+        client_sock.send_to(&syn_wire, server_addr).await.unwrap();
+
+        let mut buf = vec![0u8; MAX_UDP_DATAGRAM_BYTES];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut buf))
+            .await
+            .expect("timed out waiting for SYN+ACK")
+            .unwrap();
+        assert_eq!(
+            n,
+            usize::from(MAX_MTU),
+            "SYN+ACK should match 1232-byte MTU-probing client SYN"
+        );
+        let syn_ack = RdpeudpPacket::decode(Bytes::copy_from_slice(&buf[..n])).unwrap();
+        assert_eq!(syn_ack.header.sn_source_ack, client_isn);
+        assert_eq!(
+            syn_ack.syn_ex.map(|ex| ex.udp_version),
+            Some(RDPUDP_PROTOCOL_VERSION_1)
+        );
+        let server_isn = syn_ack.syn_data.unwrap().initial_seq_num;
+
+        // Send Windows mstsc.exe-style bare 8-byte ACK (no AckVector header).
+        let mut bare_ack = BytesMut::with_capacity(FEC_HEADER_LEN);
+        bare_ack.put_u32(server_isn);
+        bare_ack.put_u16(DEFAULT_RECV_WINDOW);
+        bare_ack.put_u16(FLAG_ACK);
+        assert_eq!(bare_ack.len(), 8);
+        client_sock.send_to(&bare_ack, server_addr).await.unwrap();
+
+        let (_peer, mut server_stream) =
+            tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("server must accept bare 8-byte handshake ACK without timing out")
+                .expect("listener remained open");
+
+        // Verify a DATA packet from the client arrives on the accepted stream.
+        let data_pkt = RdpeudpPacket {
+            header: FecHeader {
+                sn_source_ack: server_isn,
+                receive_window_size: DEFAULT_RECV_WINDOW,
+                flags: FLAG_DATA,
+            },
+            syn_data: None,
+            correlation_id: None,
+            syn_ex: None,
+            ack_vector: None,
+            ack_of_acks: None,
+            source_header: Some(SourcePayloadHeader {
+                sn_coded: client_isn.wrapping_add(1),
+                sn_source_start: client_isn.wrapping_add(1),
+            }),
+            payload: Bytes::from_static(b"rdpeudp-ok"),
+        };
+        client_sock
+            .send_to(&data_pkt.encode().unwrap(), server_addr)
+            .await
+            .unwrap();
+
+        let mut received = [0u8; 10];
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            server_stream.read_exact(&mut received),
+        )
+        .await
+        .expect("timed out reading post-handshake DATA")
+        .unwrap();
+        assert_eq!(&received, b"rdpeudp-ok");
+
+        let _ = shutdown_tx.send(true);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn server_does_not_amplify_unpadded_syn_response() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let listener = UdpMuxListener::bind("127.0.0.1:0".parse().unwrap(), shutdown_rx)
+            .expect("bind loopback UDP listener");
+        let server_addr = listener.local_addr();
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let syn_pkt = RdpeudpPacket {
+            header: FecHeader {
+                sn_source_ack: 0xFFFF_FFFF,
+                receive_window_size: DEFAULT_RECV_WINDOW,
+                flags: FLAG_SYN | FLAG_SYNEX,
+            },
+            syn_data: Some(SynData {
+                initial_seq_num: 42,
+                upstream_mtu: MAX_MTU,
+                downstream_mtu: MAX_MTU,
+            }),
+            correlation_id: None,
+            syn_ex: Some(SynDataEx {
+                flags: RDPUDP_VERSION_INFO_VALID,
+                udp_version: RDPUDP_PROTOCOL_VERSION_1,
+            }),
+            ack_vector: None,
+            ack_of_acks: None,
+            source_header: None,
+            payload: Bytes::new(),
+        };
+        let syn_wire = syn_pkt.encode().unwrap();
+        client_sock.send_to(&syn_wire, server_addr).await.unwrap();
+
+        let mut buf = vec![0u8; MAX_UDP_DATAGRAM_BYTES];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut buf))
+            .await
+            .expect("timed out waiting for unpadded SYN+ACK")
+            .unwrap();
+        assert!(
+            n <= syn_wire.len(),
+            "SYN+ACK ({n} bytes) must never amplify a small unpadded SYN ({} bytes)",
+            syn_wire.len()
+        );
+
+        let _ = shutdown_tx.send(true);
+    }
 }

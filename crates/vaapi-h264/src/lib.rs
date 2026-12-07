@@ -1685,6 +1685,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn encodes_adaptive_qp_and_single_stream_avc444_cleanly() {
         let cfg = VaapiEncoderConfig {
             width: 1920,
@@ -1707,8 +1708,14 @@ mod tests {
         let mut interleaved = Vec::new();
         let qps = [24u8, 26, 29, 32, 27, 24];
 
-        // Encode 40 pairs (80 subframes) to exercise frame_num (mod 16) wraparound multiple times.
+        // Encode 40 pairs (80 subframes) crossing frame_num (mod 16) wraparound multiple times,
+        // plus a mid-stream forced keyframe pair at index 20 to verify clean DPB recovery.
+        let mut parsed_sps = None;
+        let mut seq_in_gop = 0u16;
+        let mut poc_in_gop = 0u16;
+
         for frame_idx in 0usize..40 {
+            let force_kf = frame_idx == 0 || frame_idx == 20;
             let qp = qps.get(frame_idx % qps.len()).copied().unwrap_or(24);
             let row = (frame_idx % 40).saturating_mul(24);
             luma_y.fill(24);
@@ -1729,18 +1736,94 @@ mod tests {
                     &luma_uv,
                     &chroma_y,
                     &chroma_uv,
-                    frame_idx == 0,
+                    force_kf,
                     Some(qp),
                 )
                 .unwrap_or_else(|e| panic!("avc444 encode failed on pair {frame_idx}: {e}"));
-            assert!(
-                luma_nal.starts_with(&[0, 0, 0, 1]) || luma_nal.starts_with(&[0, 0, 1]),
-                "luma pair {frame_idx} missing Annex-B start code"
-            );
-            assert!(
-                chroma_nal.starts_with(&[0, 0, 0, 1]) || chroma_nal.starts_with(&[0, 0, 1]),
-                "chroma pair {frame_idx} missing Annex-B start code"
-            );
+
+            let luma_units = bitstream::inspect::split_annex_b_nals(&luma_nal);
+            let chroma_units = bitstream::inspect::split_annex_b_nals(&chroma_nal);
+            assert!(!luma_units.is_empty(), "luma pair {frame_idx} empty");
+            assert!(!chroma_units.is_empty(), "chroma pair {frame_idx} empty");
+
+            if let Some(sps_nal) = luma_units
+                .iter()
+                .copied()
+                .find(|n| n.first().is_some_and(|&h| (h & 0x1f) == 7))
+            {
+                let sps = bitstream::inspect::parse_sps(sps_nal);
+                assert_eq!(
+                    sps.max_num_ref_frames, 2,
+                    "AVC444 SPS must keep max_num_ref_frames == 2 for single-decoder DPB"
+                );
+                parsed_sps = Some(sps);
+            }
+            let sps = parsed_sps.expect("initial AVC444 keyframe must emit SPS");
+
+            let luma_vcl = luma_units
+                .iter()
+                .copied()
+                .find(|n| n.first().is_some_and(|&h| matches!(h & 0x1f, 1 | 5)))
+                .expect("luma pair missing VCL slice NAL");
+            let chroma_vcl = chroma_units
+                .iter()
+                .copied()
+                .find(|n| n.first().is_some_and(|&h| matches!(h & 0x1f, 1 | 5)))
+                .expect("chroma pair missing VCL slice NAL");
+
+            let luma_hdr = bitstream::inspect::parse_slice_header(luma_vcl, sps);
+            let chroma_hdr = bitstream::inspect::parse_slice_header(chroma_vcl, sps);
+
+            if force_kf {
+                assert_eq!(luma_hdr.nal_unit_type, 5, "luma keyframe must be IDR");
+                assert_eq!(luma_hdr.slice_type, 2, "luma keyframe must be I-slice");
+                assert_eq!(luma_hdr.frame_num, 0);
+                assert_eq!(luma_hdr.pic_order_cnt_lsb, 0);
+
+                // Critical MS-RDPEGFX invariant: chroma keyframe MUST NOT be an IDR (nal_unit_type 5),
+                // otherwise it flushes luma from the client's single H.264 decoder DPB.
+                assert_eq!(
+                    chroma_hdr.nal_unit_type, 1,
+                    "chroma keyframe must be non-IDR so luma stays in DPB"
+                );
+                assert!(
+                    chroma_hdr.nal_ref_idc > 0,
+                    "chroma keyframe must remain a DPB reference"
+                );
+                assert_eq!(chroma_hdr.slice_type, 2, "chroma keyframe must be I-slice");
+                assert_eq!(chroma_hdr.frame_num, 1);
+                assert_eq!(chroma_hdr.pic_order_cnt_lsb, 2);
+                seq_in_gop = 2;
+                poc_in_gop = 4;
+            } else {
+                assert_eq!(luma_hdr.nal_unit_type, 1);
+                assert!(luma_hdr.nal_ref_idc > 0);
+                assert_eq!(luma_hdr.slice_type, 0, "luma delta must be P-slice");
+                assert_eq!(luma_hdr.frame_num, seq_in_gop & 0x0f);
+                assert_eq!(luma_hdr.pic_order_cnt_lsb, poc_in_gop & 0xff);
+                assert_eq!(
+                    luma_hdr.ref_pic_list_mod_l0,
+                    Some(vec![(0, 1)]),
+                    "luma P-slice on pair {frame_idx} must reference currPicNum - 2 (previous luma)"
+                );
+
+                let chroma_fn = seq_in_gop.wrapping_add(1) & 0x0f;
+                let chroma_poc = poc_in_gop.wrapping_add(2) & 0xff;
+                assert_eq!(chroma_hdr.nal_unit_type, 1);
+                assert!(chroma_hdr.nal_ref_idc > 0);
+                assert_eq!(chroma_hdr.slice_type, 0, "chroma delta must be P-slice");
+                assert_eq!(chroma_hdr.frame_num, chroma_fn);
+                assert_eq!(chroma_hdr.pic_order_cnt_lsb, chroma_poc);
+                assert_eq!(
+                    chroma_hdr.ref_pic_list_mod_l0,
+                    Some(vec![(0, 1)]),
+                    "chroma P-slice on pair {frame_idx} must reference currPicNum - 2 (previous chroma)"
+                );
+
+                seq_in_gop = seq_in_gop.wrapping_add(2);
+                poc_in_gop = poc_in_gop.wrapping_add(4);
+            }
+
             interleaved.extend_from_slice(&luma_nal);
             interleaved.extend_from_slice(&chroma_nal);
         }
@@ -1750,5 +1833,26 @@ mod tests {
         {
             let _ = std::fs::write(dump_path, &interleaved);
         }
+    }
+
+    #[test]
+    fn rejects_avc444_pair_on_single_ref_avc420_encoder() {
+        let cfg = VaapiEncoderConfig {
+            width: 64,
+            height: 64,
+            fps: 60,
+            qp: 24,
+            bitrate_bps: 2_000_000,
+            rate_control: VaapiRateControl::Cqp,
+        };
+        let Ok(mut avc420_enc) = VaapiH264Encoder::new(cfg) else {
+            return;
+        };
+        let y = vec![64u8; 64 * 64];
+        let uv = vec![128u8; 64 * 32];
+        let err = avc420_enc
+            .encode_nv12_avc444_pair(&y, &uv, &y, &uv, true, None)
+            .expect_err("AVC420 encoder must reject encode_nv12_avc444_pair");
+        assert!(err.contains("new_avc444"), "unexpected error: {err}");
     }
 }

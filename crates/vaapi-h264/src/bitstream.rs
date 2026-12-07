@@ -384,7 +384,236 @@ pub fn build_slice_header(
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::arithmetic_side_effects
+)]
+pub mod inspect {
+    /// Minimal H.264 RBSP bit reader used by unit and GPU bitstream-verification tests.
+    struct BitReader {
+        /// Emulation-prevention-stripped RBSP bytes (excluding the 1-byte NAL header).
+        bytes: Vec<u8>,
+        /// Next bit index to consume.
+        bit_pos: usize,
+    }
+
+    impl BitReader {
+        /// Strips H.264 `00 00 03` emulation-prevention bytes from `nal_payload` (after NAL header).
+        fn from_ebsp(nal_payload: &[u8]) -> Self {
+            let mut rbsp = Vec::with_capacity(nal_payload.len());
+            let mut zeros = 0u8;
+            for &b in nal_payload {
+                if zeros == 2 && b == 0x03 {
+                    zeros = 0;
+                    continue;
+                }
+                rbsp.push(b);
+                if b == 0x00 {
+                    zeros = zeros.saturating_add(1);
+                } else {
+                    zeros = 0;
+                }
+            }
+            Self {
+                bytes: rbsp,
+                bit_pos: 0,
+            }
+        }
+
+        /// Reads one bit from the RBSP stream.
+        fn read_bit(&mut self) -> u32 {
+            let byte_idx = self.bit_pos / 8;
+            let bit_in_byte = 7usize.saturating_sub(self.bit_pos % 8);
+            self.bit_pos = self.bit_pos.saturating_add(1);
+            u32::from((self.bytes[byte_idx] >> bit_in_byte) & 1)
+        }
+
+        /// Reads `count` bits in MSB-first order.
+        fn read_bits(&mut self, count: u8) -> u32 {
+            let mut val = 0u32;
+            for _ in 0..count {
+                val = (val << 1) | self.read_bit();
+            }
+            val
+        }
+
+        /// Reads an unsigned Exp-Golomb code `ue(v)`.
+        fn read_ue(&mut self) -> u32 {
+            let mut leading_zeros = 0u8;
+            while self.read_bit() == 0 {
+                leading_zeros = leading_zeros.saturating_add(1);
+                assert!(leading_zeros < 32, "corrupt ue(v) Exp-Golomb code");
+            }
+            if leading_zeros == 0 {
+                return 0;
+            }
+            let suffix = self.read_bits(leading_zeros);
+            (1u32 << leading_zeros)
+                .saturating_sub(1)
+                .saturating_add(suffix)
+        }
+    }
+
+    /// Splits an Annex-B H.264 byte stream into individual NAL units (each starting with its
+    /// 1-byte NAL header, with the 3- or 4-byte start code removed).
+    pub fn split_annex_b_nals(stream: &[u8]) -> Vec<&[u8]> {
+        let mut starts = Vec::new();
+        let mut i = 0usize;
+        while i < stream.len() {
+            if i + 3 < stream.len()
+                && stream[i] == 0
+                && stream[i + 1] == 0
+                && stream[i + 2] == 0
+                && stream[i + 3] == 1
+            {
+                starts.push((i, i + 4));
+                i += 4;
+            } else if i + 2 < stream.len()
+                && stream[i] == 0
+                && stream[i + 1] == 0
+                && stream[i + 2] == 1
+            {
+                starts.push((i, i + 3));
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        let mut nals = Vec::with_capacity(starts.len());
+        for idx in 0..starts.len() {
+            let payload_start = starts[idx].1;
+            let payload_end = if idx + 1 < starts.len() {
+                starts[idx + 1].0
+            } else {
+                stream.len()
+            };
+            if payload_start < payload_end {
+                nals.push(&stream[payload_start..payload_end]);
+            }
+        }
+        nals
+    }
+
+    /// Subset of parsed SPS fields needed to assert AVC420 / AVC444 DPB invariants.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ParsedSps {
+        /// `profile_idc` (`66` for Constrained Baseline).
+        pub profile_idc: u32,
+        /// `level_idc` (`51` for Level 5.1).
+        pub level_idc: u32,
+        /// `log2_max_frame_num_minus4`.
+        pub log2_max_frame_num_minus4: u32,
+        /// `pic_order_cnt_type`.
+        pub pic_order_cnt_type: u32,
+        /// `log2_max_pic_order_cnt_lsb_minus4`.
+        pub log2_max_pic_order_cnt_lsb_minus4: u32,
+        /// `max_num_ref_frames` (`1` for AVC420, `2` for single-stream interleaved AVC444).
+        pub max_num_ref_frames: u32,
+    }
+
+    /// Parses key fields from a Constrained Baseline SPS NAL unit (`nal[0] & 0x1f == 7`).
+    pub fn parse_sps(nal: &[u8]) -> ParsedSps {
+        assert_eq!(nal[0] & 0x1f, 7, "expected SPS NAL unit");
+        let mut r = BitReader::from_ebsp(&nal[1..]);
+        let profile_idc = r.read_bits(8);
+        let _constraints = r.read_bits(8);
+        let level_idc = r.read_bits(8);
+        let _sps_id = r.read_ue();
+        let log2_max_frame_num_minus4 = r.read_ue();
+        let pic_order_cnt_type = r.read_ue();
+        assert_eq!(pic_order_cnt_type, 0, "expected pic_order_cnt_type == 0");
+        let log2_max_pic_order_cnt_lsb_minus4 = r.read_ue();
+        let max_num_ref_frames = r.read_ue();
+        ParsedSps {
+            profile_idc,
+            level_idc,
+            log2_max_frame_num_minus4,
+            pic_order_cnt_type,
+            log2_max_pic_order_cnt_lsb_minus4,
+            max_num_ref_frames,
+        }
+    }
+
+    /// Subset of parsed H.264 slice-header fields needed to verify single-decoder AVC444 ordering.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ParsedSliceHeader {
+        /// `nal_ref_idc` (`> 0` means the frame is retained as a DPB reference).
+        pub nal_ref_idc: u8,
+        /// `nal_unit_type` (`5` = IDR, `1` = non-IDR slice).
+        pub nal_unit_type: u8,
+        /// Normalized `slice_type % 5` (`0` = P, `2` = I).
+        pub slice_type: u32,
+        /// Parsed `frame_num`.
+        pub frame_num: u16,
+        /// Parsed `idr_pic_id` (present only when `nal_unit_type == 5`).
+        pub idr_pic_id: Option<u32>,
+        /// Parsed `pic_order_cnt_lsb`.
+        pub pic_order_cnt_lsb: u16,
+        /// Reordering commands `(modification_of_pic_nums_idc, value)` when `ref_pic_list_modification_flag_l0 == 1`.
+        pub ref_pic_list_mod_l0: Option<Vec<(u32, u32)>>,
+    }
+
+    /// Parses the slice header of an IDR or non-IDR slice NAL unit using SPS numbering widths.
+    pub fn parse_slice_header(nal: &[u8], sps: ParsedSps) -> ParsedSliceHeader {
+        let nal_ref_idc = (nal[0] >> 5) & 0x03;
+        let nal_unit_type = nal[0] & 0x1f;
+        assert!(
+            nal_unit_type == 1 || nal_unit_type == 5,
+            "expected VCL slice NAL unit (1 or 5), got {nal_unit_type}"
+        );
+        let mut r = BitReader::from_ebsp(&nal[1..]);
+        let _first_mb = r.read_ue();
+        let slice_type = r.read_ue() % 5;
+        let _pps_id = r.read_ue();
+        let frame_num_bits = u8::try_from(sps.log2_max_frame_num_minus4 + 4).unwrap();
+        let frame_num = u16::try_from(r.read_bits(frame_num_bits)).unwrap();
+        let idr_pic_id = if nal_unit_type == 5 {
+            Some(r.read_ue())
+        } else {
+            None
+        };
+        let poc_bits = u8::try_from(sps.log2_max_pic_order_cnt_lsb_minus4 + 4).unwrap();
+        let pic_order_cnt_lsb = u16::try_from(r.read_bits(poc_bits)).unwrap();
+
+        let mut ref_pic_list_mod_l0 = None;
+        if slice_type == 0 {
+            let num_ref_override = r.read_bit();
+            if num_ref_override == 1 {
+                let _num_ref_l0_minus1 = r.read_ue();
+            }
+            let mod_flag = r.read_bit();
+            if mod_flag == 1 {
+                let mut cmds = Vec::new();
+                loop {
+                    let idc = r.read_ue();
+                    if idc == 3 {
+                        break;
+                    }
+                    let val = r.read_ue();
+                    cmds.push((idc, val));
+                }
+                ref_pic_list_mod_l0 = Some(cmds);
+            }
+        }
+
+        ParsedSliceHeader {
+            nal_ref_idc,
+            nal_unit_type,
+            slice_type,
+            frame_num,
+            idr_pic_id,
+            pic_order_cnt_lsb,
+            ref_pic_list_mod_l0,
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
+    use super::inspect::{parse_slice_header, parse_sps, split_annex_b_nals};
     use super::*;
 
     #[test]
@@ -399,18 +628,47 @@ mod tests {
         });
         assert!(sps.bytes.starts_with(&[0, 0, 0, 1, 0x67, 66, 0xC0, 51]));
         assert_eq!(sps.bit_length % 8, 0);
+        let parsed_sps = parse_sps(split_annex_b_nals(&sps.bytes)[0]);
+        assert_eq!(parsed_sps.profile_idc, 66);
+        assert_eq!(parsed_sps.level_idc, 51);
+        assert_eq!(parsed_sps.max_num_ref_frames, 1);
+
+        let avc444_sps = build_sps(SpsParams {
+            width_in_mbs: 120,
+            height_in_mbs: 75,
+            crop_right: 0,
+            crop_bottom: 0,
+            fps: 60,
+            max_num_ref_frames: 2,
+        });
+        let parsed_444_sps = parse_sps(split_annex_b_nals(&avc444_sps.bytes)[0]);
+        assert_eq!(parsed_444_sps.max_num_ref_frames, 2);
 
         let pps = build_pps(24);
         assert!(pps.bytes.starts_with(&[0, 0, 0, 1, 0x68]));
         assert_eq!(pps.bit_length % 8, 0);
 
-        let idr = build_slice_header(SliceKind::Idr, 0, 0, 0, 0);
-        assert!(idr.bytes.starts_with(&[0, 0, 0, 1, 0x65]));
-        assert!(idr.bit_length > 40);
+        let idr = build_slice_header(SliceKind::Idr, 0, 7, 0, 0);
+        let parsed_idr = parse_slice_header(split_annex_b_nals(&idr.bytes)[0], parsed_444_sps);
+        assert_eq!(parsed_idr.nal_unit_type, 5);
+        assert!(parsed_idr.nal_ref_idc > 0);
+        assert_eq!(parsed_idr.slice_type, 2);
+        assert_eq!(parsed_idr.frame_num, 0);
+        assert_eq!(parsed_idr.idr_pic_id, Some(7));
+        assert_eq!(parsed_idr.pic_order_cnt_lsb, 0);
+        assert!(parsed_idr.ref_pic_list_mod_l0.is_none());
 
+        // Non-IDR intra slice must keep nal_unit_type == 1 (never 5) and nal_ref_idc > 0 so the
+        // preceding luma IDR stays alive in the client's single H.264 decoder DPB.
         let intra_non_idr = build_slice_header(SliceKind::IntraNonIdr, 1, 0, 2, 0);
-        assert!(intra_non_idr.bytes.starts_with(&[0, 0, 0, 1, 0x61]));
-        assert!(intra_non_idr.bit_length > 40);
+        let parsed_intra =
+            parse_slice_header(split_annex_b_nals(&intra_non_idr.bytes)[0], parsed_444_sps);
+        assert_eq!(parsed_intra.nal_unit_type, 1);
+        assert!(parsed_intra.nal_ref_idc > 0);
+        assert_eq!(parsed_intra.slice_type, 2);
+        assert_eq!(parsed_intra.frame_num, 1);
+        assert!(parsed_intra.idr_pic_id.is_none());
+        assert_eq!(parsed_intra.pic_order_cnt_lsb, 2);
 
         let p_slice = build_slice_header(
             SliceKind::P {
@@ -421,9 +679,12 @@ mod tests {
             2,
             0,
         );
-        assert!(p_slice.bytes.starts_with(&[0, 0, 0, 1, 0x41]));
-        assert!(p_slice.bit_length > 40);
+        let parsed_p = parse_slice_header(split_annex_b_nals(&p_slice.bytes)[0], parsed_sps);
+        assert_eq!(parsed_p.nal_unit_type, 1);
+        assert_eq!(parsed_p.slice_type, 0);
+        assert!(parsed_p.ref_pic_list_mod_l0.is_none());
 
+        // AVC444 delta subframe must reorder RefPicList0[0] to currPicNum - 2 (idc=0, val=1).
         let p_reordered = build_slice_header(
             SliceKind::P {
                 ref_pic_num_delta: Some(2),
@@ -433,7 +694,13 @@ mod tests {
             4,
             0,
         );
-        assert!(p_reordered.bytes.starts_with(&[0, 0, 0, 1, 0x41]));
-        assert!(p_reordered.bit_length > p_slice.bit_length);
+        let parsed_reordered =
+            parse_slice_header(split_annex_b_nals(&p_reordered.bytes)[0], parsed_444_sps);
+        assert_eq!(parsed_reordered.nal_unit_type, 1);
+        assert!(parsed_reordered.nal_ref_idc > 0);
+        assert_eq!(parsed_reordered.slice_type, 0);
+        assert_eq!(parsed_reordered.frame_num, 2);
+        assert_eq!(parsed_reordered.pic_order_cnt_lsb, 4);
+        assert_eq!(parsed_reordered.ref_pic_list_mod_l0, Some(vec![(0, 1)]));
     }
 }

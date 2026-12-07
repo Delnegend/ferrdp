@@ -1430,4 +1430,118 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn edge_pad_rows_repeats_last_row_for_non_16_aligned_heights() {
+        let stride = 8usize;
+        let src_rows = 4usize;
+        let dst_rows = 7usize;
+        let mut plane = vec![0u8; stride * dst_rows];
+        for r in 0..src_rows {
+            let start = r * stride;
+            for c in 0..stride {
+                plane[start + c] = u8::try_from(r * 10 + c).unwrap();
+            }
+        }
+        edge_pad_rows(&mut plane, stride, src_rows, dst_rows);
+        let expected_last = &plane[(src_rows - 1) * stride..src_rows * stride].to_vec();
+        for r in src_rows..dst_rows {
+            assert_eq!(
+                &plane[r * stride..(r + 1) * stride],
+                expected_last.as_slice(),
+                "padded row {r} should repeat row {}",
+                src_rows - 1
+            );
+        }
+        // Edge no-ops must never panic.
+        edge_pad_rows(&mut plane, stride, 0, dst_rows);
+        edge_pad_rows(&mut plane, stride, dst_rows, dst_rows);
+        edge_pad_rows(&mut plane, 0, src_rows, dst_rows);
+    }
+
+    #[test]
+    fn encodes_non_16_aligned_avc444_delta_frames_and_falls_back_on_openh264() {
+        // 128x104 has height % 16 == 8 (same alignment class as 1920x1080 -> aux_h = 1088).
+        let width = 128u16;
+        let height = 104u16;
+        let stride = usize::from(width) * 4;
+        let mut frame = vec![0u8; stride * usize::from(height)];
+
+        for enable_vaapi in [false, true] {
+            let mut submitter = EgfxH264Submitter::new_with_options(
+                SharedEgfxState::new(),
+                75,
+                true,
+                enable_vaapi,
+                true,
+            );
+
+            for step in 0u8..4 {
+                for (idx, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    px[0] = u8::try_from((idx + usize::from(step) * 37) % 251).unwrap_or(0);
+                    px[1] = step.wrapping_mul(53);
+                    px[2] = 200u8.wrapping_sub(step.wrapping_mul(41));
+                    px[3] = 255;
+                }
+                let raw = RawVideoFrame {
+                    src_width: width,
+                    src_height: height,
+                    dst_width: width,
+                    dst_height: height,
+                    pixel_format: PixelFormat::BgrX32,
+                    bytes: &frame,
+                    stride,
+                };
+                let payload = submitter
+                    .encode_frame_h264(&raw, width, height, step == 0, true, 24)
+                    .expect("non-16-aligned encode should succeed")
+                    .expect("distinct frame should emit bitstream");
+
+                if enable_vaapi && submitter.backend_name() == "vaapi" {
+                    assert!(
+                        matches!(payload, EncodedEgfxPayload::Avc444 { .. }),
+                        "VA-API should emit single-stream AVC444 on step {step}"
+                    );
+                } else {
+                    // OpenH264 must never emit dual un-interleaved AVC444 streams.
+                    assert!(
+                        matches!(payload, EncodedEgfxPayload::Avc420(_)),
+                        "OpenH264 fallback must stay on AVC420 on step {step}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preferred_capabilities_advertises_v10_7_through_v10_2_and_v8() {
+        let handler = FerrdpGfxHandler {
+            shared: SharedEgfxState::new(),
+        };
+        let caps = handler.preferred_capabilities();
+        assert!(matches!(caps.first(), Some(CapabilitySet::V10_7 { .. })));
+        assert!(
+            caps.iter()
+                .any(|c| matches!(c, CapabilitySet::V10_6 { .. }))
+        );
+        assert!(
+            caps.iter()
+                .any(|c| matches!(c, CapabilitySet::V10_5 { .. }))
+        );
+        assert!(
+            caps.iter()
+                .any(|c| matches!(c, CapabilitySet::V10_4 { .. }))
+        );
+        assert!(
+            caps.iter()
+                .any(|c| matches!(c, CapabilitySet::V10_3 { .. }))
+        );
+        assert!(
+            caps.iter()
+                .any(|c| matches!(c, CapabilitySet::V10_2 { .. }))
+        );
+        assert!(caps.iter().any(|c| matches!(c, CapabilitySet::V10 { .. })));
+        assert!(caps.iter().any(|c| matches!(c, CapabilitySet::V8_1 { .. })));
+        assert!(matches!(caps.last(), Some(CapabilitySet::V8 { .. })));
+    }
 }
