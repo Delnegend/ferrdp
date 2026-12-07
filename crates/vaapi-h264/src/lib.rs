@@ -134,8 +134,8 @@ pub struct VaapiH264Encoder {
     ref_slot: usize,
     /// `frame_num` of the most recently encoded reference picture (`0..16`).
     last_frame_num: u16,
-    /// `pic_order_cnt_lsb` of the most recently encoded reference picture (`0..256`).
-    last_poc: u16,
+    /// Monotonic full `PicOrderCnt` of the most recently encoded reference picture (`0, 2, 4, ...`).
+    last_poc: i32,
     /// Monotonically incrementing `idr_pic_id` across IDR keyframes.
     next_idr_pic_id: u16,
     /// Device and driver identification metadata.
@@ -156,8 +156,8 @@ struct FrameSubmitParams {
     prev_recon: VASurfaceID,
     /// H.264 `frame_num` modulo 16.
     frame_num: u16,
-    /// H.264 `pic_order_cnt_lsb` modulo 256.
-    poc: u16,
+    /// Monotonic full H.264 `PicOrderCnt` (`0, 2, 4, ...`), masked `& 0xff` for `pic_order_cnt_lsb`.
+    poc: i32,
     /// H.264 `idr_pic_id` (used only when `is_idr` is true).
     idr_pic_id: u16,
 }
@@ -242,13 +242,10 @@ impl VaapiH264Encoder {
         let (frame_num, poc, idr_pic_id) = if is_idr {
             let id = self.next_idr_pic_id;
             self.next_idr_pic_id = self.next_idr_pic_id.wrapping_add(1);
-            (0u16, 0u16, id)
+            (0u16, 0i32, id)
         } else {
-            (
-                self.last_frame_num.wrapping_add(1) & 0x0f,
-                self.last_poc.wrapping_add(2) & 0xff,
-                0u16,
-            )
+            let next_poc = self.last_poc.checked_add(2).unwrap_or(0);
+            (self.last_frame_num.wrapping_add(1) & 0x0f, next_poc, 0u16)
         };
 
         let curr_slot = if is_idr {
@@ -295,11 +292,12 @@ impl VaapiH264Encoder {
                 .push(self.create_buffer_from_ref(VAEncPictureParameterBufferType, &mut pic)?);
 
             if (self.packed_headers & VA_ENC_PACKED_HEADER_SLICE) != 0 {
+                let poc_lsb = u16::try_from(params.poc & 0xff).unwrap_or(0);
                 let slice_hdr = build_slice_header(
                     params.is_idr,
                     params.frame_num,
                     params.idr_pic_id,
-                    params.poc,
+                    poc_lsb,
                     0,
                 );
                 self.push_packed_header(
@@ -839,8 +837,8 @@ impl VaapiH264Encoder {
             picture_id: params.curr_recon,
             frame_idx: u32::from(params.frame_num),
             flags: 0,
-            TopFieldOrderCnt: i32::from(params.poc),
-            BottomFieldOrderCnt: i32::from(params.poc),
+            TopFieldOrderCnt: params.poc,
+            BottomFieldOrderCnt: params.poc,
             va_reserved: [0; 4],
         };
         for slot in &mut pic.ReferenceFrames {
@@ -851,8 +849,8 @@ impl VaapiH264Encoder {
                 picture_id: params.prev_recon,
                 frame_idx: u32::from(self.last_frame_num),
                 flags: VA_PICTURE_H264_SHORT_TERM_REFERENCE,
-                TopFieldOrderCnt: i32::from(self.last_poc),
-                BottomFieldOrderCnt: i32::from(self.last_poc),
+                TopFieldOrderCnt: self.last_poc,
+                BottomFieldOrderCnt: self.last_poc,
                 va_reserved: [0; 4],
             };
         }
@@ -892,7 +890,7 @@ impl VaapiH264Encoder {
         slice_param.slice_type = if params.is_idr { 2 } else { 0 };
         slice_param.pic_parameter_set_id = 0;
         slice_param.idr_pic_id = params.idr_pic_id;
-        slice_param.pic_order_cnt_lsb = params.poc;
+        slice_param.pic_order_cnt_lsb = u16::try_from(params.poc & 0xff).unwrap_or(0);
 
         for slot in &mut slice_param.RefPicList0 {
             *slot = invalid_va_pic_h264();
@@ -905,8 +903,8 @@ impl VaapiH264Encoder {
                 picture_id: params.prev_recon,
                 frame_idx: u32::from(self.last_frame_num),
                 flags: VA_PICTURE_H264_SHORT_TERM_REFERENCE,
-                TopFieldOrderCnt: i32::from(self.last_poc),
-                BottomFieldOrderCnt: i32::from(self.last_poc),
+                TopFieldOrderCnt: self.last_poc,
+                BottomFieldOrderCnt: self.last_poc,
                 va_reserved: [0; 4],
             };
         }
@@ -1453,6 +1451,55 @@ mod tests {
             total_bytes / 60,
         );
         if let Ok(dump_path) = std::env::var("VAAPI_DUMP_H264")
+            && !dump_path.is_empty()
+        {
+            let _ = std::fs::write(dump_path, &stream);
+        }
+    }
+
+    #[test]
+    fn encodes_300_continuous_p_frames_across_poc_wraparound() {
+        let width = 320u16;
+        let height = 240u16;
+        let cfg = VaapiEncoderConfig {
+            width,
+            height,
+            fps: 60,
+            qp: 24,
+            bitrate_bps: 4_000_000,
+            rate_control: VaapiRateControl::Cqp,
+        };
+        let Ok(mut enc) = VaapiH264Encoder::new(cfg) else {
+            return;
+        };
+
+        let w = usize::from(width);
+        let h = usize::from(height);
+        let mut y = vec![16u8; w.saturating_mul(h)];
+        let uv = vec![128u8; w.saturating_mul(h / 2)];
+        let mut stream = Vec::new();
+
+        for frame_idx in 0u32..300 {
+            y.fill(16);
+            // Encode a bright band whose Y coordinate advances strictly monotonically.
+            let band_y = usize::try_from(frame_idx % 200).unwrap_or(0);
+            for row in band_y..band_y.saturating_add(24) {
+                let start = row.saturating_mul(w);
+                if let Some(slice) = y.get_mut(start..start.saturating_add(w)) {
+                    slice.fill(235);
+                }
+            }
+            let nal = enc
+                .encode_nv12(&y, &uv, frame_idx == 0)
+                .unwrap_or_else(|e| panic!("encode failed on frame {frame_idx}: {e}"));
+            assert!(
+                nal.starts_with(&[0, 0, 0, 1]) || nal.starts_with(&[0, 0, 1]),
+                "frame {frame_idx} missing Annex-B start code"
+            );
+            stream.extend_from_slice(&nal);
+        }
+
+        if let Ok(dump_path) = std::env::var("VAAPI_DUMP_300_H264")
             && !dump_path.is_empty()
         {
             let _ = std::fs::write(dump_path, &stream);

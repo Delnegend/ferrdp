@@ -274,6 +274,8 @@ pub struct EgfxH264Submitter {
     scale_map: ScaleMap,
     /// 128-bit fingerprint of the last encoded YUV frame for duplicate-frame skipping.
     last_frame_hash: Option<(u64, u64)>,
+    /// Set when an encoded H.264 frame could not be transmitted so the next frame forces an IDR.
+    force_next_keyframe: bool,
     /// Reusable full-range Y plane buffer shared by both VA-API (NV12) and `OpenH264` (I420).
     y_plane: Vec<u8>,
     /// Reusable interleaved UV plane buffer used by the VA-API NV12 backend.
@@ -322,6 +324,7 @@ impl EgfxH264Submitter {
             encoded_size: (0, 0),
             scale_map: ScaleMap::default(),
             last_frame_hash: None,
+            force_next_keyframe: false,
             y_plane: Vec::new(),
             uv_plane: Vec::new(),
             u_plane: Vec::new(),
@@ -374,8 +377,9 @@ impl EgfxH264Submitter {
                 return Err(SubmitOutcome::Deferred);
             };
 
+            // Skip the very first sample because frame 0 includes client decoder cold-start latency.
             if let Some(qoe) = gfx.qoe_snapshot()
-                && qoe.total_rtt_samples > 0
+                && qoe.total_rtt_samples >= 2
             {
                 gfx.set_max_frames_in_flight(compute_bdp_window(qoe.avg_rtt_ms));
             }
@@ -456,7 +460,8 @@ impl EgfxH264Submitter {
             Err(outcome) => return outcome,
         };
 
-        let h264_bytes = match self.encode_frame_h264(frame, enc_w, enc_h, prep.needs_keyframe) {
+        let force_keyframe = prep.needs_keyframe || self.force_next_keyframe;
+        let h264_bytes = match self.encode_frame_h264(frame, enc_w, enc_h, force_keyframe) {
             Ok(Some(bytes)) if !bytes.is_empty() => bytes,
             Ok(None) => return SubmitOutcome::Sent,
             Ok(_) => return SubmitOutcome::Deferred,
@@ -469,27 +474,36 @@ impl EgfxH264Submitter {
         let region = Avc420Region::full_frame(enc_w, enc_h, quality_to_qp(self.quality));
         let dvc_messages = {
             let Ok(mut gfx) = prep.gfx_handle.lock() else {
+                self.force_next_keyframe = true;
+                self.last_frame_hash = None;
                 return SubmitOutcome::Deferred;
             };
             if !gfx.is_ready() || !gfx.supports_avc420() {
+                self.force_next_keyframe = true;
+                self.last_frame_hash = None;
                 return SubmitOutcome::Deferred;
             }
             if gfx
                 .send_avc420_frame(prep.surface_id, &h264_bytes, &[region], timestamp_ms)
                 .is_none()
             {
+                self.force_next_keyframe = true;
+                self.last_frame_hash = None;
                 return SubmitOutcome::Deferred;
             }
             gfx.drain_output()
         };
 
         if dvc_messages.is_empty() {
+            self.force_next_keyframe = true;
+            self.last_frame_hash = None;
             return SubmitOutcome::Deferred;
         }
 
         match encode_dvc_messages(prep.channel_id, dvc_messages, ChannelFlags::SHOW_PROTOCOL) {
             Ok(messages) => {
-                if prep.needs_keyframe {
+                self.force_next_keyframe = false;
+                if force_keyframe {
                     info!(
                         backend = self.backend_name(),
                         surface_id = prep.surface_id,
@@ -798,18 +812,19 @@ fn fingerprint_slices(slices: &[&[u8]]) -> (u64, u64) {
 }
 
 /// Sizes the in-flight frame window from measured RTT (Bandwidth-Delay Product at 60 fps),
-/// floored at 2 frames to avoid stop-and-wait stalls and capped at 16 frames.
+/// floored at 2 frames to avoid stop-and-wait stalls and capped at 6 frames to prevent
+/// multi-hundred-millisecond interactive rubber-banding.
 pub fn compute_bdp_window(avg_rtt_ms: f32) -> u32 {
     if !avg_rtt_ms.is_finite() || avg_rtt_ms <= 0.0 {
         return 2;
     }
     let bdp = avg_rtt_ms * 0.06;
-    for frames in 2u16..=16 {
+    for frames in 2u16..=6 {
         if bdp <= f32::from(frames) {
             return u32::from(frames);
         }
     }
-    16
+    6
 }
 
 /// Maps quality (0..=100) to an `OpenH264` target bitrate (1 Mbps .. 20 Mbps).
@@ -835,7 +850,7 @@ mod tests {
         assert_eq!(compute_bdp_window(2.0), 2);
         assert_eq!(compute_bdp_window(40.0), 3);
         assert_eq!(compute_bdp_window(100.0), 6);
-        assert_eq!(compute_bdp_window(500.0), 16);
+        assert_eq!(compute_bdp_window(500.0), 6);
     }
 
     #[test]

@@ -389,13 +389,23 @@ fn handle_param_changed(
     state.height = height;
     state.pixel_format = pixfmt;
 
-    if let Ok(meta_bytes) = pw_cursor::build_cursor_meta_param()
-        && let Some(meta_pod) = Pod::from_bytes(&meta_bytes)
+    let cursor_meta_bytes = pw_cursor::build_cursor_meta_param().ok();
+    let header_meta_bytes = pw_cursor::build_header_meta_param().ok();
+    let mut meta_params: Vec<&Pod> = Vec::with_capacity(2);
+    if let Some(ref bytes) = cursor_meta_bytes
+        && let Some(pod) = Pod::from_bytes(bytes)
     {
-        let mut meta_params = [meta_pod];
-        if let Err(err) = stream.update_params(&mut meta_params) {
-            warn!(error = %err, "Failed requesting SPA_META_Cursor metadata on PipeWire stream");
-        }
+        meta_params.push(pod);
+    }
+    if let Some(ref bytes) = header_meta_bytes
+        && let Some(pod) = Pod::from_bytes(bytes)
+    {
+        meta_params.push(pod);
+    }
+    if !meta_params.is_empty()
+        && let Err(err) = stream.update_params(&mut meta_params)
+    {
+        warn!(error = %err, "Failed requesting PipeWire cursor/header metadata");
     }
 
     let desktop = state
