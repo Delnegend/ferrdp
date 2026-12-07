@@ -1,7 +1,12 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-exclude = ["patches/ironrdp-pdu", "patches/ironrdp-server"]
+exclude = [
+    "patches/ironrdp-acceptor",
+    "patches/ironrdp-dvc",
+    "patches/ironrdp-pdu",
+    "patches/ironrdp-server",
+]
 default-members = ["crates/ferrdp"]
 
 [workspace.package]
@@ -71,6 +76,8 @@ as_conversions = "deny"
 missing_docs = "deny"
 
 [patch.crates-io]
+ironrdp-acceptor = { path = "patches/ironrdp-acceptor" }
+ironrdp-dvc = { path = "patches/ironrdp-dvc" }
 ironrdp-pdu = { path = "patches/ironrdp-pdu" }
 ironrdp-server = { path = "patches/ironrdp-server" }
 
