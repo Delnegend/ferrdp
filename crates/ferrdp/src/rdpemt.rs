@@ -360,7 +360,7 @@ pub async fn run_rdpemt_listener(
             if let Err(err) =
                 handle_rdpemt_connection(peer, stream, tls_acceptor, reg, conn_shutdown).await
             {
-                debug!(peer = %peer, error = %err, "RDPEMT UDP tunnel closed");
+                warn!(peer = %peer, error = format!("{err:#}"), "RDPEMT UDP tunnel failed");
             }
         });
     }

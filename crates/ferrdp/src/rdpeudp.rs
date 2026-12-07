@@ -20,7 +20,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 /// Fixed size of `RDPUDP_FEC_HEADER` in bytes.
 pub const FEC_HEADER_LEN: usize = 8;
@@ -759,7 +759,7 @@ async fn run_server_session(
         raw_syn_ack
     };
 
-    debug!(
+    info!(
         peer = %peer,
         syn_len = syn_raw_len,
         syn_flags = format_args!("0x{:04x}", syn_pkt.header.flags),
@@ -773,7 +773,7 @@ async fn run_server_session(
     );
 
     if let Err(err) = socket.send_to(&syn_ack_wire, peer).await {
-        debug!(peer = %peer, error = %err, "Failed sending RDPEUDP SYN+ACK");
+        warn!(peer = %peer, error = %err, "Failed sending RDPEUDP SYN+ACK");
         return;
     }
 
@@ -788,7 +788,7 @@ async fn run_server_session(
     let (peer_recv_window, first_ack_pkt) = loop {
         tokio::select! {
             () = &mut handshake_timeout => {
-                debug!(peer = %peer, "RDPEUDP handshake timed out waiting for client ACK");
+                warn!(peer = %peer, "RDPEUDP handshake timed out waiting for client ACK");
                 return;
             }
             _ = retransmit_tick.tick() => {
@@ -807,7 +807,7 @@ async fn run_server_session(
                 let pkt = match RdpeudpPacket::decode(dgram) {
                     Ok(pkt) => pkt,
                     Err(err) => {
-                        debug!(
+                        warn!(
                             peer = %peer,
                             dgram_len,
                             error = %err,
@@ -817,7 +817,7 @@ async fn run_server_session(
                     }
                 };
                 if (pkt.header.flags & FLAG_FIN) != 0 {
-                    debug!(peer = %peer, "Peer sent FIN during RDPEUDP handshake");
+                    warn!(peer = %peer, "Peer sent FIN during RDPEUDP handshake");
                     return;
                 }
                 if (pkt.header.flags & FLAG_SYN) != 0 && (pkt.header.flags & FLAG_ACK) == 0 {
@@ -831,7 +831,7 @@ async fn run_server_session(
                 {
                     break (pkt.header.receive_window_size, pkt);
                 }
-                debug!(
+                warn!(
                     peer = %peer,
                     dgram_len,
                     flags = format_args!("0x{:04x}", pkt.header.flags),
@@ -843,7 +843,7 @@ async fn run_server_session(
         }
     };
 
-    debug!(
+    info!(
         peer = %peer,
         up_mtu = negotiated_up_mtu,
         down_mtu = negotiated_down_mtu,
@@ -1207,6 +1207,16 @@ impl ConnectedState {
         let expected_sn = self.recv_contiguous_sn.wrapping_add(1);
         let delta = sn_diff(sn, expected_sn);
         if delta < 0 {
+            if self.recv_next_u64 == 1 {
+                warn!(
+                    peer = %self.peer,
+                    sn,
+                    expected_sn,
+                    delta,
+                    payload_len = payload.len(),
+                    "Dropped first RDPEUDP DATA packet before expected sequence number"
+                );
+            }
             // Duplicate already-delivered packet: nudge peer with an ACK so it stops retrying.
             self.ack_dirty = true;
             return;
