@@ -6,7 +6,7 @@ Install `ferrdp` from the Homebrew tap on Linux (`x86_64`), verify configuration
 
 - Wayland desktop session with `xdg-desktop-portal` (`RemoteDesktop` + `ScreenCast`) and PipeWire.
 - Optional runtime libraries loaded dynamically via `dlopen` (automatic software/PCM fallback if missing):
-  - `libva.so.2` + `libva-drm.so.2` for hardware H.264 (`AVC444` and `AVC420`) encoding.
+  - `libva.so.2` + `libva-drm.so.2` for hardware H.265/HEVC and H.264 (`AVC444` and `AVC420`) encoding.
   - `libfdk-aac.so.2` for compressed AAC-LC audio over `AUDIO_PLAYBACK_DVC` / `rdpsnd`.
 - Stop KDE's built-in `krdpserver` first if it is listening on port `3389`, or change `ListenPort` in [configuration.md](configuration.md).
 

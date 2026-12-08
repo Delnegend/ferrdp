@@ -3,7 +3,7 @@ name = "ferrdp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure-Rust Wayland RDP server with H.264 EGFX, PipeWire audio, native cursors, and KDE krdpserverrc compatibility"
+description = "Pure-Rust Wayland RDP server with hardware H.265/HEVC and H.264 EGFX, UDP transport, PipeWire audio, and KDE krdpserverrc compatibility"
 
 [dependencies]
 anyhow.workspace = true

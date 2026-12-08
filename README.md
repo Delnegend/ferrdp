@@ -2,7 +2,7 @@
 
 # ferrdp
 
-**Pure-Rust Wayland RDP server with hardware H.264 AVC444 video, UDP transport, PipeWire audio, and KDE krdpserverrc compatibility.**
+**Pure-Rust Wayland RDP server with hardware H.265/HEVC and H.264 AVC444 video, UDP transport, PipeWire audio, and KDE krdpserverrc compatibility.**
 
 [![CI](https://badgers.space/github/checks/Delnegend/ferrdp/main?corner_radius=0&label=build)](https://github.com/Delnegend/ferrdp/actions)
 [![Release](https://badgers.space/github/release/Delnegend/ferrdp?corner_radius=0&color=ea7233)](https://github.com/Delnegend/ferrdp/releases)
@@ -29,7 +29,7 @@ brew services start ferrdp
 
 ## Highlights
 
-- Hardware VA-API H.264 EGFX streaming (`AVC444` 4:4:4 chroma and `AVC420`, with automatic `OpenH264` software fallback), RTT-driven adaptive quality, dynamic KDE Wayland display/HiDPI scaling, and multi-monitor support.
+- Hardware VA-API H.265/HEVC and H.264 EGFX streaming (`HEVC 4:2:0`, `AVC444` 4:4:4 chroma, and `AVC420`, with automatic `OpenH264` software fallback), RTT-driven adaptive quality, dynamic KDE Wayland display/HiDPI scaling, and multi-monitor support.
 - Reliable UDP transport (`MS-RDPEUDP` + `DRDYNVC` Soft-Sync) with automatic TCP fallback.
 - PipeWire audio playback (`AUDIO_PLAYBACK_DVC` and legacy `rdpsnd` with AAC-LC via `libfdk-aac` or PCM fallback) plus client microphone redirection (`AUDIO_INPUT`).
 - Native Linux cursors, Wayland EIS input (high-res smooth scroll and `MS-RDPEI` multi-touch), clipboard sync (text, images, files), localhost WebDAV drive redirection (`rdpdr`), and drop-in KDE `krdpserverrc` / Secret Service / PAM compatibility.
