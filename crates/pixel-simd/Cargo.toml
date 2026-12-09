@@ -3,7 +3,7 @@ name = "pixel-simd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Runtime-dispatched AVX2 (with scalar fallback) fused scaling and full-range BT.709 BGRA/RGBA to NV12/I420 conversion for ferrdp"
+description = "Runtime-dispatched AVX-512/AVX2 (with scalar fallback) fused scaling and full-range BT.709 BGRA/RGBA to NV12/I420 conversion for ferrdp"
 
 [lints]
 workspace = true

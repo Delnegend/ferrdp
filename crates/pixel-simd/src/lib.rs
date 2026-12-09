@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 
-//! Runtime-dispatched AVX2 (with bit-exact scalar fallback) pixel conversion kernels
-//! for `ferrdp`.
+//! Runtime-dispatched AVX-512 and AVX2 (with bit-exact scalar fallback) pixel conversion
+//! kernels for `ferrdp`.
 //!
 //! Isolates `x86_64` SIMD intrinsics here so the main `ferrdp` crate remains
 //! `#![forbid(unsafe_code)]`.
@@ -10,6 +10,8 @@
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod avx512;
 
 /// Centered content rectangle inside the destination desktop viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,8 +153,46 @@ pub fn has_avx2() -> bool {
     }
 }
 
+/// Returns `true` when the runtime CPU supports AVX-512 (`F`, `BW`, `VL`) and AVX2 acceleration.
+#[must_use]
+pub fn has_avx512() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Runtime SIMD backend selected for row-pair pixel conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimdBackend {
+    /// Portable scalar fallback.
+    Scalar,
+    /// 256-bit AVX2 (8 columns per iteration).
+    Avx2,
+    /// 512-bit AVX-512 (16 columns per iteration, AVX2 for any remaining 8-column chunk).
+    Avx512,
+}
+
+/// Detects the fastest SIMD backend supported by the current CPU.
+fn detect_backend() -> SimdBackend {
+    if has_avx512() {
+        SimdBackend::Avx512
+    } else if has_avx2() {
+        SimdBackend::Avx2
+    } else {
+        SimdBackend::Scalar
+    }
+}
+
 /// Fuses scaling, letterboxing, and 32-bit BGRA/RGBA conversion directly into full-range
-/// (0..=255) BT.709 semi-planar NV12 (`Y` + interleaved `UV`) using AVX2 when available.
+/// (0..=255) BT.709 semi-planar NV12 (`Y` + interleaved `UV`) using AVX-512 or AVX2 when available.
 ///
 /// # Errors
 ///
@@ -181,12 +221,12 @@ pub fn convert_scaled_rgba_to_full_range_nv12(
         scale_map,
         y_plane,
         uv_plane,
-        has_avx2(),
+        detect_backend(),
     )
 }
 
 /// Fuses scaling, letterboxing, and 32-bit BGRA/RGBA conversion directly into full-range
-/// (0..=255) BT.709 planar I420 (`Y`, `U`, `V`) using AVX2 when available.
+/// (0..=255) BT.709 planar I420 (`Y`, `U`, `V`) using AVX-512 or AVX2 when available.
 ///
 /// # Errors
 ///
@@ -217,14 +257,14 @@ pub fn convert_scaled_rgba_to_full_range_i420(
         y_plane,
         u_plane,
         v_plane,
-        has_avx2(),
+        detect_backend(),
     )
 }
 
-/// Dispatches one NV12 row pair through AVX2 for the interior span and scalar for edges.
+/// Dispatches one NV12 row pair through AVX-512/AVX2 for the interior span and scalar for edges.
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-fn convert_row_pair_nv12_avx2_dispatch(
+fn convert_row_pair_nv12_simd_dispatch(
     r0: &[u8],
     r1: &[u8],
     scale_map: &ScaleMap,
@@ -233,6 +273,7 @@ fn convert_row_pair_nv12_avx2_dispatch(
     y_row0: &mut [u8],
     y_row1: &mut [u8],
     uv_row: &mut [u8],
+    backend: SimdBackend,
 ) {
     let i_start = scale_map.interior_x_start;
     let i_end = scale_map.interior_x_end;
@@ -251,20 +292,64 @@ fn convert_row_pair_nv12_avx2_dispatch(
         y_row1.get_mut(i_start..i_end),
         uv_row.get_mut(i_start..i_end),
     ) {
-        // SAFETY: caller verified AVX2 support; `ScaleMap::update` validated all offsets in
-        // `interior_x_i32` are `>= 0` and `+ 4 <= src_row_bytes == r0.len()`; output slices
-        // match `interior_x_i32.len()`.
-        unsafe {
-            avx2::convert_row_pair_nv12_avx2(
-                r0,
-                r1,
-                &scale_map.interior_x_offsets,
-                scale_map.interior_contiguous,
-                is_bgra,
-                y0_mid,
-                y1_mid,
-                uv_mid,
-            );
+        let offsets = &scale_map.interior_x_offsets;
+        if backend == SimdBackend::Avx512 {
+            let avx512_len = offsets.len() & !15;
+            if avx512_len >= 16
+                && let (Some(off_512), Some(y0_512), Some(y1_512), Some(uv_512)) = (
+                    offsets.get(..avx512_len),
+                    y0_mid.get_mut(..avx512_len),
+                    y1_mid.get_mut(..avx512_len),
+                    uv_mid.get_mut(..avx512_len),
+                )
+            {
+                // SAFETY: caller verified AVX-512 support; `ScaleMap::update` validated all
+                // offsets in `interior_x_offsets` and output slices match `avx512_len`.
+                unsafe {
+                    avx512::convert_row_pair_nv12_avx512(
+                        r0,
+                        r1,
+                        off_512,
+                        scale_map.interior_contiguous,
+                        is_bgra,
+                        y0_512,
+                        y1_512,
+                        uv_512,
+                    );
+                }
+            }
+            if avx512_len < offsets.len()
+                && let (Some(off_tail), Some(y0_tail), Some(y1_tail), Some(uv_tail)) = (
+                    offsets.get(avx512_len..),
+                    y0_mid.get_mut(avx512_len..),
+                    y1_mid.get_mut(avx512_len..),
+                    uv_mid.get_mut(avx512_len..),
+                )
+            {
+                // SAFETY: `has_avx512()` guarantees AVX2 support; `off_tail` contains validated
+                // byte offsets into `r0`/`r1` for the remaining 8 columns.
+                unsafe {
+                    avx2::convert_row_pair_nv12_avx2(
+                        r0, r1, off_tail, false, is_bgra, y0_tail, y1_tail, uv_tail,
+                    );
+                }
+            }
+        } else {
+            // SAFETY: caller verified AVX2 support; `ScaleMap::update` validated all offsets in
+            // `interior_x_offsets` are `+ 4 <= src_row_bytes == r0.len()`; output slices match
+            // `interior_x_offsets.len()`.
+            unsafe {
+                avx2::convert_row_pair_nv12_avx2(
+                    r0,
+                    r1,
+                    offsets,
+                    scale_map.interior_contiguous,
+                    is_bgra,
+                    y0_mid,
+                    y1_mid,
+                    uv_mid,
+                );
+            }
         }
     }
     if i_end < dst_w
@@ -287,10 +372,71 @@ fn convert_row_pair_nv12_avx2_dispatch(
     }
 }
 
-/// Dispatches one I420 row pair through AVX2 for the interior span and scalar for edges.
+/// Runs AVX-512 (plus optional 8-column AVX2 tail) or AVX2 over a validated I420 interior span.
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-fn convert_row_pair_i420_avx2_dispatch(
+fn convert_interior_i420_simd(
+    r0: &[u8],
+    r1: &[u8],
+    offsets: &[usize],
+    contiguous: bool,
+    is_bgra: bool,
+    y0_mid: &mut [u8],
+    y1_mid: &mut [u8],
+    u_mid: &mut [u8],
+    v_mid: &mut [u8],
+    backend: SimdBackend,
+) {
+    if backend != SimdBackend::Avx512 {
+        // SAFETY: caller verified AVX2 support and validated all offsets and output slice lengths.
+        unsafe {
+            avx2::convert_row_pair_i420_avx2(
+                r0, r1, offsets, contiguous, is_bgra, y0_mid, y1_mid, u_mid, v_mid,
+            );
+        }
+        return;
+    }
+
+    let avx512_len = offsets.len() & !15;
+    let avx512_chroma = avx512_len / 2;
+    if avx512_len >= 16
+        && let (Some(off_512), Some(y0_512), Some(y1_512), Some(u_512), Some(v_512)) = (
+            offsets.get(..avx512_len),
+            y0_mid.get_mut(..avx512_len),
+            y1_mid.get_mut(..avx512_len),
+            u_mid.get_mut(..avx512_chroma),
+            v_mid.get_mut(..avx512_chroma),
+        )
+    {
+        // SAFETY: caller verified AVX-512 support and validated all offsets and slice lengths.
+        unsafe {
+            avx512::convert_row_pair_i420_avx512(
+                r0, r1, off_512, contiguous, is_bgra, y0_512, y1_512, u_512, v_512,
+            );
+        }
+    }
+    if avx512_len < offsets.len()
+        && let (Some(off_tail), Some(y0_tail), Some(y1_tail), Some(u_tail), Some(v_tail)) = (
+            offsets.get(avx512_len..),
+            y0_mid.get_mut(avx512_len..),
+            y1_mid.get_mut(avx512_len..),
+            u_mid.get_mut(avx512_chroma..),
+            v_mid.get_mut(avx512_chroma..),
+        )
+    {
+        // SAFETY: `has_avx512()` guarantees AVX2 support; `off_tail` holds validated offsets.
+        unsafe {
+            avx2::convert_row_pair_i420_avx2(
+                r0, r1, off_tail, false, is_bgra, y0_tail, y1_tail, u_tail, v_tail,
+            );
+        }
+    }
+}
+
+/// Dispatches one I420 row pair through AVX-512/AVX2 for the interior span and scalar for edges.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn convert_row_pair_i420_simd_dispatch(
     r0: &[u8],
     r1: &[u8],
     scale_map: &ScaleMap,
@@ -300,6 +446,7 @@ fn convert_row_pair_i420_avx2_dispatch(
     y_row1: &mut [u8],
     u_row: &mut [u8],
     v_row: &mut [u8],
+    backend: SimdBackend,
 ) {
     let i_start = scale_map.interior_x_start;
     let i_end = scale_map.interior_x_end;
@@ -332,22 +479,18 @@ fn convert_row_pair_i420_avx2_dispatch(
         u_row.get_mut(c_start..c_end),
         v_row.get_mut(c_start..c_end),
     ) {
-        // SAFETY: caller verified AVX2 support; `ScaleMap::update` validated all offsets in
-        // `interior_x_i32` are `>= 0` and `+ 4 <= src_row_bytes == r0.len()`; output slices
-        // match `interior_x_i32.len()` (luma) and half that (chroma).
-        unsafe {
-            avx2::convert_row_pair_i420_avx2(
-                r0,
-                r1,
-                &scale_map.interior_x_offsets,
-                scale_map.interior_contiguous,
-                is_bgra,
-                y0_mid,
-                y1_mid,
-                u_mid,
-                v_mid,
-            );
-        }
+        convert_interior_i420_simd(
+            r0,
+            r1,
+            &scale_map.interior_x_offsets,
+            scale_map.interior_contiguous,
+            is_bgra,
+            y0_mid,
+            y1_mid,
+            u_mid,
+            v_mid,
+            backend,
+        );
     }
     if i_end < dst_w
         && let (Some(x_post), Some(y0_post), Some(y1_post), Some(u_post), Some(v_post)) = (
@@ -371,7 +514,7 @@ fn convert_row_pair_i420_avx2_dispatch(
     }
 }
 
-/// Internal NV12 converter with explicit `use_avx2` flag for bit-exact testing against scalar.
+/// Internal NV12 converter with explicit `backend` selector for bit-exact testing against scalar.
 #[allow(clippy::too_many_arguments)]
 fn convert_nv12_impl(
     src: &[u8],
@@ -384,7 +527,7 @@ fn convert_nv12_impl(
     scale_map: &ScaleMap,
     y_plane: &mut [u8],
     uv_plane: &mut [u8],
-    use_avx2: bool,
+    backend: SimdBackend,
 ) -> Result<(), String> {
     let src_row_bytes = src_w.saturating_mul(4);
     let half_h = dst_h / 2;
@@ -399,7 +542,7 @@ fn convert_nv12_impl(
     }
 
     let y_pair_len = dst_w.saturating_mul(2);
-    let has_interior = use_avx2 && !scale_map.interior_x_offsets.is_empty();
+    let has_interior = backend != SimdBackend::Scalar && !scale_map.interior_x_offsets.is_empty();
 
     for (((y_offsets, y_pair), uv_row), _) in scale_map
         .y_map
@@ -425,8 +568,8 @@ fn convert_nv12_impl(
             && (!scale_map.interior_contiguous
                 || r0.len() >= scale_map.interior_x_end.saturating_mul(4))
         {
-            convert_row_pair_nv12_avx2_dispatch(
-                r0, r1, scale_map, dst_w, is_bgra, y_row0, y_row1, uv_row,
+            convert_row_pair_nv12_simd_dispatch(
+                r0, r1, scale_map, dst_w, is_bgra, y_row0, y_row1, uv_row, backend,
             );
             continue;
         }
@@ -442,7 +585,7 @@ fn convert_nv12_impl(
     Ok(())
 }
 
-/// Internal I420 converter with explicit `use_avx2` flag for bit-exact testing against scalar.
+/// Internal I420 converter with explicit `backend` selector for bit-exact testing against scalar.
 #[allow(clippy::too_many_arguments)]
 fn convert_i420_impl(
     src: &[u8],
@@ -456,7 +599,7 @@ fn convert_i420_impl(
     y_plane: &mut [u8],
     u_plane: &mut [u8],
     v_plane: &mut [u8],
-    use_avx2: bool,
+    backend: SimdBackend,
 ) -> Result<(), String> {
     let src_row_bytes = src_w.saturating_mul(4);
     let half_w = dst_w / 2;
@@ -473,7 +616,7 @@ fn convert_i420_impl(
     }
 
     let y_pair_len = dst_w.saturating_mul(2);
-    let has_interior = use_avx2 && !scale_map.interior_x_offsets.is_empty();
+    let has_interior = backend != SimdBackend::Scalar && !scale_map.interior_x_offsets.is_empty();
 
     for ((((y_offsets, y_pair), u_row), v_row), _) in scale_map
         .y_map
@@ -501,8 +644,8 @@ fn convert_i420_impl(
             && (!scale_map.interior_contiguous
                 || r0.len() >= scale_map.interior_x_end.saturating_mul(4))
         {
-            convert_row_pair_i420_avx2_dispatch(
-                r0, r1, scale_map, dst_w, is_bgra, y_row0, y_row1, u_row, v_row,
+            convert_row_pair_i420_simd_dispatch(
+                r0, r1, scale_map, dst_w, is_bgra, y_row0, y_row1, u_row, v_row, backend,
             );
             continue;
         }
@@ -1069,92 +1212,59 @@ mod tests {
         let mut map = ScaleMap::default();
         map.update(src_w, src_h, dst_w, dst_h, stride, vp);
 
-        let mut luma_simd = vec![0u8; dst_w.saturating_mul(dst_h)];
-        let mut chroma_nv12_simd = vec![0u8; dst_w.saturating_mul(dst_h / 2)];
-        let mut luma_scalar = vec![0u8; dst_w.saturating_mul(dst_h)];
-        let mut chroma_nv12_scalar = vec![0u8; dst_w.saturating_mul(dst_h / 2)];
+        let run_nv12 = |backend: SimdBackend| {
+            let mut y = vec![0u8; dst_w.saturating_mul(dst_h)];
+            let mut uv = vec![0u8; dst_w.saturating_mul(dst_h / 2)];
+            assert!(
+                convert_nv12_impl(
+                    &src, src_w, src_h, stride, dst_w, dst_h, is_bgra, &map, &mut y, &mut uv,
+                    backend,
+                )
+                .is_ok()
+            );
+            (y, uv)
+        };
+        let run_i420 = |backend: SimdBackend| {
+            let chroma = (dst_w / 2).saturating_mul(dst_h / 2);
+            let mut y = vec![0u8; dst_w.saturating_mul(dst_h)];
+            let mut u = vec![0u8; chroma];
+            let mut v = vec![0u8; chroma];
+            assert!(
+                convert_i420_impl(
+                    &src, src_w, src_h, stride, dst_w, dst_h, is_bgra, &map, &mut y, &mut u,
+                    &mut v, backend,
+                )
+                .is_ok()
+            );
+            (y, u, v)
+        };
 
-        assert!(
-            convert_nv12_impl(
-                &src,
-                src_w,
-                src_h,
-                stride,
-                dst_w,
-                dst_h,
-                is_bgra,
-                &map,
-                &mut luma_simd,
-                &mut chroma_nv12_simd,
-                has_avx2(),
-            )
-            .is_ok()
-        );
-        assert!(
-            convert_nv12_impl(
-                &src,
-                src_w,
-                src_h,
-                stride,
-                dst_w,
-                dst_h,
-                is_bgra,
-                &map,
-                &mut luma_scalar,
-                &mut chroma_nv12_scalar,
-                false,
-            )
-            .is_ok()
-        );
-        assert_eq!(luma_simd, luma_scalar, "NV12 Y mismatch");
-        assert_eq!(chroma_nv12_simd, chroma_nv12_scalar, "NV12 UV mismatch");
+        let (nv12_luma_ref, nv12_chroma_ref) = run_nv12(SimdBackend::Scalar);
+        let (i420_luma_ref, i420_blue_ref, i420_red_ref) = run_i420(SimdBackend::Scalar);
 
-        let chroma = (dst_w / 2).saturating_mul(dst_h / 2);
-        let mut blue_simd = vec![0u8; chroma];
-        let mut red_simd = vec![0u8; chroma];
-        let mut blue_scalar = vec![0u8; chroma];
-        let mut red_scalar = vec![0u8; chroma];
-        assert!(
-            convert_i420_impl(
-                &src,
-                src_w,
-                src_h,
-                stride,
-                dst_w,
-                dst_h,
-                is_bgra,
-                &map,
-                &mut luma_simd,
-                &mut blue_simd,
-                &mut red_simd,
-                has_avx2(),
-            )
-            .is_ok()
-        );
-        assert!(
-            convert_i420_impl(
-                &src,
-                src_w,
-                src_h,
-                stride,
-                dst_w,
-                dst_h,
-                is_bgra,
-                &map,
-                &mut luma_scalar,
-                &mut blue_scalar,
-                &mut red_scalar,
-                false,
-            )
-            .is_ok()
-        );
-        assert_eq!(luma_simd, luma_scalar, "I420 Y mismatch");
-        assert_eq!(blue_simd, blue_scalar, "I420 U mismatch");
-        assert_eq!(red_simd, red_scalar, "I420 V mismatch");
+        for backend in [
+            has_avx2().then_some(SimdBackend::Avx2),
+            has_avx512().then_some(SimdBackend::Avx512),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let (nv12_luma, nv12_chroma) = run_nv12(backend);
+            assert_eq!(nv12_luma, nv12_luma_ref, "NV12 Y mismatch ({backend:?})");
+            assert_eq!(
+                nv12_chroma, nv12_chroma_ref,
+                "NV12 UV mismatch ({backend:?})"
+            );
+
+            let (i420_luma, i420_blue, i420_red) = run_i420(backend);
+            assert_eq!(i420_luma, i420_luma_ref, "I420 Y mismatch ({backend:?})");
+            assert_eq!(i420_blue, i420_blue_ref, "I420 U mismatch ({backend:?})");
+            assert_eq!(i420_red, i420_red_ref, "I420 V mismatch ({backend:?})");
+        }
     }
 
     #[test]
-    fn avx2_matches_scalar_bit_for_bit_across_geometries() {
+    fn simd_matches_scalar_bit_for_bit_across_geometries() {
         let cases = [
             (
                 320usize,
@@ -1181,6 +1291,19 @@ mod tests {
                 },
             ),
             (
+                // Exercises 16-column AVX-512 chunks + 8-column AVX2 tail (72 = 4*16 + 8).
+                72,
+                32,
+                72,
+                32,
+                ContentRect {
+                    x: 0,
+                    y: 0,
+                    width: 72,
+                    height: 32,
+                },
+            ),
+            (
                 45,
                 29,
                 64,
@@ -1202,8 +1325,9 @@ mod tests {
     }
 
     #[test]
-    fn benchmark_1080p_nv12_avx2_vs_scalar() {
+    fn benchmark_1080p_nv12_simd_vs_scalar() {
         let iters = if cfg!(debug_assertions) { 1u32 } else { 30u32 };
+        let backend = detect_backend();
         for (label, src_w, src_h) in [
             ("2560x1440->1920x1080", 2560usize, 1440usize),
             ("1920x1080->1920x1080", 1920usize, 1080usize),
@@ -1232,14 +1356,6 @@ mod tests {
             let t0 = Instant::now();
             for _ in 0..iters {
                 let _ = convert_nv12_impl(
-                    &src, src_w, src_h, stride, dst_w, dst_h, true, &map, &mut y, &mut uv, false,
-                );
-            }
-            let scalar_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
-
-            let t1 = Instant::now();
-            for _ in 0..iters {
-                let _ = convert_nv12_impl(
                     &src,
                     src_w,
                     src_h,
@@ -1250,15 +1366,22 @@ mod tests {
                     &map,
                     &mut y,
                     &mut uv,
-                    has_avx2(),
+                    SimdBackend::Scalar,
                 );
             }
-            let avx2_ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+            let scalar_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let _ = convert_nv12_impl(
+                    &src, src_w, src_h, stride, dst_w, dst_h, true, &map, &mut y, &mut uv, backend,
+                );
+            }
+            let simd_ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
 
             eprintln!(
-                "pixel-simd {label} (avx2={}): scalar={scalar_ms:.3} ms/frame, simd={avx2_ms:.3} ms/frame ({:.2}x)",
-                has_avx2(),
-                scalar_ms / avx2_ms.max(0.0001),
+                "pixel-simd {label} (backend={backend:?}): scalar={scalar_ms:.3} ms/frame, simd={simd_ms:.3} ms/frame ({:.2}x)",
+                scalar_ms / simd_ms.max(0.0001),
             );
         }
     }
