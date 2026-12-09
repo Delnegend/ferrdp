@@ -1023,14 +1023,14 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fdk-aac-dyn"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "ferrdp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -2634,7 +2634,7 @@ dependencies = [
 
 [[package]]
 name = "pixel-simd"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "pkcs1"
@@ -2754,7 +2754,7 @@ dependencies = [
 
 [[package]]
 name = "pw-cursor"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libspa",
  "libspa-sys",
@@ -4055,7 +4055,7 @@ dependencies = [
 
 [[package]]
 name = "vaapi-h264"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bindgen",
  "libc",
