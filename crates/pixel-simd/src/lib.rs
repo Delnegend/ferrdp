@@ -661,6 +661,35 @@ fn convert_i420_impl(
     Ok(())
 }
 
+/// Converts one 2x2 pixel block at `x_offsets` into `(y0_pair, y1_pair, [u, v])`.
+#[inline]
+fn convert_block_2x2_scalar(
+    src_row0: Option<&[u8]>,
+    src_row1: Option<&[u8]>,
+    x_offsets: [Option<usize>; 2],
+    is_bgra: bool,
+) -> ([u8; 2], [u8; 2], [u8; 2]) {
+    if x_offsets[0].is_none() && x_offsets[1].is_none() {
+        return ([0, 0], [0, 0], [128, 128]);
+    }
+    let p00 = sample_row_rgb(src_row0, x_offsets[0], is_bgra);
+    let p01 = sample_row_rgb(src_row0, x_offsets[1], is_bgra);
+    let p10 = sample_row_rgb(src_row1, x_offsets[0], is_bgra);
+    let p11 = sample_row_rgb(src_row1, x_offsets[1], is_bgra);
+
+    (
+        [
+            rgb_to_y_full_bt709(p00.0, p00.1, p00.2),
+            rgb_to_y_full_bt709(p01.0, p01.1, p01.2),
+        ],
+        [
+            rgb_to_y_full_bt709(p10.0, p10.1, p10.2),
+            rgb_to_y_full_bt709(p11.0, p11.1, p11.2),
+        ],
+        rgb_block_to_uv_full_bt709(p00, p01, p10, p11),
+    )
+}
+
 /// Scalar fallback converting one pair of destination rows into NV12 (`Y0`, `Y1`, interleaved `UV`).
 fn convert_row_pair_nv12_scalar(
     src_row0: Option<&[u8]>,
@@ -671,7 +700,7 @@ fn convert_row_pair_nv12_scalar(
     y_row1: &mut [u8],
     uv_row: &mut [u8],
 ) {
-    for (((x_offsets, y0_out), y1_out), uv_out) in x_map
+    for (((&x_offsets, y0_out), y1_out), uv_out) in x_map
         .as_chunks::<2>()
         .0
         .iter()
@@ -679,26 +708,10 @@ fn convert_row_pair_nv12_scalar(
         .zip(y_row1.as_chunks_mut::<2>().0.iter_mut())
         .zip(uv_row.as_chunks_mut::<2>().0.iter_mut())
     {
-        if x_offsets[0].is_none() && x_offsets[1].is_none() {
-            *y0_out = [0, 0];
-            *y1_out = [0, 0];
-            *uv_out = [128, 128];
-            continue;
-        }
-        let p00 = sample_row_rgb(src_row0, x_offsets[0], is_bgra);
-        let p01 = sample_row_rgb(src_row0, x_offsets[1], is_bgra);
-        let p10 = sample_row_rgb(src_row1, x_offsets[0], is_bgra);
-        let p11 = sample_row_rgb(src_row1, x_offsets[1], is_bgra);
-
-        *y0_out = [
-            rgb_to_y_full_bt709(p00.0, p00.1, p00.2),
-            rgb_to_y_full_bt709(p01.0, p01.1, p01.2),
-        ];
-        *y1_out = [
-            rgb_to_y_full_bt709(p10.0, p10.1, p10.2),
-            rgb_to_y_full_bt709(p11.0, p11.1, p11.2),
-        ];
-        *uv_out = rgb_block_to_uv_full_bt709(p00, p01, p10, p11);
+        let (y0, y1, uv) = convert_block_2x2_scalar(src_row0, src_row1, x_offsets, is_bgra);
+        *y0_out = y0;
+        *y1_out = y1;
+        *uv_out = uv;
     }
 }
 
@@ -714,7 +727,7 @@ fn convert_row_pair_i420_scalar(
     u_row: &mut [u8],
     v_row: &mut [u8],
 ) {
-    for ((((x_offsets, y0_out), y1_out), u_out), v_out) in x_map
+    for ((((&x_offsets, y0_out), y1_out), u_out), v_out) in x_map
         .as_chunks::<2>()
         .0
         .iter()
@@ -723,27 +736,9 @@ fn convert_row_pair_i420_scalar(
         .zip(u_row.iter_mut())
         .zip(v_row.iter_mut())
     {
-        if x_offsets[0].is_none() && x_offsets[1].is_none() {
-            *y0_out = [0, 0];
-            *y1_out = [0, 0];
-            *u_out = 128;
-            *v_out = 128;
-            continue;
-        }
-        let p00 = sample_row_rgb(src_row0, x_offsets[0], is_bgra);
-        let p01 = sample_row_rgb(src_row0, x_offsets[1], is_bgra);
-        let p10 = sample_row_rgb(src_row1, x_offsets[0], is_bgra);
-        let p11 = sample_row_rgb(src_row1, x_offsets[1], is_bgra);
-
-        *y0_out = [
-            rgb_to_y_full_bt709(p00.0, p00.1, p00.2),
-            rgb_to_y_full_bt709(p01.0, p01.1, p01.2),
-        ];
-        *y1_out = [
-            rgb_to_y_full_bt709(p10.0, p10.1, p10.2),
-            rgb_to_y_full_bt709(p11.0, p11.1, p11.2),
-        ];
-        let [u, v] = rgb_block_to_uv_full_bt709(p00, p01, p10, p11);
+        let (y0, y1, [u, v]) = convert_block_2x2_scalar(src_row0, src_row1, x_offsets, is_bgra);
+        *y0_out = y0;
+        *y1_out = y1;
         *u_out = u;
         *v_out = v;
     }
@@ -816,23 +811,7 @@ fn rgb_block_to_uv_full_bt709(
         .saturating_add(2)
         >> 2;
 
-    let u_val = (-29i32)
-        .saturating_mul(r_avg)
-        .saturating_sub(99i32.saturating_mul(g_avg))
-        .saturating_add(128i32.saturating_mul(b_avg))
-        .saturating_add(128)
-        >> 8;
-    let v_val = 128i32
-        .saturating_mul(r_avg)
-        .saturating_sub(116i32.saturating_mul(g_avg))
-        .saturating_sub(12i32.saturating_mul(b_avg))
-        .saturating_add(128)
-        >> 8;
-
-    [
-        u8::try_from(u_val.saturating_add(128).clamp(0, 255)).unwrap_or(128),
-        u8::try_from(v_val.saturating_add(128).clamp(0, 255)).unwrap_or(128),
-    ]
+    rgb_to_uv_full_bt709(r_avg, g_avg, b_avg)
 }
 
 /// Output buffers for MS-RDPEGFX AVC444 v1 dual-stream NV12 encoding.
@@ -888,41 +867,90 @@ fn rgb_to_uv_full_bt709(r: i32, g: i32, b: i32) -> [u8; 2] {
     ]
 }
 
-/// Converts a scaled/letterboxed 32-bit BGRA/RGBA frame directly into MS-RDPEGFX 3.3.8.3.2
-/// AVC444 v1 dual-stream full-range BT.709 NV12 planes.
-///
-/// # Errors
-///
-/// Returns an error string if the input frame or any output plane buffer is too small.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub fn convert_scaled_rgba_to_avc444_nv12(
+/// Zero-cost chroma plane writer abstracting interleaved NV12 vs planar I420 for AVC444 encoding.
+trait Avc444ChromaSink {
+    /// Writes one 2x2 block's main-stream `(u_avg, v_avg)` and auxiliary `(u01, v01)` chroma.
+    fn write_chroma(&mut self, cy: usize, cx: usize, main_uv: [u8; 2], aux_uv: [u8; 2]);
+}
+
+/// Interleaved NV12 chroma writer for [`convert_scaled_rgba_to_avc444_impl`].
+struct Avc444Nv12Chroma<'a> {
+    /// Main stream interleaved UV plane (`dst_w * (dst_h / 2)`).
+    main_uv: &'a mut [u8],
+    /// Auxiliary stream interleaved UV plane (`dst_w * (aux_h / 2)`).
+    aux_uv: &'a mut [u8],
+    /// Destination row stride in bytes (`dst_w`).
+    dst_w: usize,
+}
+
+impl Avc444ChromaSink for Avc444Nv12Chroma<'_> {
+    #[inline]
+    fn write_chroma(&mut self, cy: usize, cx: usize, main_uv: [u8; 2], aux_uv: [u8; 2]) {
+        let uv_off = cy.saturating_mul(self.dst_w);
+        let x0 = cx.saturating_mul(2);
+        let x1 = x0.saturating_add(1);
+        if let Some(slot) = self.main_uv.get_mut(uv_off.saturating_add(x0)) {
+            *slot = main_uv[0];
+        }
+        if let Some(slot) = self.main_uv.get_mut(uv_off.saturating_add(x1)) {
+            *slot = main_uv[1];
+        }
+        if let Some(slot) = self.aux_uv.get_mut(uv_off.saturating_add(x0)) {
+            *slot = aux_uv[0];
+        }
+        if let Some(slot) = self.aux_uv.get_mut(uv_off.saturating_add(x1)) {
+            *slot = aux_uv[1];
+        }
+    }
+}
+
+/// Planar I420 chroma writer for [`convert_scaled_rgba_to_avc444_impl`].
+struct Avc444I420Chroma<'a> {
+    /// Main stream U plane (`(dst_w / 2) * (dst_h / 2)`).
+    main_u: &'a mut [u8],
+    /// Main stream V plane (`(dst_w / 2) * (dst_h / 2)`).
+    main_v: &'a mut [u8],
+    /// Auxiliary stream U plane (`(dst_w / 2) * (aux_h / 2)`).
+    aux_u: &'a mut [u8],
+    /// Auxiliary stream V plane (`(dst_w / 2) * (aux_h / 2)`).
+    aux_v: &'a mut [u8],
+    /// Chroma row stride in bytes (`dst_w / 2`).
+    half_w: usize,
+}
+
+impl Avc444ChromaSink for Avc444I420Chroma<'_> {
+    #[inline]
+    fn write_chroma(&mut self, cy: usize, cx: usize, main_uv: [u8; 2], aux_uv: [u8; 2]) {
+        let c_idx = cy.saturating_mul(self.half_w).saturating_add(cx);
+        if let Some(slot) = self.main_u.get_mut(c_idx) {
+            *slot = main_uv[0];
+        }
+        if let Some(slot) = self.main_v.get_mut(c_idx) {
+            *slot = main_uv[1];
+        }
+        if let Some(slot) = self.aux_u.get_mut(c_idx) {
+            *slot = aux_uv[0];
+        }
+        if let Some(slot) = self.aux_v.get_mut(c_idx) {
+            *slot = aux_uv[1];
+        }
+    }
+}
+
+/// Shared MS-RDPEGFX 3.3.8.3.2 AVC444 v1 dual-stream full-range BT.709 converter parameterized
+/// over the chroma plane layout (`NV12` interleaved vs `I420` planar).
+#[allow(clippy::too_many_arguments)]
+fn convert_scaled_rgba_to_avc444_impl<C: Avc444ChromaSink>(
     src: &[u8],
     src_w: usize,
-    src_h: usize,
-    stride: usize,
     dst_w: usize,
     dst_h: usize,
     is_bgra: bool,
     scale_map: &ScaleMap,
-    out: &mut Avc444Nv12Mut<'_>,
-) -> Result<(), String> {
-    let aux_h = dst_h.div_ceil(16).saturating_mul(16);
-    if !dst_w.is_multiple_of(2) || !dst_h.is_multiple_of(2) {
-        return Err("AVC444 requires even destination dimensions".to_owned());
-    }
-    if src_h > 0 && stride.saturating_mul(src_h) > src.len() {
-        return Err("source frame shorter than stride * src_h".to_owned());
-    }
-    if out.main_y.len() < dst_w.saturating_mul(dst_h)
-        || out.main_uv.len() < dst_w.saturating_mul(dst_h / 2)
-        || out.aux_y.len() < dst_w.saturating_mul(aux_h)
-        || out.aux_uv.len() < dst_w.saturating_mul(aux_h / 2)
-    {
-        return Err("AVC444 NV12 output planes too small".to_owned());
-    }
-    out.aux_y.fill(128);
-    out.aux_uv.fill(128);
-
+    main_y: &mut [u8],
+    aux_y: &mut [u8],
+    chroma: &mut C,
+) {
     let src_row_bytes = src_w.saturating_mul(4);
     let half_h = dst_h / 2;
     let half_w = dst_w / 2;
@@ -948,7 +976,6 @@ pub fn convert_scaled_rgba_to_avc444_nv12(
         let b5_off = n.saturating_add(8).saturating_mul(dst_w);
         let y0_off = y0.saturating_mul(dst_w);
         let y1_off = y1.saturating_mul(dst_w);
-        let uv_off = cy.saturating_mul(dst_w);
 
         for cx in 0..half_w {
             let x0 = cx.saturating_mul(2);
@@ -988,45 +1015,98 @@ pub fn convert_scaled_rgba_to_avc444_nv12(
             )
             .unwrap_or(128);
 
-            if let Some(slot) = out.main_y.get_mut(y0_off.saturating_add(x0)) {
+            if let Some(slot) = main_y.get_mut(y0_off.saturating_add(x0)) {
                 *slot = y00;
             }
-            if let Some(slot) = out.main_y.get_mut(y0_off.saturating_add(x1)) {
+            if let Some(slot) = main_y.get_mut(y0_off.saturating_add(x1)) {
                 *slot = y01;
             }
-            if let Some(slot) = out.main_y.get_mut(y1_off.saturating_add(x0)) {
+            if let Some(slot) = main_y.get_mut(y1_off.saturating_add(x0)) {
                 *slot = y10;
             }
-            if let Some(slot) = out.main_y.get_mut(y1_off.saturating_add(x1)) {
+            if let Some(slot) = main_y.get_mut(y1_off.saturating_add(x1)) {
                 *slot = y11;
             }
-            if let Some(slot) = out.main_uv.get_mut(uv_off.saturating_add(x0)) {
-                *slot = u_avg;
-            }
-            if let Some(slot) = out.main_uv.get_mut(uv_off.saturating_add(x1)) {
-                *slot = v_avg;
-            }
-
-            if let Some(slot) = out.aux_y.get_mut(b4_off.saturating_add(x0)) {
+            if let Some(slot) = aux_y.get_mut(b4_off.saturating_add(x0)) {
                 *slot = u10;
             }
-            if let Some(slot) = out.aux_y.get_mut(b4_off.saturating_add(x1)) {
+            if let Some(slot) = aux_y.get_mut(b4_off.saturating_add(x1)) {
                 *slot = u11;
             }
-            if let Some(slot) = out.aux_y.get_mut(b5_off.saturating_add(x0)) {
+            if let Some(slot) = aux_y.get_mut(b5_off.saturating_add(x0)) {
                 *slot = v10;
             }
-            if let Some(slot) = out.aux_y.get_mut(b5_off.saturating_add(x1)) {
+            if let Some(slot) = aux_y.get_mut(b5_off.saturating_add(x1)) {
                 *slot = v11;
             }
-            if let Some(slot) = out.aux_uv.get_mut(uv_off.saturating_add(x0)) {
-                *slot = u01;
-            }
-            if let Some(slot) = out.aux_uv.get_mut(uv_off.saturating_add(x1)) {
-                *slot = v01;
-            }
+            chroma.write_chroma(cy, cx, [u_avg, v_avg], [u01, v01]);
         }
     }
+}
+
+/// Validates shared AVC444 source and destination dimensions and returns the macroblock-aligned
+/// auxiliary stream height (`aux_h`).
+fn validate_avc444_frame(
+    src: &[u8],
+    src_h: usize,
+    stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Result<usize, String> {
+    if !dst_w.is_multiple_of(2) || !dst_h.is_multiple_of(2) {
+        return Err("AVC444 requires even destination dimensions".to_owned());
+    }
+    if src_h > 0 && stride.saturating_mul(src_h) > src.len() {
+        return Err("source frame shorter than stride * src_h".to_owned());
+    }
+    Ok(dst_h.div_ceil(16).saturating_mul(16))
+}
+
+/// Converts a scaled/letterboxed 32-bit BGRA/RGBA frame directly into MS-RDPEGFX 3.3.8.3.2
+/// AVC444 v1 dual-stream full-range BT.709 NV12 planes.
+///
+/// # Errors
+///
+/// Returns an error string if the input frame or any output plane buffer is too small.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_scaled_rgba_to_avc444_nv12(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    is_bgra: bool,
+    scale_map: &ScaleMap,
+    out: &mut Avc444Nv12Mut<'_>,
+) -> Result<(), String> {
+    let aux_h = validate_avc444_frame(src, src_h, stride, dst_w, dst_h)?;
+    if out.main_y.len() < dst_w.saturating_mul(dst_h)
+        || out.main_uv.len() < dst_w.saturating_mul(dst_h / 2)
+        || out.aux_y.len() < dst_w.saturating_mul(aux_h)
+        || out.aux_uv.len() < dst_w.saturating_mul(aux_h / 2)
+    {
+        return Err("AVC444 NV12 output planes too small".to_owned());
+    }
+    out.aux_y.fill(128);
+    out.aux_uv.fill(128);
+
+    let mut chroma = Avc444Nv12Chroma {
+        main_uv: out.main_uv,
+        aux_uv: out.aux_uv,
+        dst_w,
+    };
+    convert_scaled_rgba_to_avc444_impl(
+        src,
+        src_w,
+        dst_w,
+        dst_h,
+        is_bgra,
+        scale_map,
+        out.main_y,
+        out.aux_y,
+        &mut chroma,
+    );
     Ok(())
 }
 
@@ -1036,7 +1116,7 @@ pub fn convert_scaled_rgba_to_avc444_nv12(
 /// # Errors
 ///
 /// Returns an error string if the input frame or any output plane buffer is too small.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn convert_scaled_rgba_to_avc444_i420(
     src: &[u8],
     src_w: usize,
@@ -1048,13 +1128,7 @@ pub fn convert_scaled_rgba_to_avc444_i420(
     scale_map: &ScaleMap,
     out: &mut Avc444I420Mut<'_>,
 ) -> Result<(), String> {
-    let aux_h = dst_h.div_ceil(16).saturating_mul(16);
-    if !dst_w.is_multiple_of(2) || !dst_h.is_multiple_of(2) {
-        return Err("AVC444 requires even destination dimensions".to_owned());
-    }
-    if src_h > 0 && stride.saturating_mul(src_h) > src.len() {
-        return Err("source frame shorter than stride * src_h".to_owned());
-    }
+    let aux_h = validate_avc444_frame(src, src_h, stride, dst_w, dst_h)?;
     let half_w = dst_w / 2;
     let half_h = dst_h / 2;
     let aux_half_h = aux_h / 2;
@@ -1071,108 +1145,24 @@ pub fn convert_scaled_rgba_to_avc444_i420(
     out.aux_u.fill(128);
     out.aux_v.fill(128);
 
-    let src_row_bytes = src_w.saturating_mul(4);
-    for cy in 0..half_h {
-        let y0 = cy.saturating_mul(2);
-        let y1 = y0.saturating_add(1);
-        let r0 = scale_map
-            .y_map
-            .get(y0)
-            .copied()
-            .flatten()
-            .and_then(|off| src.get(off..off.saturating_add(src_row_bytes)));
-        let r1 = scale_map
-            .y_map
-            .get(y1)
-            .copied()
-            .flatten()
-            .and_then(|off| src.get(off..off.saturating_add(src_row_bytes)));
-
-        let n = (cy & !7).saturating_add(cy);
-        let b4_off = n.saturating_mul(dst_w);
-        let b5_off = n.saturating_add(8).saturating_mul(dst_w);
-        let y0_off = y0.saturating_mul(dst_w);
-        let y1_off = y1.saturating_mul(dst_w);
-        let c_row_off = cy.saturating_mul(half_w);
-
-        for cx in 0..half_w {
-            let x0 = cx.saturating_mul(2);
-            let x1 = x0.saturating_add(1);
-            let xo0 = scale_map.x_map.get(x0).copied().flatten();
-            let xo1 = scale_map.x_map.get(x1).copied().flatten();
-
-            let p00 = sample_row_rgb(r0, xo0, is_bgra);
-            let p01 = sample_row_rgb(r0, xo1, is_bgra);
-            let p10 = sample_row_rgb(r1, xo0, is_bgra);
-            let p11 = sample_row_rgb(r1, xo1, is_bgra);
-
-            let y00 = rgb_to_y_full_bt709(p00.0, p00.1, p00.2);
-            let y01 = rgb_to_y_full_bt709(p01.0, p01.1, p01.2);
-            let y10 = rgb_to_y_full_bt709(p10.0, p10.1, p10.2);
-            let y11 = rgb_to_y_full_bt709(p11.0, p11.1, p11.2);
-
-            let [u00, v00] = rgb_to_uv_full_bt709(p00.0, p00.1, p00.2);
-            let [u01, v01] = rgb_to_uv_full_bt709(p01.0, p01.1, p01.2);
-            let [u10, v10] = rgb_to_uv_full_bt709(p10.0, p10.1, p10.2);
-            let [u11, v11] = rgb_to_uv_full_bt709(p11.0, p11.1, p11.2);
-
-            let u_avg = u8::try_from(
-                (u16::from(u00)
-                    .saturating_add(u16::from(u01))
-                    .saturating_add(u16::from(u10))
-                    .saturating_add(u16::from(u11)))
-                    >> 2,
-            )
-            .unwrap_or(128);
-            let v_avg = u8::try_from(
-                (u16::from(v00)
-                    .saturating_add(u16::from(v01))
-                    .saturating_add(u16::from(v10))
-                    .saturating_add(u16::from(v11)))
-                    >> 2,
-            )
-            .unwrap_or(128);
-
-            if let Some(slot) = out.main_y.get_mut(y0_off.saturating_add(x0)) {
-                *slot = y00;
-            }
-            if let Some(slot) = out.main_y.get_mut(y0_off.saturating_add(x1)) {
-                *slot = y01;
-            }
-            if let Some(slot) = out.main_y.get_mut(y1_off.saturating_add(x0)) {
-                *slot = y10;
-            }
-            if let Some(slot) = out.main_y.get_mut(y1_off.saturating_add(x1)) {
-                *slot = y11;
-            }
-            let c_idx = c_row_off.saturating_add(cx);
-            if let Some(slot) = out.main_u.get_mut(c_idx) {
-                *slot = u_avg;
-            }
-            if let Some(slot) = out.main_v.get_mut(c_idx) {
-                *slot = v_avg;
-            }
-
-            if let Some(slot) = out.aux_y.get_mut(b4_off.saturating_add(x0)) {
-                *slot = u10;
-            }
-            if let Some(slot) = out.aux_y.get_mut(b4_off.saturating_add(x1)) {
-                *slot = u11;
-            }
-            if let Some(slot) = out.aux_y.get_mut(b5_off.saturating_add(x0)) {
-                *slot = v10;
-            }
-            if let Some(slot) = out.aux_y.get_mut(b5_off.saturating_add(x1)) {
-                *slot = v11;
-            }
-            if let Some(slot) = out.aux_u.get_mut(c_idx) {
-                *slot = u01;
-            }
-            if let Some(slot) = out.aux_v.get_mut(c_idx) {
-                *slot = v01;
-            }
-        }
-    }
+    let mut chroma = Avc444I420Chroma {
+        main_u: out.main_u,
+        main_v: out.main_v,
+        aux_u: out.aux_u,
+        aux_v: out.aux_v,
+        half_w,
+    };
+    convert_scaled_rgba_to_avc444_impl(
+        src,
+        src_w,
+        dst_w,
+        dst_h,
+        is_bgra,
+        scale_map,
+        out.main_y,
+        out.aux_y,
+        &mut chroma,
+    );
     Ok(())
 }
 

@@ -158,6 +158,51 @@ unsafe fn rgb_2x2_to_uv_4(
     )
 }
 
+/// Loads 8 columns from two source rows, converts luma to packed bytes, and computes
+/// 2x2 averaged full-range BT.709 chroma vectors for either NV12 or I420 packing.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn load_and_convert_8_avx2(
+    base0: *const u8,
+    base1: *const u8,
+    off_ptr: *const usize,
+    col: usize,
+    contiguous: bool,
+    is_bgra: bool,
+) -> ([u8; 8], [u8; 8], __m256i, __m256i) {
+    // SAFETY: caller guarantees bounds for all `chunks * 8` columns and offsets.
+    let (px0, px1) = if contiguous {
+        let byte_off = col.saturating_mul(4);
+        unsafe {
+            (
+                _mm256_loadu_si256(base0.add(byte_off).cast::<__m256i>()),
+                _mm256_loadu_si256(base1.add(byte_off).cast::<__m256i>()),
+            )
+        }
+    } else {
+        unsafe {
+            let col_off = off_ptr.add(col);
+            (
+                gather_8_pixels(base0, col_off),
+                gather_8_pixels(base1, col_off),
+            )
+        }
+    };
+
+    // SAFETY: AVX2 target feature is active for this function.
+    unsafe {
+        let (r0, g0, b0) = split_rgb_8(px0, is_bgra);
+        let (r1, g1, b1) = split_rgb_8(px1, is_bgra);
+
+        let y0_bytes = pack_8_i32_to_u8(rgb_to_y_8(r0, g0, b0));
+        let y1_bytes = pack_8_i32_to_u8(rgb_to_y_8(r1, g1, b1));
+        let (u_vec, v_vec) = rgb_2x2_to_uv_4(r0, g0, b0, r1, g1, b1);
+        (y0_bytes, y1_bytes, u_vec, v_vec)
+    }
+}
+
 /// Converts `count_8` chunks of 8 columns (16 pixels across two rows) into NV12 (`Y0`, `Y1`,
 /// interleaved `UV`) using AVX2 gather (scaled) or unaligned loads (1:1 contiguous).
 ///
@@ -191,34 +236,10 @@ pub unsafe fn convert_row_pair_nv12_avx2(
 
     for idx in 0..chunks {
         let col = idx.saturating_mul(8);
-        // SAFETY: caller guarantees bounds for all `chunks * 8` columns and offsets.
-        let (px0, px1) = if contiguous {
-            let byte_off = col.saturating_mul(4);
-            unsafe {
-                (
-                    _mm256_loadu_si256(base0.add(byte_off).cast::<__m256i>()),
-                    _mm256_loadu_si256(base1.add(byte_off).cast::<__m256i>()),
-                )
-            }
-        } else {
-            unsafe {
-                let col_off = off_ptr.add(col);
-                (
-                    gather_8_pixels(base0, col_off),
-                    gather_8_pixels(base1, col_off),
-                )
-            }
-        };
-
-        // SAFETY: AVX2 target feature is active for this function.
+        // SAFETY: AVX2 is active and caller guarantees bounds for all `chunks * 8` columns.
         unsafe {
-            let (r0, g0, b0) = split_rgb_8(px0, is_bgra);
-            let (r1, g1, b1) = split_rgb_8(px1, is_bgra);
-
-            let y0_bytes = pack_8_i32_to_u8(rgb_to_y_8(r0, g0, b0));
-            let y1_bytes = pack_8_i32_to_u8(rgb_to_y_8(r1, g1, b1));
-
-            let (u_vec, v_vec) = rgb_2x2_to_uv_4(r0, g0, b0, r1, g1, b1);
+            let (y0_bytes, y1_bytes, u_vec, v_vec) =
+                load_and_convert_8_avx2(base0, base1, off_ptr, col, contiguous, is_bgra);
             let uv_interleaved = _mm256_blend_epi32::<0xAA>(u_vec, v_vec);
             let uv_bytes = pack_8_i32_to_u8(uv_interleaved);
 
@@ -262,34 +283,10 @@ pub unsafe fn convert_row_pair_i420_avx2(
     for idx in 0..chunks {
         let col = idx.saturating_mul(8);
         let chroma_col = idx.saturating_mul(4);
-        // SAFETY: caller guarantees bounds for all `chunks * 8` columns and offsets.
-        let (px0, px1) = if contiguous {
-            let byte_off = col.saturating_mul(4);
-            unsafe {
-                (
-                    _mm256_loadu_si256(base0.add(byte_off).cast::<__m256i>()),
-                    _mm256_loadu_si256(base1.add(byte_off).cast::<__m256i>()),
-                )
-            }
-        } else {
-            unsafe {
-                let col_off = off_ptr.add(col);
-                (
-                    gather_8_pixels(base0, col_off),
-                    gather_8_pixels(base1, col_off),
-                )
-            }
-        };
-
-        // SAFETY: AVX2 target feature is active for this function.
+        // SAFETY: AVX2 is active and caller guarantees bounds for all `chunks * 8` columns.
         unsafe {
-            let (r0, g0, b0) = split_rgb_8(px0, is_bgra);
-            let (r1, g1, b1) = split_rgb_8(px1, is_bgra);
-
-            let y0_bytes = pack_8_i32_to_u8(rgb_to_y_8(r0, g0, b0));
-            let y1_bytes = pack_8_i32_to_u8(rgb_to_y_8(r1, g1, b1));
-
-            let (u_vec, v_vec) = rgb_2x2_to_uv_4(r0, g0, b0, r1, g1, b1);
+            let (y0_bytes, y1_bytes, u_vec, v_vec) =
+                load_and_convert_8_avx2(base0, base1, off_ptr, col, contiguous, is_bgra);
             let u_bytes = pack_even_4_i32_to_u8(u_vec);
             let v_bytes = pack_even_4_i32_to_u8(v_vec);
 

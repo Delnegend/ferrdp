@@ -152,6 +152,51 @@ unsafe fn rgb_2x2_to_uv_8(
     )
 }
 
+/// Loads 16 columns from two source rows, converts luma to packed `__m128i` vectors, and
+/// computes 2x2 averaged full-range BT.709 chroma vectors for NV12 or I420 packing.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn load_and_convert_16_avx512(
+    base0: *const u8,
+    base1: *const u8,
+    off_ptr: *const usize,
+    col: usize,
+    contiguous: bool,
+    is_bgra: bool,
+) -> (__m128i, __m128i, __m512i, __m512i) {
+    // SAFETY: caller guarantees bounds for all `chunks * 16` columns and offsets.
+    let (px0, px1) = if contiguous {
+        let byte_off = col.saturating_mul(4);
+        unsafe {
+            (
+                _mm512_loadu_si512(base0.add(byte_off).cast()),
+                _mm512_loadu_si512(base1.add(byte_off).cast()),
+            )
+        }
+    } else {
+        unsafe {
+            let col_off = off_ptr.add(col);
+            (
+                gather_16_pixels(base0, col_off),
+                gather_16_pixels(base1, col_off),
+            )
+        }
+    };
+
+    // SAFETY: AVX-512 target features are active for this function.
+    unsafe {
+        let (r0, g0, b0) = split_rgb_16(px0, is_bgra);
+        let (r1, g1, b1) = split_rgb_16(px1, is_bgra);
+
+        let y0_packed = _mm512_cvtepi32_epi8(rgb_to_y_16(r0, g0, b0));
+        let y1_packed = _mm512_cvtepi32_epi8(rgb_to_y_16(r1, g1, b1));
+        let (u_vec, v_vec) = rgb_2x2_to_uv_8(r0, g0, b0, r1, g1, b1);
+        (y0_packed, y1_packed, u_vec, v_vec)
+    }
+}
+
 /// Converts `count_16` chunks of 16 columns (32 pixels across two rows) into NV12 (`Y0`, `Y1`,
 /// interleaved `UV`) using AVX-512 gather (scaled) or unaligned 512-bit loads (1:1 contiguous).
 ///
@@ -185,34 +230,10 @@ pub unsafe fn convert_row_pair_nv12_avx512(
 
     for idx in 0..chunks {
         let col = idx.saturating_mul(16);
-        // SAFETY: caller guarantees bounds for all `chunks * 16` columns and offsets.
-        let (px0, px1) = if contiguous {
-            let byte_off = col.saturating_mul(4);
-            unsafe {
-                (
-                    _mm512_loadu_si512(base0.add(byte_off).cast()),
-                    _mm512_loadu_si512(base1.add(byte_off).cast()),
-                )
-            }
-        } else {
-            unsafe {
-                let col_off = off_ptr.add(col);
-                (
-                    gather_16_pixels(base0, col_off),
-                    gather_16_pixels(base1, col_off),
-                )
-            }
-        };
-
-        // SAFETY: AVX-512 target features are active and output buffers hold `chunks * 16` bytes.
+        // SAFETY: AVX-512 is active and caller guarantees bounds for all `chunks * 16` columns.
         unsafe {
-            let (r0, g0, b0) = split_rgb_16(px0, is_bgra);
-            let (r1, g1, b1) = split_rgb_16(px1, is_bgra);
-
-            let y0_packed = _mm512_cvtepi32_epi8(rgb_to_y_16(r0, g0, b0));
-            let y1_packed = _mm512_cvtepi32_epi8(rgb_to_y_16(r1, g1, b1));
-
-            let (u_vec, v_vec) = rgb_2x2_to_uv_8(r0, g0, b0, r1, g1, b1);
+            let (y0_packed, y1_packed, u_vec, v_vec) =
+                load_and_convert_16_avx512(base0, base1, off_ptr, col, contiguous, is_bgra);
             let uv_interleaved = _mm512_mask_blend_epi32(0xAAAA, u_vec, v_vec);
             let uv_packed = _mm512_cvtepi32_epi8(uv_interleaved);
 
@@ -256,35 +277,10 @@ pub unsafe fn convert_row_pair_i420_avx512(
     for idx in 0..chunks {
         let col = idx.saturating_mul(16);
         let chroma_col = idx.saturating_mul(8);
-        // SAFETY: caller guarantees bounds for all `chunks * 16` columns and offsets.
-        let (px0, px1) = if contiguous {
-            let byte_off = col.saturating_mul(4);
-            unsafe {
-                (
-                    _mm512_loadu_si512(base0.add(byte_off).cast()),
-                    _mm512_loadu_si512(base1.add(byte_off).cast()),
-                )
-            }
-        } else {
-            unsafe {
-                let col_off = off_ptr.add(col);
-                (
-                    gather_16_pixels(base0, col_off),
-                    gather_16_pixels(base1, col_off),
-                )
-            }
-        };
-
-        // SAFETY: AVX-512 target features are active and output buffers hold `chunks * 16` (luma)
-        // and `chunks * 8` (chroma) bytes.
+        // SAFETY: AVX-512 is active and caller guarantees bounds for all `chunks * 16` columns.
         unsafe {
-            let (r0, g0, b0) = split_rgb_16(px0, is_bgra);
-            let (r1, g1, b1) = split_rgb_16(px1, is_bgra);
-
-            let y0_packed = _mm512_cvtepi32_epi8(rgb_to_y_16(r0, g0, b0));
-            let y1_packed = _mm512_cvtepi32_epi8(rgb_to_y_16(r1, g1, b1));
-
-            let (u_vec, v_vec) = rgb_2x2_to_uv_8(r0, g0, b0, r1, g1, b1);
+            let (y0_packed, y1_packed, u_vec, v_vec) =
+                load_and_convert_16_avx512(base0, base1, off_ptr, col, contiguous, is_bgra);
             let u_bytes = pack_even_8_i32_to_u8(u_vec);
             let v_bytes = pack_even_8_i32_to_u8(v_vec);
 
