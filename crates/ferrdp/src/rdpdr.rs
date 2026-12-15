@@ -13,15 +13,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use ironrdp_core::{Encode, EncodeResult, WriteCursor, ensure_size, impl_as_any};
+use ironrdp_core::impl_as_any;
 use ironrdp_pdu::PduResult;
 use ironrdp_pdu::gcc::ChannelName;
 use ironrdp_server::{ServerEvent, ServerEventSender, SvcRegistrar, SvcServerFactory};
-use ironrdp_svc::{CompressionCondition, SvcEncode, SvcMessage, SvcProcessor, SvcServerProcessor};
+use ironrdp_svc::{CompressionCondition, SvcMessage, SvcProcessor, SvcServerProcessor};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::rdpdr_webdav::WebDavBridgeHandle;
+use crate::util::RawPdu;
 
 /// Static Virtual Channel name for `MS-RDPEFS` (`rdpdr`).
 pub const RDPDR_CHANNEL_NAME: ChannelName = ChannelName::from_static(b"rdpdr\0\0\0");
@@ -132,32 +133,6 @@ struct IoCompletion {
     /// Operation-specific completion bytes following the 16-byte completion header.
     payload: Vec<u8>,
 }
-
-/// Raw pre-encoded outgoing `RDPDR` SVC PDU implementing [`SvcEncode`].
-struct RawRdpdrPdu {
-    /// Diagnostic PDU name.
-    name: &'static str,
-    /// Serialized `RDPDR` packet bytes starting with the 4-byte `RDPDR_HEADER`.
-    bytes: Vec<u8>,
-}
-
-impl Encode for RawRdpdrPdu {
-    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
-        ensure_size!(in: dst, size: self.bytes.len());
-        dst.write_slice(&self.bytes);
-        Ok(())
-    }
-
-    fn name(&self) -> &'static str {
-        self.name
-    }
-
-    fn size(&self) -> usize {
-        self.bytes.len()
-    }
-}
-
-impl SvcEncode for RawRdpdrPdu {}
 
 /// Appends the 4-byte `RDPDR_HEADER` (`component`, `packet_id`) to `dst`.
 fn write_rdpdr_header(dst: &mut Vec<u8>, packet_id: u16) {
@@ -532,7 +507,7 @@ impl RdpdrClientHandle {
             map.insert(completion_id, tx);
         }
 
-        let msg = SvcMessage::from(RawRdpdrPdu { name, bytes });
+        let msg = SvcMessage::from(RawPdu { name, bytes });
         if sender
             .send(ServerEvent::Svc {
                 channel_name: RDPDR_CHANNEL_NAME,
@@ -773,12 +748,12 @@ impl RdpdrServerProcessor {
                     list.push(drive.clone());
                 }
                 added_drives.push(drive);
-                replies.push(SvcMessage::from(RawRdpdrPdu {
+                replies.push(SvcMessage::from(RawPdu {
                     name: "DR_CORE_DEVICE_ANNOUNCE_RSP",
                     bytes: encode_device_reply(device_id, STATUS_SUCCESS),
                 }));
             } else {
-                replies.push(SvcMessage::from(RawRdpdrPdu {
+                replies.push(SvcMessage::from(RawPdu {
                     name: "DR_CORE_DEVICE_ANNOUNCE_RSP",
                     bytes: encode_device_reply(device_id, STATUS_UNSUCCESSFUL),
                 }));
@@ -864,7 +839,7 @@ impl SvcProcessor for RdpdrServerProcessor {
 
     fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
         debug!("Starting MS-RDPEFS (rdpdr) static virtual channel");
-        Ok(vec![SvcMessage::from(RawRdpdrPdu {
+        Ok(vec![SvcMessage::from(RawPdu {
             name: "DR_CORE_SERVER_ANNOUNCE_REQ",
             bytes: encode_server_announce(self.client_id),
         })])
@@ -895,7 +870,7 @@ impl SvcProcessor for RdpdrServerProcessor {
                     minor = self.client_minor,
                     "Received RDPDR Client Announce Reply; sending Server Capabilities"
                 );
-                return Ok(vec![SvcMessage::from(RawRdpdrPdu {
+                return Ok(vec![SvcMessage::from(RawPdu {
                     name: "DR_CORE_CAPABILITY_REQ",
                     bytes: encode_server_capabilities(),
                 })]);
@@ -919,7 +894,7 @@ impl SvcProcessor for RdpdrServerProcessor {
                     "Received RDPDR Client Capabilities; sending ClientId Confirm + User Logged On"
                 );
                 return Ok(vec![
-                    SvcMessage::from(RawRdpdrPdu {
+                    SvcMessage::from(RawPdu {
                         name: "DR_CORE_SERVER_CLIENTID_CONFIRM",
                         bytes: encode_client_id_confirm(
                             RDPDR_VERSION_MAJOR,
@@ -927,7 +902,7 @@ impl SvcProcessor for RdpdrServerProcessor {
                             self.client_id,
                         ),
                     }),
-                    SvcMessage::from(RawRdpdrPdu {
+                    SvcMessage::from(RawPdu {
                         name: "DR_CORE_USER_LOGGEDON",
                         bytes: encode_user_logged_on(),
                     }),

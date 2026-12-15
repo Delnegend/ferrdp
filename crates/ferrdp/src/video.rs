@@ -6,8 +6,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixDatagram;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Once, RwLock};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
@@ -25,28 +24,18 @@ use tracing::{debug, info, warn};
 use crate::cursor::CursorCache;
 use crate::egfx::{EgfxH264Submitter, EgfxWakeEvent, RawVideoFrame, SubmitOutcome};
 use crate::eis::PointerMappingState;
-
-/// Ensures `pipewire::init()` is invoked once per process for video capture.
-static PW_VIDEO_INIT: Once = Once::new();
+use crate::pw_util::PipeWireThread;
 
 /// Atomic wake bit set when EGFX capability negotiation becomes ready.
 const WAKE_READY: u8 = 1 << 0;
 /// Atomic wake bit set when the client acknowledges an EGFX H.264 frame.
 const WAKE_ACK: u8 = 1 << 1;
 
-/// Control command sent over `pw::channel` to quit the `PipeWire` video mainloop.
-enum VideoControl {
-    /// Exit the `PipeWire` video mainloop cleanly.
-    Stop,
-}
-
 /// Captures raw RGBA/BGRA frames from a `PipeWire` screencast node on a dedicated
 /// thread and pushes `DisplayUpdate`s into `ironrdp-server`.
 pub struct PipeWireVideoCapture {
-    /// Control channel sending [`VideoControl::Stop`] to terminate the capture thread.
-    stop_tx: pw::channel::Sender<VideoControl>,
-    /// Join handle for the `PipeWire` video capture thread.
-    thread: Option<JoinHandle<()>>,
+    /// Dedicated `PipeWire` video mainloop thread stopped automatically on drop.
+    _worker: PipeWireThread,
 }
 
 impl PipeWireVideoCapture {
@@ -84,9 +73,6 @@ impl PipeWireVideoCapture {
         pointer_mapping: Arc<RwLock<PointerMappingState>>,
         egfx: Option<EgfxH264Submitter>,
     ) -> Result<Self> {
-        PW_VIDEO_INIT.call_once(pw::init);
-
-        let (control_tx, control_rx) = pw::channel::channel::<VideoControl>();
         // Use a lock-free non-blocking UnixDatagram + AtomicU8 bitmask for EGFX wakeups
         // instead of `pw::channel`. `pipewire::channel::Receiver::attach` holds an internal
         // mutex while running its callback, which would AB-BA deadlock against
@@ -112,12 +98,14 @@ impl PipeWireVideoCapture {
                 }
             })));
         }
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
-        let thread = thread::Builder::new()
-            .name(format!("ferrdp_vid_{node_id}"))
-            .spawn(move || {
+        let worker = PipeWireThread::spawn(
+            format!("ferrdp_vid_{node_id}"),
+            "video",
+            move |mainloop, context, run_loop| {
                 run_video_capture_loop(
+                    mainloop,
+                    context,
                     pipewire_fd,
                     node_id,
                     origin,
@@ -126,42 +114,15 @@ impl PipeWireVideoCapture {
                     &suppressed,
                     pointer_mapping,
                     egfx,
-                    control_rx,
                     wake_reader,
                     wake_flags,
-                    &ready_tx,
-                );
-            })
-            .map_err(|e| anyhow!("spawning PipeWire video thread: {e}"))?;
+                    run_loop,
+                )
+            },
+        )
+        .map_err(|err| anyhow!(err))?;
 
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                stop_tx: control_tx,
-                thread: Some(thread),
-            }),
-            Ok(Err(err)) => {
-                let _ = thread.join();
-                Err(anyhow!(err))
-            }
-            Err(_) => {
-                let _ = thread.join();
-                Err(anyhow!("PipeWire video thread exited before ready"))
-            }
-        }
-    }
-
-    /// Signals the `PipeWire` mainloop to quit and joins the capture thread.
-    pub fn stop(&mut self) {
-        let _ = self.stop_tx.send(VideoControl::Stop);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for PipeWireVideoCapture {
-    fn drop(&mut self) {
-        self.stop();
+        Ok(Self { _worker: worker })
     }
 }
 
@@ -181,6 +142,21 @@ struct CachedFrame {
     stride: usize,
     /// Copied source pixel bytes retained until EGFX wakes and sends the frame.
     data: Vec<u8>,
+}
+
+impl CachedFrame {
+    /// Borrows this cached frame as a [`RawVideoFrame`] for encoding or bitmap fallback.
+    fn as_raw(&self) -> RawVideoFrame<'_> {
+        RawVideoFrame {
+            src_width: self.src_width,
+            src_height: self.src_height,
+            dst_width: self.dst_width,
+            dst_height: self.dst_height,
+            pixel_format: self.pixel_format,
+            bytes: &self.data,
+            stride: self.stride,
+        }
+    }
 }
 
 /// Capture state shared on the `PipeWire` thread between stream callbacks and EGFX wakeups.
@@ -655,16 +631,7 @@ fn handle_egfx_wake(
         let (Some(submitter), Some(frame)) = (egfx.as_mut(), cached_frame.as_ref()) else {
             return;
         };
-        let raw = RawVideoFrame {
-            src_width: frame.src_width,
-            src_height: frame.src_height,
-            dst_width: frame.dst_width,
-            dst_height: frame.dst_height,
-            pixel_format: frame.pixel_format,
-            bytes: &frame.data,
-            stride: frame.stride,
-        };
-        submitter.submit_frame(&raw, ts_ms)
+        submitter.submit_frame(&frame.as_raw(), ts_ms)
     };
 
     match outcome {
@@ -680,17 +647,8 @@ fn handle_egfx_wake(
             let fallback = state.cached_frame.take();
             drop(state);
             if let Some(frame) = fallback {
-                let raw = RawVideoFrame {
-                    src_width: frame.src_width,
-                    src_height: frame.src_height,
-                    dst_width: frame.dst_width,
-                    dst_height: frame.dst_height,
-                    pixel_format: frame.pixel_format,
-                    bytes: &frame.data,
-                    stride: frame.stride,
-                };
                 let mut scaled_buf = Vec::new();
-                emit_bitmap_fallback(updates_tx, origin, &raw, &mut scaled_buf);
+                emit_bitmap_fallback(updates_tx, origin, &frame.as_raw(), &mut scaled_buf);
             }
         }
     }
@@ -723,9 +681,11 @@ fn video_stream_props() -> pw::properties::PropertiesBox {
     }
 }
 
-/// Runs the dedicated `PipeWire` screencast mainloop until [`VideoControl::Stop`].
+/// Runs the dedicated `PipeWire` screencast mainloop until signaled to stop.
 #[allow(clippy::too_many_arguments)]
 fn run_video_capture_loop(
+    mainloop: &pw::main_loop::MainLoopRc,
+    context: &pw::context::ContextRc,
     pipewire_fd: OwnedFd,
     node_id: u32,
     origin: (u16, u16),
@@ -734,41 +694,16 @@ fn run_video_capture_loop(
     suppressed: &Arc<AtomicBool>,
     pointer_mapping: Arc<RwLock<PointerMappingState>>,
     egfx: Option<EgfxH264Submitter>,
-    stop_rx: pw::channel::Receiver<VideoControl>,
     wake_reader: UnixDatagram,
     wake_flags: Arc<AtomicU8>,
-    ready_tx: &std::sync::mpsc::SyncSender<Result<(), String>>,
-) {
-    let mainloop = match pw::main_loop::MainLoopRc::new(None) {
-        Ok(ml) => ml,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("creating PipeWire video MainLoop: {e}")));
-            return;
-        }
-    };
-    let context = match pw::context::ContextRc::new(&mainloop, None) {
-        Ok(ctx) => ctx,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("creating PipeWire video Context: {e}")));
-            return;
-        }
-    };
-    let core = match context.connect_fd(pipewire_fd, None) {
-        Ok(core) => core,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("connecting PipeWire remote fd: {e}")));
-            return;
-        }
-    };
+    run_loop: &mut dyn FnMut(),
+) -> Result<(), String> {
+    let core = context
+        .connect_fd(pipewire_fd, None)
+        .map_err(|e| format!("connecting PipeWire remote fd: {e}"))?;
 
-    let stream =
-        match pw::stream::StreamBox::new(&core, "ferrdp-video-capture", video_stream_props()) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = ready_tx.send(Err(format!("creating PipeWire video Stream: {e}")));
-                return;
-            }
-        };
+    let stream = pw::stream::StreamBox::new(&core, "ferrdp-video-capture", video_stream_props())
+        .map_err(|e| format!("creating PipeWire video Stream: {e}"))?;
 
     let started_at = Instant::now();
     let shared = Rc::new(RefCell::new(SharedCaptureState {
@@ -792,7 +727,7 @@ fn run_video_capture_loop(
         origin,
     };
 
-    let _listener = match stream
+    let _listener = stream
         .add_local_listener_with_user_data(state)
         .state_changed(|_, _, old, new| {
             debug!(?old, ?new, "PipeWire video stream state changed");
@@ -800,28 +735,9 @@ fn run_video_capture_loop(
         .param_changed(handle_param_changed)
         .process(handle_process_buffer)
         .register()
-    {
-        Ok(l) => l,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("registering PipeWire video listener: {e}")));
-            return;
-        }
-    };
+        .map_err(|e| format!("registering PipeWire video listener: {e}"))?;
 
-    if let Err(err) = connect_video_stream(&stream, node_id) {
-        let _ = ready_tx.send(Err(err));
-        return;
-    }
-
-    let mainloop_weak = mainloop.downgrade();
-    let _ctrl_attached = stop_rx.attach(mainloop.loop_(), move |msg| match msg {
-        VideoControl::Stop => {
-            debug!("Stopping PipeWire video capture loop");
-            if let Some(ml) = mainloop_weak.upgrade() {
-                ml.quit();
-            }
-        }
-    });
+    connect_video_stream(&stream, node_id)?;
 
     let wake_shared = Rc::clone(&shared);
     let wake_suppressed = Arc::clone(suppressed);
@@ -840,12 +756,12 @@ fn run_video_capture_loop(
             );
         });
 
-    let _ = ready_tx.send(Ok(()));
-    mainloop.run();
+    run_loop();
 
     if let Some(ref submitter) = shared.borrow().egfx {
         submitter.set_wake_callback(None);
     }
+    Ok(())
 }
 
 /// Centered aspect-preserving content rectangle inside the client desktop viewport.

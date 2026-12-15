@@ -71,26 +71,7 @@ pub fn parse_file_uri(line: &str) -> Option<PathBuf> {
         return None;
     };
 
-    let bytes = path_part.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes.get(idx) == Some(&b'%')
-            && let (Some(&hi), Some(&lo)) = (
-                bytes.get(idx.saturating_add(1)),
-                bytes.get(idx.saturating_add(2)),
-            )
-            && let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo))
-        {
-            decoded.push((h << 4) | l);
-            idx = idx.saturating_add(3);
-            continue;
-        }
-        if let Some(&b) = bytes.get(idx) {
-            decoded.push(b);
-        }
-        idx = idx.saturating_add(1);
-    }
+    let decoded = crate::util::percent_decode_bytes(&path_part);
     let text = String::from_utf8(decoded).ok()?;
     Some(PathBuf::from(text))
 }
@@ -115,16 +96,6 @@ pub fn encode_uri_list(paths: &[PathBuf]) -> String {
         out.push_str("\r\n");
     }
     out
-}
-
-/// Converts a single ASCII hex digit byte into its numeric nibble (`0..=15`).
-const fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b.saturating_sub(b'0')),
-        b'a'..=b'f' => Some(b.saturating_sub(b'a').saturating_add(10)),
-        b'A'..=b'F' => Some(b.saturating_sub(b'A').saturating_add(10)),
-        _ => None,
-    }
 }
 
 /// Formats a nibble (`0..=15`) as an uppercase ASCII hex character.

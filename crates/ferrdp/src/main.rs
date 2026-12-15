@@ -33,6 +33,8 @@ mod eis;
 mod input;
 /// XDG Desktop Portal `RemoteDesktop` and `ScreenCast` session lifecycle.
 mod portal;
+/// Shared `PipeWire` mainloop worker thread lifecycle and S16LE audio pod helpers.
+mod pw_util;
 /// `MS-RDPEFS` (`rdpdr`) client drive/folder redirection Static Virtual Channel.
 mod rdpdr;
 /// Localhost `WebDAV` loopback bridge exposing redirected `RDPDR` client drives.
@@ -47,6 +49,8 @@ mod rdpeudp;
 mod server;
 /// TLS certificate loading and automatic self-signed pair generation.
 mod tls;
+/// Shared helpers for raw virtual-channel PDUs and URI percent-decoding.
+mod util;
 /// `PipeWire` screencast capture, aspect-preserving letterboxing, and EGFX wakeup loop.
 mod video;
 

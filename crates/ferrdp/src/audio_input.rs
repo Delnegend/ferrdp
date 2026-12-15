@@ -4,22 +4,20 @@
 //! bridged to a `PipeWire` virtual audio source (`Audio/Source/Virtual`).
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, Once};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex};
 
-use ironrdp_core::{Encode, EncodeResult, WriteCursor, ensure_size, impl_as_any};
-use ironrdp_dvc::{DrdynvcServer, DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor};
+use ironrdp_core::impl_as_any;
+use ironrdp_dvc::{DrdynvcServer, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_pdu::PduResult;
 use ironrdp_server::{DvcServerFactory, ServerEvent, ServerEventSender};
-use libspa::param::audio::{AudioFormat as SpaAudioFormat, AudioInfoRaw};
 use libspa::pod::Pod;
 use pipewire as pw;
 use pw::properties::properties;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-/// Ensures `pipewire::init()` is called once per process for virtual microphone output.
-static PW_MIC_INIT: Once = Once::new();
+use crate::pw_util::{PipeWireThread, build_s16le_format_pod};
+use crate::util::RawPdu;
 
 /// Official `MS-RDPEAI` Dynamic Virtual Channel name.
 pub const AUDIO_INPUT_CHANNEL_NAME: &str = "AUDIO_INPUT";
@@ -146,32 +144,6 @@ impl AudioInputFormat {
         })
     }
 }
-
-/// Raw pre-serialized outgoing `MS-RDPEAI` DVC PDU wrapper implementing [`DvcEncode`].
-struct RawAudioInputPdu {
-    /// PDU name for diagnostic logging.
-    name: &'static str,
-    /// Complete serialized PDU bytes starting with the 1-byte `MessageId`.
-    bytes: Vec<u8>,
-}
-
-impl Encode for RawAudioInputPdu {
-    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
-        ensure_size!(in: dst, size: self.bytes.len());
-        dst.write_slice(&self.bytes);
-        Ok(())
-    }
-
-    fn name(&self) -> &'static str {
-        self.name
-    }
-
-    fn size(&self) -> usize {
-        self.bytes.len()
-    }
-}
-
-impl DvcEncode for RawAudioInputPdu {}
 
 /// Encodes `MSG_SNDIN_VERSION` (`5` bytes).
 pub fn encode_version_pdu(version: u32) -> Vec<u8> {
@@ -336,99 +308,43 @@ impl MicRingBuffer {
     }
 }
 
-/// Control signal terminating the virtual microphone `PipeWire` mainloop.
-enum MicControl {
-    /// Stop the `PipeWire` virtual source cleanly.
-    Stop,
-}
-
 /// Live `PipeWire` virtual microphone node (`Audio/Source/Virtual`) fed by incoming RDP audio.
 struct VirtualMicSource {
     /// Ring buffer receiving PCM bytes from `MSG_SNDIN_DATA`.
     ring: MicRingBuffer,
     /// Bytes per multi-channel PCM frame.
     frame_bytes: usize,
-    /// Channel signaling the `PipeWire` mainloop to stop.
-    stop_tx: pw::channel::Sender<MicControl>,
-    /// Worker thread handle joined on drop/stop.
-    thread: Option<JoinHandle<()>>,
+    /// Dedicated `PipeWire` mainloop worker stopped automatically on drop.
+    _worker: PipeWireThread,
 }
 
 impl VirtualMicSource {
     /// Spawns a `PipeWire` `Audio/Source/Virtual` node matching `format`.
     fn start(format: &AudioInputFormat) -> Result<Self, String> {
-        PW_MIC_INIT.call_once(pw::init);
         let ring = MicRingBuffer::new(format);
         let ring_clone = ring.clone();
         let format_clone = format.clone();
         let frame_bytes = usize::from(format.channels).saturating_mul(2).max(2);
-        let (stop_tx, stop_rx) = pw::channel::channel::<MicControl>();
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
-        let thread = thread::Builder::new()
-            .name("ferrdp_mic_pw".to_string())
-            .spawn(move || {
-                run_virtual_mic_loop(&format_clone, &ring_clone, stop_rx, &ready_tx);
-            })
-            .map_err(|e| format!("spawning PipeWire virtual mic thread: {e}"))?;
+        let worker = PipeWireThread::spawn(
+            "ferrdp_mic_pw",
+            "virtual mic",
+            move |_ml, context, run_loop| {
+                run_virtual_mic_loop(context, &format_clone, &ring_clone, run_loop)
+            },
+        )?;
 
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                ring,
-                frame_bytes,
-                stop_tx,
-                thread: Some(thread),
-            }),
-            Ok(Err(err)) => {
-                let _ = thread.join();
-                Err(err)
-            }
-            Err(_) => {
-                let _ = thread.join();
-                Err("PipeWire virtual mic thread exited before ready".to_string())
-            }
-        }
+        Ok(Self {
+            ring,
+            frame_bytes,
+            _worker: worker,
+        })
     }
 
     /// Feeds raw S16LE PCM samples from `MSG_SNDIN_DATA` into the virtual microphone ring buffer.
     fn push_pcm(&self, pcm: &[u8]) {
         self.ring.push(pcm, self.frame_bytes);
     }
-
-    /// Stops and joins the `PipeWire` virtual microphone thread.
-    fn stop(&mut self) {
-        let _ = self.stop_tx.send(MicControl::Stop);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for VirtualMicSource {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-/// Serializes an S16LE `PipeWire` audio format pod for the virtual microphone output stream.
-fn build_mic_format_pod(format: &AudioInputFormat) -> Result<Vec<u8>, String> {
-    let mut audio_info = AudioInfoRaw::new();
-    audio_info.set_format(SpaAudioFormat::S16LE);
-    audio_info.set_rate(format.sample_rate);
-    audio_info.set_channels(u32::from(format.channels));
-
-    let obj = libspa::pod::Object {
-        type_: libspa::utils::SpaTypes::ObjectParamFormat.as_raw(),
-        id: libspa::param::ParamType::EnumFormat.as_raw(),
-        properties: audio_info.into(),
-    };
-
-    libspa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &libspa::pod::Value::Object(obj),
-    )
-    .map(|(cursor, _)| cursor.into_inner())
-    .map_err(|e| format!("serializing PipeWire virtual mic format pod: {e:?}"))
 }
 
 /// `PipeWire` output callback filling one virtual microphone buffer from the ring buffer.
@@ -466,32 +382,14 @@ fn process_virtual_mic_buffer(
 
 /// Runs the `PipeWire` virtual microphone mainloop, streaming ring-buffer PCM into output buffers.
 fn run_virtual_mic_loop(
+    context: &pw::context::ContextRc,
     format: &AudioInputFormat,
     ring: &MicRingBuffer,
-    stop_rx: pw::channel::Receiver<MicControl>,
-    ready_tx: &std::sync::mpsc::SyncSender<Result<(), String>>,
-) {
-    let mainloop = match pw::main_loop::MainLoopRc::new(None) {
-        Ok(ml) => ml,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("creating PipeWire mic MainLoop: {e}")));
-            return;
-        }
-    };
-    let context = match pw::context::ContextRc::new(&mainloop, None) {
-        Ok(ctx) => ctx,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("creating PipeWire mic Context: {e}")));
-            return;
-        }
-    };
-    let core = match context.connect(None) {
-        Ok(core) => core,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("connecting PipeWire mic core: {e}")));
-            return;
-        }
-    };
+    run_loop: &mut dyn FnMut(),
+) -> Result<(), String> {
+    let core = context
+        .connect(None)
+        .map_err(|e| format!("connecting PipeWire mic core: {e}"))?;
 
     let channel_pos = if format.channels == 1 {
         "MONO"
@@ -507,13 +405,8 @@ fn run_virtual_mic_loop(
         "audio.position" => channel_pos,
     };
 
-    let stream = match pw::stream::StreamBox::new(&core, "ferrdp-microphone", props) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("creating PipeWire virtual mic Stream: {e}")));
-            return;
-        }
-    };
+    let stream = pw::stream::StreamBox::new(&core, "ferrdp-microphone", props)
+        .map_err(|e| format!("creating PipeWire virtual mic Stream: {e}"))?;
 
     let frame_bytes = usize::from(format.channels).saturating_mul(2).max(2);
     let target_frames = u64::from(format.sample_rate)
@@ -525,52 +418,27 @@ fn run_virtual_mic_loop(
         .saturating_mul(frame_bytes);
     let callback_ring = ring.clone();
 
-    let _listener = match stream
+    let _listener = stream
         .add_local_listener_with_user_data((callback_ring, frame_bytes, default_chunk_bytes))
         .process(process_virtual_mic_buffer)
         .register()
-    {
-        Ok(l) => l,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("registering PipeWire mic listener: {e}")));
-            return;
-        }
-    };
+        .map_err(|e| format!("registering PipeWire mic listener: {e}"))?;
 
-    let pod_bytes = match build_mic_format_pod(format) {
-        Ok(b) => b,
-        Err(err) => {
-            let _ = ready_tx.send(Err(err));
-            return;
-        }
-    };
-    let Some(pod) = Pod::from_bytes(&pod_bytes) else {
-        let _ = ready_tx.send(Err("invalid PipeWire mic pod".to_string()));
-        return;
-    };
+    let pod_bytes = build_s16le_format_pod(format.sample_rate, format.channels, "virtual mic")?;
+    let pod = Pod::from_bytes(&pod_bytes).ok_or_else(|| "invalid PipeWire mic pod".to_string())?;
 
     let mut params = [pod];
-    if let Err(e) = stream.connect(
-        libspa::utils::Direction::Output,
-        None,
-        pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::RT_PROCESS,
-        &mut params,
-    ) {
-        let _ = ready_tx.send(Err(format!("connecting PipeWire virtual mic stream: {e}")));
-        return;
-    }
+    stream
+        .connect(
+            libspa::utils::Direction::Output,
+            None,
+            pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::RT_PROCESS,
+            &mut params,
+        )
+        .map_err(|e| format!("connecting PipeWire virtual mic stream: {e}"))?;
 
-    let mainloop_weak = mainloop.downgrade();
-    let _stop_attached = stop_rx.attach(mainloop.loop_(), move |msg| match msg {
-        MicControl::Stop => {
-            if let Some(ml) = mainloop_weak.upgrade() {
-                ml.quit();
-            }
-        }
-    });
-
-    let _ = ready_tx.send(Ok(()));
-    mainloop.run();
+    run_loop();
+    Ok(())
 }
 
 /// Server-side `MS-RDPEAI` (`AUDIO_INPUT`) DVC processor managing microphone negotiation
@@ -633,7 +501,7 @@ impl DvcProcessor for AudioInputProcessor {
 
     fn start(&mut self, _channel_id: u32) -> PduResult<Vec<DvcMessage>> {
         debug!("Opening MS-RDPEAI AUDIO_INPUT microphone DVC channel");
-        Ok(vec![Box::new(RawAudioInputPdu {
+        Ok(vec![Box::new(RawPdu {
             name: "MSG_SNDIN_VERSION",
             bytes: encode_version_pdu(RDPEAI_VERSION_1),
         })])
@@ -655,7 +523,7 @@ impl DvcProcessor for AudioInputProcessor {
                     client_ver,
                     "Received AUDIO_INPUT client version; sending supported PCM formats"
                 );
-                return Ok(vec![Box::new(RawAudioInputPdu {
+                return Ok(vec![Box::new(RawPdu {
                     name: "MSG_SNDIN_FORMATS",
                     bytes: encode_formats_pdu(&self.server_formats),
                 })]);
@@ -684,7 +552,7 @@ impl DvcProcessor for AudioInputProcessor {
                     );
                     let open_bytes = encode_open_pdu(frames_per_packet, idx, &chosen);
                     self.active_format = Some(chosen);
-                    return Ok(vec![Box::new(RawAudioInputPdu {
+                    return Ok(vec![Box::new(RawPdu {
                         name: "MSG_SNDIN_OPEN",
                         bytes: open_bytes,
                     })]);

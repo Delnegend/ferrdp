@@ -171,35 +171,7 @@ async fn run_webdav_server(
 
 /// Percent-decodes a URL path segment safely into UTF-8.
 fn percent_decode_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if b == b'%'
-            && let (Some(&hi), Some(&lo)) = (
-                bytes.get(i.saturating_add(1)),
-                bytes.get(i.saturating_add(2)),
-            )
-            && let (Some(h), Some(l)) = (hex_val(hi), hex_val(lo))
-        {
-            out.push((h << 4) | l);
-            i = i.saturating_add(3);
-            continue;
-        }
-        out.push(b);
-        i = i.saturating_add(1);
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Converts an ASCII hex digit byte into its numeric nibble `0..=15`.
-const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b.saturating_sub(b'0')),
-        b'a'..=b'f' => Some(b.saturating_sub(b'a').saturating_add(10)),
-        b'A'..=b'F' => Some(b.saturating_sub(b'A').saturating_add(10)),
-        _ => None,
-    }
+    String::from_utf8_lossy(&crate::util::percent_decode_bytes(raw)).into_owned()
 }
 
 /// Splits a URL path such as `"/Shared/docs/a.txt"` into `(drive_name, rdp_backslash_path)`.

@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 
 use std::fmt;
-use std::sync::{Arc, Mutex, Once};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use fdk_aac_dyn::{AacEncoder, AacEncoderConfig};
-use ironrdp_core::{
-    Decode, Encode, EncodeResult, ReadCursor, WriteCursor, encode_vec, ensure_size, impl_as_any,
-};
+use ironrdp_core::{Decode, ReadCursor, encode_vec, impl_as_any};
 use ironrdp_dvc::{
-    DrdynvcServer, DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor, encode_dvc_messages,
+    DrdynvcServer, DvcMessage, DvcProcessor, DvcServerProcessor, encode_dvc_messages,
 };
 use ironrdp_pdu::PduResult;
 use ironrdp_rdpsnd::pdu::{
@@ -29,6 +26,9 @@ use pw::properties::properties;
 use tokio::sync::mpsc;
 use tracing::{debug, info, trace, warn};
 
+use crate::pw_util::{PipeWireThread, build_s16le_format_pod};
+use crate::util::RawPdu;
+
 /// Official `MS-RDPEA` Dynamic Virtual Channel name used by Windows App and modern `mstsc.exe`.
 pub const AUDIO_PLAYBACK_DVC_NAME: &str = "AUDIO_PLAYBACK_DVC";
 
@@ -40,9 +40,6 @@ const SNDC_TRAINING: u8 = 0x06;
 const SNDC_QUALITYMODE: u8 = 0x0C;
 /// `MS-RDPEA` `SNDPROLOG` message type: wave playback confirmation (`SNDC_WAVECONFIRM`).
 const SNDC_WAVECONFIRM: u8 = 0x05;
-
-/// Ensures `pipewire::init()` is called once per process for audio capture.
-static PW_INIT: Once = Once::new();
 
 /// Default target `PipeWire` audio capture latency in milliseconds (`10 ms` -> `512` frames at 48 kHz).
 pub const DEFAULT_AUDIO_LATENCY_MS: u32 = 10;
@@ -361,25 +358,13 @@ impl fmt::Display for AudioInitError {
 
 impl std::error::Error for AudioInitError {}
 
-/// Control command sent to the `PipeWire` audio capture mainloop thread.
-enum ControlMessage {
-    /// Terminate the `PipeWire` audio mainloop cleanly.
-    Stop,
-}
-
-/// Active `PipeWire` audio capture thread and stop signal channel.
-struct RunningCapture {
-    /// Channel sending [`ControlMessage::Stop`] to quit the `PipeWire` mainloop.
-    stop_tx: pw::channel::Sender<ControlMessage>,
-    /// Join handle for the audio capture worker thread.
-    thread: JoinHandle<()>,
-}
+/// Active `PipeWire` audio capture thread wrapper.
+struct RunningCapture(PipeWireThread);
 
 impl RunningCapture {
     /// Stops the `PipeWire` mainloop and waits for the worker thread to exit.
-    fn stop(self) {
-        let _ = self.stop_tx.send(ControlMessage::Stop);
-        let _ = self.thread.join();
+    fn stop(mut self) {
+        self.0.stop();
     }
 }
 
@@ -535,7 +520,7 @@ impl AudioWaveTarget {
                     warn!("Failed serializing AUDIO_PLAYBACK_DVC wave PDU");
                     return;
                 };
-                let dvc_msg: DvcMessage = Box::new(RawAudioPlaybackPdu {
+                let dvc_msg: DvcMessage = Box::new(RawPdu {
                     name: "AUDIO_PLAYBACK_DVC::Wave",
                     bytes: raw_bytes,
                 });
@@ -753,32 +738,6 @@ impl Drop for PipeWireSoundHandler {
     }
 }
 
-/// Pre-serialized outgoing `MS-RDPEA` DVC PDU wrapper implementing [`DvcEncode`].
-struct RawAudioPlaybackPdu {
-    /// PDU name for diagnostic logging.
-    name: &'static str,
-    /// Complete serialized `SNDPROLOG` + payload bytes.
-    bytes: Vec<u8>,
-}
-
-impl Encode for RawAudioPlaybackPdu {
-    fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
-        ensure_size!(in: dst, size: self.bytes.len());
-        dst.write_slice(&self.bytes);
-        Ok(())
-    }
-
-    fn name(&self) -> &'static str {
-        self.name
-    }
-
-    fn size(&self) -> usize {
-        self.bytes.len()
-    }
-}
-
-impl DvcEncode for RawAudioPlaybackPdu {}
-
 /// Handshake state for the `AUDIO_PLAYBACK_DVC` dynamic virtual channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AudioDvcState {
@@ -935,7 +894,7 @@ impl AudioPlaybackDvcServer {
             data: Vec::new(),
         });
         let bytes = encode_vec(&pdu).ok()?;
-        Some(Box::new(RawAudioPlaybackPdu {
+        Some(Box::new(RawPdu {
             name: "AUDIO_PLAYBACK_DVC::Training",
             bytes,
         }))
@@ -995,7 +954,7 @@ impl DvcProcessor for AudioPlaybackDvcServer {
             formats = self.formats.len(),
             "Opened AUDIO_PLAYBACK_DVC; sent ServerAudioFormats"
         );
-        Ok(vec![Box::new(RawAudioPlaybackPdu {
+        Ok(vec![Box::new(RawPdu {
             name: "AUDIO_PLAYBACK_DVC::ServerAudioFormats",
             bytes,
         })])
@@ -1135,51 +1094,32 @@ fn start_pipewire_capture(
         ));
     };
 
-    PW_INIT.call_once(pw::init);
-
     let target_latency_ms = resolve_audio_latency_ms();
     let quantum_frames = preferred_quantum_frames(config.sample_rate, target_latency_ms);
-    let (stop_tx, stop_rx) = pw::channel::channel::<ControlMessage>();
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-
-    let thread = thread::Builder::new()
-        .name("ferrdp_audio_pw".to_string())
-        .spawn(move || {
+    let worker =
+        PipeWireThread::spawn("ferrdp_audio_pw", "audio", move |_ml, context, run_loop| {
             run_audio_capture_loop(
+                context,
                 config,
                 packetizer,
                 quantum_frames,
                 target,
-                stop_rx,
-                &ready_tx,
-            );
-        })
-        .map_err(|e| format!("spawning PipeWire audio thread: {e}"))?;
+                run_loop,
+            )
+        })?;
 
-    match ready_rx.recv() {
-        Ok(Ok(())) => {
-            info!(
-                transport = transport_label,
-                codec = codec_label,
-                bitrate_bps,
-                sample_rate = config.sample_rate,
-                channels = config.channels,
-                bits = config.bits_per_sample,
-                quantum_frames,
-                target_latency_ms,
-                "Started low-latency PipeWire audio capture"
-            );
-            Ok(RunningCapture { stop_tx, thread })
-        }
-        Ok(Err(msg)) => {
-            let _ = thread.join();
-            Err(msg)
-        }
-        Err(_) => {
-            let _ = thread.join();
-            Err("PipeWire audio capture thread exited early".to_string())
-        }
-    }
+    info!(
+        transport = transport_label,
+        codec = codec_label,
+        bitrate_bps,
+        sample_rate = config.sample_rate,
+        channels = config.channels,
+        bits = config.bits_per_sample,
+        quantum_frames,
+        target_latency_ms,
+        "Started low-latency PipeWire audio capture"
+    );
+    Ok(RunningCapture(worker))
 }
 
 /// State stored inside the `PipeWire` audio stream process callback.
@@ -1194,27 +1134,6 @@ struct ListenerState {
     started_at: Instant,
     /// Whether the first captured callback's frame count has been logged.
     logged_first_callback: bool,
-}
-
-/// Serializes the negotiated S16LE PCM format pod for `PipeWire` stream connection.
-fn build_audio_format_pod(config: PcmConfig) -> Result<Vec<u8>, String> {
-    let mut audio_info = AudioInfoRaw::new();
-    audio_info.set_format(SpaAudioFormat::S16LE);
-    audio_info.set_rate(config.sample_rate);
-    audio_info.set_channels(u32::from(config.channels));
-
-    let obj = libspa::pod::Object {
-        type_: libspa::utils::SpaTypes::ObjectParamFormat.as_raw(),
-        id: libspa::param::ParamType::EnumFormat.as_raw(),
-        properties: audio_info.into(),
-    };
-
-    libspa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &libspa::pod::Value::Object(obj),
-    )
-    .map(|(cursor, _)| cursor.into_inner())
-    .map_err(|e| format!("serializing PipeWire audio format pod: {e:?}"))
 }
 
 /// Logs the negotiated `PipeWire` audio format and warns if it differs from `rdpsnd`.
@@ -1301,36 +1220,18 @@ fn process_audio_buffer(stream: &pw::stream::Stream, state: &mut ListenerState) 
     });
 }
 
-/// Runs the dedicated `PipeWire` sink-monitor capture loop until [`ControlMessage::Stop`].
+/// Runs the dedicated `PipeWire` sink-monitor capture loop until signaled to stop.
 fn run_audio_capture_loop(
+    context: &pw::context::ContextRc,
     config: PcmConfig,
     packetizer: AudioPacketizer,
     quantum_frames: usize,
     target: AudioWaveTarget,
-    stop_rx: pw::channel::Receiver<ControlMessage>,
-    ready_tx: &std::sync::mpsc::SyncSender<Result<(), String>>,
-) {
-    let mainloop = match pw::main_loop::MainLoopRc::new(None) {
-        Ok(ml) => ml,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("creating PipeWire MainLoop: {e}")));
-            return;
-        }
-    };
-    let context = match pw::context::ContextRc::new(&mainloop, None) {
-        Ok(ctx) => ctx,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("creating PipeWire Context: {e}")));
-            return;
-        }
-    };
-    let core = match context.connect(None) {
-        Ok(core) => core,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("connecting to PipeWire daemon: {e}")));
-            return;
-        }
-    };
+    run_loop: &mut dyn FnMut(),
+) -> Result<(), String> {
+    let core = context
+        .connect(None)
+        .map_err(|e| format!("connecting to PipeWire daemon: {e}"))?;
 
     let latency_prop = format!("{quantum_frames}/{}", config.sample_rate);
     let props = properties! {
@@ -1344,13 +1245,8 @@ fn run_audio_capture_loop(
         *pw::keys::NODE_LATENCY => latency_prop,
     };
 
-    let stream = match pw::stream::StreamBox::new(&core, "ferrdp-audio-capture", props) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("creating PipeWire Stream: {e}")));
-            return;
-        }
-    };
+    let stream = pw::stream::StreamBox::new(&core, "ferrdp-audio-capture", props)
+        .map_err(|e| format!("creating PipeWire Stream: {e}"))?;
 
     let state = ListenerState {
         config,
@@ -1359,59 +1255,37 @@ fn run_audio_capture_loop(
         started_at: Instant::now(),
         logged_first_callback: false,
     };
-    let _listener = match stream
+    let _listener = stream
         .add_local_listener_with_user_data(state)
         .param_changed(handle_audio_param_changed)
         .process(process_audio_buffer)
         .register()
-    {
-        Ok(l) => l,
-        Err(e) => {
-            let _ = ready_tx.send(Err(format!("registering PipeWire listener: {e}")));
-            return;
-        }
-    };
+        .map_err(|e| format!("registering PipeWire listener: {e}"))?;
 
-    let pod_bytes = match build_audio_format_pod(config) {
-        Ok(b) => b,
-        Err(err) => {
-            let _ = ready_tx.send(Err(err));
-            return;
-        }
-    };
-    let Some(pod) = Pod::from_bytes(&pod_bytes) else {
-        let _ = ready_tx.send(Err("invalid PipeWire audio pod".to_string()));
-        return;
-    };
+    let pod_bytes = build_s16le_format_pod(config.sample_rate, config.channels, "audio")?;
+    let pod =
+        Pod::from_bytes(&pod_bytes).ok_or_else(|| "invalid PipeWire audio pod".to_string())?;
 
     let mut params = [pod];
-    if let Err(e) = stream.connect(
-        libspa::utils::Direction::Input,
-        None,
-        pw::stream::StreamFlags::AUTOCONNECT
-            | pw::stream::StreamFlags::MAP_BUFFERS
-            | pw::stream::StreamFlags::RT_PROCESS,
-        &mut params,
-    ) {
-        let _ = ready_tx.send(Err(format!("connecting PipeWire audio stream: {e}")));
-        return;
-    }
+    stream
+        .connect(
+            libspa::utils::Direction::Input,
+            None,
+            pw::stream::StreamFlags::AUTOCONNECT
+                | pw::stream::StreamFlags::MAP_BUFFERS
+                | pw::stream::StreamFlags::RT_PROCESS,
+            &mut params,
+        )
+        .map_err(|e| format!("connecting PipeWire audio stream: {e}"))?;
 
-    let mainloop_weak = mainloop.downgrade();
-    let _stop_attached = stop_rx.attach(mainloop.loop_(), move |msg| match msg {
-        ControlMessage::Stop => {
-            if let Some(ml) = mainloop_weak.upgrade() {
-                ml.quit();
-            }
-        }
-    });
-
-    let _ = ready_tx.send(Ok(()));
-    mainloop.run();
+    run_loop();
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use ironrdp_core::WriteCursor;
+
     use super::*;
 
     #[test]
@@ -1619,9 +1493,7 @@ mod tests {
     #[test]
     fn audio_coordinator_prefers_dvc_over_static_rdpsnd_without_duplicate_streams() {
         fn spawn_mock_capture() -> RunningCapture {
-            let (stop_tx, _stop_rx) = pw::channel::channel::<ControlMessage>();
-            let thread = thread::spawn(|| {});
-            RunningCapture { stop_tx, thread }
+            RunningCapture(PipeWireThread::mock())
         }
 
         let coord = AudioCoordinator::new();
