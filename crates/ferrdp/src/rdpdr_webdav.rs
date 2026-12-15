@@ -177,12 +177,15 @@ fn percent_decode_path(raw: &str) -> String {
 /// Splits a URL path such as `"/Shared/docs/a.txt"` into `(drive_name, rdp_backslash_path)`.
 pub fn parse_webdav_target(url_path: &str) -> Option<(String, String)> {
     let decoded = percent_decode_path(url_path);
-    let trimmed = decoded.trim_matches('/');
+    let trimmed = decoded.trim_matches(['/', '\\']);
     if trimmed.is_empty() {
         return None;
     }
-    let mut parts = trimmed.split('/');
+    let mut parts = trimmed.split(['/', '\\']);
     let drive = parts.next()?.to_owned();
+    if drive.is_empty() || drive == "." || drive == ".." {
+        return None;
+    }
     let mut rel = String::new();
     for seg in parts {
         if seg.is_empty() || seg == "." || seg == ".." {
@@ -524,5 +527,22 @@ mod tests {
         );
         assert!(dir_xml.contains("<D:href>/C/sub/</D:href>"));
         assert!(dir_xml.contains("<D:getcontentlength>4096</D:getcontentlength>"));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn proptest_parse_webdav_target_strips_traversal_and_never_panics(
+            raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..128),
+        ) {
+            let path = format!("/{}", String::from_utf8_lossy(&raw));
+            if let Some((drive, rel)) = parse_webdav_target(&path) {
+                proptest::prop_assert!(!drive.is_empty());
+                proptest::prop_assert!(rel.starts_with('\\'));
+                for seg in rel.split('\\') {
+                    proptest::prop_assert_ne!(seg, "..");
+                    proptest::prop_assert_ne!(seg, ".");
+                }
+            }
+        }
     }
 }
