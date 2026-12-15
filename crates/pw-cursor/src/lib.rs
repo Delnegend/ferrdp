@@ -49,6 +49,33 @@ pub struct CursorSprite {
     pub pixels: Vec<u8>,
 }
 
+/// Serializes a `SPA_PARAM_Meta` pod requesting `meta_type` with buffer size descriptor `size`.
+fn build_meta_param(meta_type: u32, size: Value, label: &str) -> Result<Vec<u8>, String> {
+    let obj = libspa::pod::Object {
+        type_: SpaTypes::ObjectParamMeta.as_raw(),
+        id: libspa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            Property {
+                key: spa_sys::SPA_PARAM_META_type,
+                flags: PropertyFlags::empty(),
+                value: Value::Id(Id(meta_type)),
+            },
+            Property {
+                key: spa_sys::SPA_PARAM_META_size,
+                flags: PropertyFlags::empty(),
+                value: size,
+            },
+        ],
+    };
+
+    libspa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &Value::Object(obj),
+    )
+    .map(|(cursor, _)| cursor.into_inner())
+    .map_err(|e| format!("serializing SPA_PARAM_Meta {label} pod: {e:?}"))
+}
+
 /// Builds a serialized `SPA_PARAM_Meta` pod requesting `SPA_META_Cursor` metadata
 /// on `PipeWire` screencast buffers.
 ///
@@ -64,30 +91,7 @@ pub fn build_cursor_meta_param() -> Result<Vec<u8>, String> {
             max: 1_048_576,
         },
     )));
-
-    let obj = libspa::pod::Object {
-        type_: SpaTypes::ObjectParamMeta.as_raw(),
-        id: libspa::param::ParamType::Meta.as_raw(),
-        properties: vec![
-            Property {
-                key: spa_sys::SPA_PARAM_META_type,
-                flags: PropertyFlags::empty(),
-                value: Value::Id(Id(spa_sys::SPA_META_Cursor)),
-            },
-            Property {
-                key: spa_sys::SPA_PARAM_META_size,
-                flags: PropertyFlags::empty(),
-                value: size_choice,
-            },
-        ],
-    };
-
-    libspa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &Value::Object(obj),
-    )
-    .map(|(cursor, _)| cursor.into_inner())
-    .map_err(|e| format!("serializing SPA_PARAM_Meta cursor pod: {e:?}"))
+    build_meta_param(spa_sys::SPA_META_Cursor, size_choice, "cursor")
 }
 
 /// Builds a serialized `SPA_PARAM_Meta` pod requesting `SPA_META_Header` metadata
@@ -99,29 +103,7 @@ pub fn build_cursor_meta_param() -> Result<Vec<u8>, String> {
 pub fn build_header_meta_param() -> Result<Vec<u8>, String> {
     let size = i32::try_from(size_of::<spa_sys::spa_meta_header>())
         .map_err(|_| "spa_meta_header size overflow".to_string())?;
-    let obj = libspa::pod::Object {
-        type_: SpaTypes::ObjectParamMeta.as_raw(),
-        id: libspa::param::ParamType::Meta.as_raw(),
-        properties: vec![
-            Property {
-                key: spa_sys::SPA_PARAM_META_type,
-                flags: PropertyFlags::empty(),
-                value: Value::Id(Id(spa_sys::SPA_META_Header)),
-            },
-            Property {
-                key: spa_sys::SPA_PARAM_META_size,
-                flags: PropertyFlags::empty(),
-                value: Value::Int(size),
-            },
-        ],
-    };
-
-    libspa::pod::serialize::PodSerializer::serialize(
-        std::io::Cursor::new(Vec::new()),
-        &Value::Object(obj),
-    )
-    .map(|(cursor, _)| cursor.into_inner())
-    .map_err(|e| format!("serializing SPA_PARAM_Meta header pod: {e:?}"))
+    build_meta_param(spa_sys::SPA_META_Header, Value::Int(size), "header")
 }
 
 /// RAII guard ensuring a dequeued raw `pw_buffer` is always queued back to `PipeWire`.
