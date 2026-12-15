@@ -330,7 +330,6 @@ impl CliprdrBackend for WaylandClipboardBackend {
             return;
         };
 
-        let cache = Arc::clone(&self.cache);
         match kind {
             PendingRemoteFormat::FileList => {
                 // Handled directly by `on_remote_file_list` once `ironrdp-cliprdr` decodes `PackedFileList`.
@@ -338,19 +337,8 @@ impl CliprdrBackend for WaylandClipboardBackend {
             PendingRemoteFormat::Text => {
                 if let Some(raw_text) = decode_utf16le_nul(response.data()) {
                     let lf_text = normalize_crlf_to_lf(&raw_text);
-                    let hash = hash_bytes(lf_text.as_bytes());
-                    if let Ok(mut guard) = cache.lock() {
-                        guard.text = Some(lf_text.clone());
-                        guard.png = None;
-                        guard.dib = None;
-                        guard.last_remote_hash = Some(hash);
-                        guard.last_advertised_hash = Some(hash);
-                    }
-                    let _ = thread::Builder::new()
-                        .name("ferrdp_clip_copy".to_string())
-                        .spawn(move || {
-                            write_wayland_clipboard_bytes(None, lf_text.as_bytes());
-                        });
+                    let bytes = lf_text.as_bytes().to_vec();
+                    publish_remote_clipboard(&self.cache, None, bytes, |g| g.text = Some(lf_text));
                 }
             }
             PendingRemoteFormat::Png => {
@@ -358,38 +346,20 @@ impl CliprdrBackend for WaylandClipboardBackend {
                 if png.is_empty() || png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
                     return;
                 }
-                let hash = hash_bytes(&png);
-                if let Ok(mut guard) = cache.lock() {
-                    guard.text = None;
-                    guard.png = Some(png.clone());
-                    guard.dib = None;
-                    guard.last_remote_hash = Some(hash);
-                    guard.last_advertised_hash = Some(hash);
-                }
-                let _ = thread::Builder::new()
-                    .name("ferrdp_clip_copy".to_string())
-                    .spawn(move || {
-                        write_wayland_clipboard_bytes(Some("image/png"), &png);
-                    });
+                let cached = png.clone();
+                publish_remote_clipboard(&self.cache, Some("image/png"), png, |g| {
+                    g.png = Some(cached);
+                });
             }
             PendingRemoteFormat::Dib => {
                 if let Some(bmp) = dib_to_bmp(response.data()) {
                     if bmp.len() > MAX_CLIPBOARD_IMAGE_BYTES {
                         return;
                     }
-                    let hash = hash_bytes(&bmp);
-                    if let Ok(mut guard) = cache.lock() {
-                        guard.text = None;
-                        guard.png = None;
-                        guard.dib = Some(response.data().to_vec());
-                        guard.last_remote_hash = Some(hash);
-                        guard.last_advertised_hash = Some(hash);
-                    }
-                    let _ = thread::Builder::new()
-                        .name("ferrdp_clip_copy".to_string())
-                        .spawn(move || {
-                            write_wayland_clipboard_bytes(Some("image/bmp"), &bmp);
-                        });
+                    let dib = response.data().to_vec();
+                    publish_remote_clipboard(&self.cache, Some("image/bmp"), bmp, |g| {
+                        g.dib = Some(dib);
+                    });
                 }
             }
         }
@@ -625,6 +595,30 @@ fn sync_local_wayland_to_rdp(
             formats,
         )));
     }
+}
+
+/// Stores a received remote clipboard payload in `cache` (clearing stale formats and recording
+/// its echo-suppression hash) and writes `wayland_bytes` to the Wayland clipboard off-thread.
+fn publish_remote_clipboard(
+    cache: &Mutex<LocalClipboardCache>,
+    mime: Option<&'static str>,
+    wayland_bytes: Vec<u8>,
+    set_slot: impl FnOnce(&mut LocalClipboardCache),
+) {
+    let hash = hash_bytes(&wayland_bytes);
+    if let Ok(mut guard) = cache.lock() {
+        guard.text = None;
+        guard.png = None;
+        guard.dib = None;
+        set_slot(&mut guard);
+        guard.last_remote_hash = Some(hash);
+        guard.last_advertised_hash = Some(hash);
+    }
+    let _ = thread::Builder::new()
+        .name("ferrdp_clip_copy".to_string())
+        .spawn(move || {
+            write_wayland_clipboard_bytes(mime, &wayland_bytes);
+        });
 }
 
 /// Fulfills an incoming RDP `FormatDataRequest` from cached or fresh local Wayland clipboard data.

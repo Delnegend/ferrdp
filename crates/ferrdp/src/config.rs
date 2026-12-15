@@ -207,43 +207,32 @@ impl ResolvedConfig {
     }
 }
 
-/// Returns the user's XDG configuration directory (`$XDG_CONFIG_HOME` or `~/.config`).
-pub fn config_dir() -> PathBuf {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
+/// Resolves an XDG base directory from `env_var`, falling back to `$HOME/<home_rel>`.
+fn xdg_dir(env_var: &str, home_rel: &str) -> PathBuf {
+    if let Ok(xdg) = env::var(env_var)
         && !xdg.is_empty()
     {
         return PathBuf::from(xdg);
     }
     env::var("HOME").map_or_else(
-        |_| PathBuf::from(".config"),
-        |h| PathBuf::from(h).join(".config"),
+        |_| PathBuf::from(home_rel),
+        |h| PathBuf::from(h).join(home_rel),
     )
+}
+
+/// Returns the user's XDG configuration directory (`$XDG_CONFIG_HOME` or `~/.config`).
+pub fn config_dir() -> PathBuf {
+    xdg_dir("XDG_CONFIG_HOME", ".config")
 }
 
 /// Returns the user's XDG state directory (`$XDG_STATE_HOME` or `~/.local/state`).
 pub fn state_dir() -> PathBuf {
-    if let Ok(xdg) = env::var("XDG_STATE_HOME")
-        && !xdg.is_empty()
-    {
-        return PathBuf::from(xdg);
-    }
-    env::var("HOME").map_or_else(
-        |_| PathBuf::from(".local/state"),
-        |h| PathBuf::from(h).join(".local/state"),
-    )
+    xdg_dir("XDG_STATE_HOME", ".local/state")
 }
 
 /// Returns the user's XDG data directory (`$XDG_DATA_HOME` or `~/.local/share`).
 fn xdg_data_root() -> PathBuf {
-    if let Ok(xdg) = env::var("XDG_DATA_HOME")
-        && !xdg.is_empty()
-    {
-        return PathBuf::from(xdg);
-    }
-    env::var("HOME").map_or_else(
-        |_| PathBuf::from(".local/share"),
-        |h| PathBuf::from(h).join(".local/share"),
-    )
+    xdg_dir("XDG_DATA_HOME", ".local/share")
 }
 
 /// Resolves default TLS certificate/key paths, preferring `ferrdp/` while reusing

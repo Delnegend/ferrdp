@@ -222,7 +222,7 @@ fn dispatch_touch_action(
     mapping: &Arc<RwLock<PointerMappingState>>,
 ) {
     match *action {
-        InputAction::TouchDown { id, x, y } => {
+        InputAction::TouchDown { id, x, y } | InputAction::TouchMotion { id, x, y } => {
             let state = mapping
                 .read()
                 .map_or_else(|_| PointerMappingState::default(), |s| s.clone());
@@ -230,19 +230,11 @@ fn dispatch_touch_action(
                 resolve_device_coords(touch_devices, DeviceCapability::Touch, x, y, &state)
                 && let Some(touch) = dev.interface::<ei::Touchscreen>()
             {
-                touch.down(id, tx, ty);
-                dev.device().frame(serial, ts);
-            }
-        }
-        InputAction::TouchMotion { id, x, y } => {
-            let state = mapping
-                .read()
-                .map_or_else(|_| PointerMappingState::default(), |s| s.clone());
-            if let Some((dev, tx, ty)) =
-                resolve_device_coords(touch_devices, DeviceCapability::Touch, x, y, &state)
-                && let Some(touch) = dev.interface::<ei::Touchscreen>()
-            {
-                touch.motion(id, tx, ty);
+                if matches!(*action, InputAction::TouchDown { .. }) {
+                    touch.down(id, tx, ty);
+                } else {
+                    touch.motion(id, tx, ty);
+                }
                 dev.device().frame(serial, ts);
             }
         }
