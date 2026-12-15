@@ -37,12 +37,13 @@ pipewire = "0.9"
 pipewire-sys = "0.9"
 pixel-simd = { path = "crates/pixel-simd" }
 pkg-config = "0.3"
+proptest = { version = "1", default-features = false, features = ["std"] }
 pw-cursor = { path = "crates/pw-cursor" }
 rcgen = "0.14"
 reis = { version = "0.7", features = ["tokio"] }
 socket2 = "0.6"
 tempfile = "3"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 vaapi-h264 = { path = "crates/vaapi-h264" }
