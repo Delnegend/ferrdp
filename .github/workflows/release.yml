@@ -42,40 +42,17 @@ jobs:
     name: Build Linux x86_64 binary
     needs: prepare
     if: needs.prepare.outputs.skip != 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.prepare.outputs.ref }}
-
-      - name: Install Linux build dependencies
-        shell: bash
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            libclang-dev \
-            libpam0g-dev \
-            libpipewire-0.3-dev \
-            libspa-0.2-dev \
-            libva-dev \
-            nasm \
-            pkg-config \
-            zlib1g-dev
-
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-
-      - name: Build executable
-        shell: bash
-        run: cargo build --release --locked --bin ferrdp
-
-      - name: Package executable
-        uses: Delnegend/actions/package-artifact@main  # nosemgrep
-        with:
-          name: ferrdp
-          version: ${{ needs.prepare.outputs.version }}
-          target: x86_64-unknown-linux-gnu
-          source: target/release/ferrdp
-          extra: LICENSE
+    uses: Delnegend/actions/.github/workflows/reusable-rust-build.yml@main  # nosemgrep
+    permissions:
+      contents: read
+    with:
+      ref: ${{ needs.prepare.outputs.ref }}
+      version: ${{ needs.prepare.outputs.version }}
+      name: ferrdp
+      bin: ferrdp
+      target: x86_64-unknown-linux-gnu
+      apt-packages: "libclang-dev libpam0g-dev libpipewire-0.3-dev libspa-0.2-dev libva-dev nasm pkg-config zlib1g-dev"
+      extra: LICENSE
 
   publish:
     name: Publish Consolidated Release
