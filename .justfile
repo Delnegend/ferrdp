@@ -5,6 +5,7 @@ check:
     cargo fmt --all --check
     cargo clippy --workspace --locked --all-targets -- -D warnings
     cargo test --workspace --locked
+    cargo test --release -p pixel-simd --locked
     cargo build --workspace --locked
 
 version action ver="":

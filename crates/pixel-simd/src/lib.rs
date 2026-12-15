@@ -1455,4 +1455,162 @@ mod tests {
             }
         }
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        #[test]
+        fn proptest_simd_matches_scalar_across_random_geometries(
+            src_half_w in 1usize..=48,
+            src_half_h in 1usize..=32,
+            dst_half_w in 1usize..=48,
+            dst_half_h in 1usize..=32,
+            extra_stride in 0usize..=64,
+            pad_x_frac in 0usize..=4,
+            pad_y_frac in 0usize..=4,
+            is_bgra in proptest::prelude::any::<bool>(),
+        ) {
+            let src_w = src_half_w.saturating_mul(2);
+            let src_h = src_half_h.saturating_mul(2);
+            let dst_w = dst_half_w.saturating_mul(2);
+            let dst_h = dst_half_h.saturating_mul(2);
+            let stride = src_w.saturating_mul(4).saturating_add(extra_stride);
+
+            let mut src = vec![0xA5u8; stride.saturating_mul(src_h)];
+            for y in 0..src_h {
+                for x in 0..src_w {
+                    let off = y.saturating_mul(stride).saturating_add(x.saturating_mul(4));
+                    src[off] = u8::try_from((x.saturating_mul(37).saturating_add(y.saturating_mul(13))) & 0xFF).unwrap_or(0);
+                    src[off.saturating_add(1)] = u8::try_from((x.saturating_mul(17).saturating_add(y.saturating_mul(53))) & 0xFF).unwrap_or(0);
+                    src[off.saturating_add(2)] = u8::try_from((x.saturating_mul(71).saturating_add(y.saturating_mul(29))) & 0xFF).unwrap_or(0);
+                    src[off.saturating_add(3)] = 255;
+                }
+            }
+
+            let pad_x = (dst_w / 8).saturating_mul(pad_x_frac).min(dst_w.saturating_sub(2) / 2);
+            let pad_y = (dst_h / 8).saturating_mul(pad_y_frac).min(dst_h.saturating_sub(2) / 2);
+            let content = ContentRect {
+                x: pad_x,
+                y: pad_y,
+                width: dst_w.saturating_sub(pad_x.saturating_mul(2)).max(2),
+                height: dst_h.saturating_sub(pad_y.saturating_mul(2)).max(2),
+            };
+
+            let mut map = ScaleMap::default();
+            map.update(src_w, src_h, dst_w, dst_h, stride, content);
+
+            let y_len = dst_w.saturating_mul(dst_h);
+            let uv_len = dst_w.saturating_mul(dst_h / 2);
+            let c_len = (dst_w / 2).saturating_mul(dst_h / 2);
+
+            let mut y_scalar = vec![0u8; y_len];
+            let mut uv_scalar = vec![0u8; uv_len];
+            convert_nv12_impl(
+                &src, src_w, src_h, stride, dst_w, dst_h, is_bgra, &map,
+                &mut y_scalar, &mut uv_scalar, SimdBackend::Scalar,
+            ).unwrap();
+
+            let mut yi_scalar = vec![0u8; y_len];
+            let mut u_scalar = vec![0u8; c_len];
+            let mut v_scalar = vec![0u8; c_len];
+            convert_i420_impl(
+                &src, src_w, src_h, stride, dst_w, dst_h, is_bgra, &map,
+                &mut yi_scalar, &mut u_scalar, &mut v_scalar, SimdBackend::Scalar,
+            ).unwrap();
+            proptest::prop_assert_eq!(&y_scalar, &yi_scalar);
+
+            let detected = detect_backend();
+            for backend in [SimdBackend::Avx2, SimdBackend::Avx512] {
+                let supported = match backend {
+                    SimdBackend::Avx512 => detected == SimdBackend::Avx512,
+                    SimdBackend::Avx2 => detected == SimdBackend::Avx2 || detected == SimdBackend::Avx512,
+                    SimdBackend::Scalar => true,
+                };
+                if !supported {
+                    continue;
+                }
+                let mut y_simd = vec![0u8; y_len];
+                let mut uv_simd = vec![0u8; uv_len];
+                convert_nv12_impl(
+                    &src, src_w, src_h, stride, dst_w, dst_h, is_bgra, &map,
+                    &mut y_simd, &mut uv_simd, backend,
+                ).unwrap();
+                proptest::prop_assert_eq!(&y_simd, &y_scalar);
+                proptest::prop_assert_eq!(&uv_simd, &uv_scalar);
+
+                let mut yi_simd = vec![0u8; y_len];
+                let mut u_simd = vec![0u8; c_len];
+                let mut v_simd = vec![0u8; c_len];
+                convert_i420_impl(
+                    &src, src_w, src_h, stride, dst_w, dst_h, is_bgra, &map,
+                    &mut yi_simd, &mut u_simd, &mut v_simd, backend,
+                ).unwrap();
+                proptest::prop_assert_eq!(&yi_simd, &yi_scalar);
+                proptest::prop_assert_eq!(&u_simd, &u_scalar);
+                proptest::prop_assert_eq!(&v_simd, &v_scalar);
+            }
+        }
+
+        #[test]
+        fn proptest_avc444_nv12_and_i420_agree_across_random_geometries(
+            half_w in 1usize..=32,
+            half_h in 1usize..=24,
+            extra_stride in 0usize..=32,
+            is_bgra in proptest::prelude::any::<bool>(),
+        ) {
+            let w = half_w.saturating_mul(2);
+            let h = half_h.saturating_mul(2);
+            let stride = w.saturating_mul(4).saturating_add(extra_stride);
+            let aux_h = h.div_ceil(16).saturating_mul(16);
+            let mut src = vec![0u8; stride.saturating_mul(h)];
+            for (idx, byte) in src.iter_mut().enumerate() {
+                *byte = u8::try_from(idx.saturating_mul(31) & 0xFF).unwrap_or(0);
+            }
+            let mut map = ScaleMap::default();
+            map.update(w, h, w, h, stride, ContentRect { x: 0, y: 0, width: w, height: h });
+
+            let mut nv_my = vec![0u8; w.saturating_mul(h)];
+            let mut nv_muv = vec![0u8; w.saturating_mul(half_h)];
+            let mut nv_ay = vec![0u8; w.saturating_mul(aux_h)];
+            let mut nv_auv = vec![0u8; w.saturating_mul(aux_h / 2)];
+            convert_scaled_rgba_to_avc444_nv12(
+                &src, w, h, stride, w, h, is_bgra, &map,
+                &mut Avc444Nv12Mut {
+                    main_y: &mut nv_my,
+                    main_uv: &mut nv_muv,
+                    aux_y: &mut nv_ay,
+                    aux_uv: &mut nv_auv,
+                },
+            ).unwrap();
+
+            let mut i4_my = vec![0u8; w.saturating_mul(h)];
+            let mut i4_mu = vec![0u8; half_w.saturating_mul(half_h)];
+            let mut i4_mv = vec![0u8; half_w.saturating_mul(half_h)];
+            let mut i4_ay = vec![0u8; w.saturating_mul(aux_h)];
+            let mut i4_au = vec![0u8; half_w.saturating_mul(aux_h / 2)];
+            let mut i4_av = vec![0u8; half_w.saturating_mul(aux_h / 2)];
+            convert_scaled_rgba_to_avc444_i420(
+                &src, w, h, stride, w, h, is_bgra, &map,
+                &mut Avc444I420Mut {
+                    main_y: &mut i4_my,
+                    main_u: &mut i4_mu,
+                    main_v: &mut i4_mv,
+                    aux_y: &mut i4_ay,
+                    aux_u: &mut i4_au,
+                    aux_v: &mut i4_av,
+                },
+            ).unwrap();
+
+            proptest::prop_assert_eq!(&nv_my, &i4_my);
+            proptest::prop_assert_eq!(&nv_ay, &i4_ay);
+            for (i, pair) in nv_muv.as_chunks::<2>().0.iter().enumerate() {
+                proptest::prop_assert_eq!(pair[0], i4_mu[i]);
+                proptest::prop_assert_eq!(pair[1], i4_mv[i]);
+            }
+            for (i, pair) in nv_auv.as_chunks::<2>().0.iter().enumerate() {
+                proptest::prop_assert_eq!(pair[0], i4_au[i]);
+                proptest::prop_assert_eq!(pair[1], i4_av[i]);
+            }
+        }
+    }
 }
