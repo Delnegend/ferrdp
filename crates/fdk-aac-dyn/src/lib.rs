@@ -472,6 +472,10 @@ mod tests {
     #[test]
     fn encodes_stereo_44100_sine_wave_when_fdk_aac_is_installed() {
         if !is_available() {
+            assert!(
+                std::env::var("FERRDP_REQUIRE_HW_TESTS").as_deref() != Ok("1"),
+                "FERRDP_REQUIRE_HW_TESTS=1 set, but libfdk-aac is unavailable"
+            );
             return;
         }
         let mut encoder = AacEncoder::new(AacEncoderConfig {

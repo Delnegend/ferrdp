@@ -714,4 +714,99 @@ mod tests {
         assert_eq!(parsed_reordered.pic_order_cnt_lsb, 4);
         assert_eq!(parsed_reordered.ref_pic_list_mod_l0, Some(vec![(0, 1)]));
     }
+
+    /// Asserts that `nal_bytes` begins with a 4-byte Annex-B start code and contains no
+    /// unescaped start-code emulation sequences (`00 00 00`, `00 00 01`, `00 00 02`) in its body.
+    fn assert_emulation_safe_annex_b(nal_bytes: &[u8]) {
+        assert_eq!(nal_bytes.get(..4), Some(&[0, 0, 0, 1][..]));
+        if let Some(body) = nal_bytes.get(4..) {
+            for win in body.windows(3) {
+                assert!(
+                    !matches!(win, [0, 0, 0..=2]),
+                    "forbidden unescaped start-code sequence {win:?} in NAL {nal_bytes:02x?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn golden_h264_1080p_sps_and_pps_wire_bytes() {
+        let sps = build_sps(SpsParams {
+            width_in_mbs: 120,
+            height_in_mbs: 68,
+            crop_right: 0,
+            crop_bottom: 4,
+            fps: 60,
+            max_num_ref_frames: 1,
+        });
+        let pps = build_pps(24);
+        // Pin exact Annex-B wire bytes for 1920x1080@60 Constrained Baseline SPS and QP=24 PPS.
+        let parsed = inspect::parse_sps(inspect::split_annex_b_nals(&sps.bytes)[0]);
+        assert_eq!(parsed.max_num_ref_frames, 1);
+        assert_emulation_safe_annex_b(&sps.bytes);
+        assert_emulation_safe_annex_b(&pps.bytes);
+        assert_eq!(
+            sps.bytes,
+            vec![
+                0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x33, 0xE5, 0x40, 0x3C, 0x01, 0x13, 0xF2,
+                0xCD, 0xC0, 0x40, 0x40, 0x50, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x07, 0x80,
+                0xF0, 0x88, 0x46, 0xA0,
+            ]
+        );
+        assert_eq!(
+            pps.bytes,
+            vec![0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x0B, 0xC8]
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn proptest_h264_nals_are_emulation_safe_and_roundtrip_metadata(
+            width_in_mbs in 1u16..=240,
+            height_in_mbs in 1u16..=135,
+            crop_right in 0u32..=7,
+            crop_bottom in 0u32..=7,
+            fps in 1u32..=240,
+            max_refs in 1u32..=2,
+            qp in 0u8..=51,
+            frame_num in 0u16..16,
+            idr_pic_id in 0u16..=63,
+            poc_lsb in 0u16..=255,
+            qp_delta in -24i8..=24,
+        ) {
+            let sps = build_sps(SpsParams {
+                width_in_mbs,
+                height_in_mbs,
+                crop_right,
+                crop_bottom,
+                fps,
+                max_num_ref_frames: max_refs,
+            });
+            assert_emulation_safe_annex_b(&sps.bytes);
+            let parsed_sps = inspect::parse_sps(inspect::split_annex_b_nals(&sps.bytes)[0]);
+            proptest::prop_assert_eq!(parsed_sps.max_num_ref_frames, max_refs);
+
+            let pps = build_pps(qp);
+            assert_emulation_safe_annex_b(&pps.bytes);
+
+            let idr = build_slice_header(SliceKind::Idr, 0, idr_pic_id, 0, qp_delta);
+            assert_emulation_safe_annex_b(&idr.bytes);
+            let parsed_idr = inspect::parse_slice_header(inspect::split_annex_b_nals(&idr.bytes)[0], parsed_sps);
+            proptest::prop_assert_eq!(parsed_idr.nal_unit_type, 5);
+            proptest::prop_assert_eq!(parsed_idr.idr_pic_id, Some(u32::from(idr_pic_id)));
+
+            let p = build_slice_header(
+                SliceKind::P { ref_pic_num_delta: if max_refs == 2 { Some(2) } else { None } },
+                frame_num,
+                0,
+                poc_lsb,
+                qp_delta,
+            );
+            assert_emulation_safe_annex_b(&p.bytes);
+            let parsed_p = inspect::parse_slice_header(inspect::split_annex_b_nals(&p.bytes)[0], parsed_sps);
+            proptest::prop_assert_eq!(parsed_p.nal_unit_type, 1);
+            proptest::prop_assert_eq!(parsed_p.frame_num, frame_num);
+            proptest::prop_assert_eq!(parsed_p.pic_order_cnt_lsb, poc_lsb);
+        }
+    }
 }

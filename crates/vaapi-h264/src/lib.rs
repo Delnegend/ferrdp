@@ -1754,6 +1754,26 @@ mod tests {
 
     use super::*;
 
+    /// Returns `true` when `FERRDP_REQUIRE_HW_TESTS=1` forbids silently skipping GPU tests.
+    fn require_hw_tests() -> bool {
+        std::env::var("FERRDP_REQUIRE_HW_TESTS").as_deref() == Ok("1")
+    }
+
+    /// Unwraps an encoder initialization result, panicking if `FERRDP_REQUIRE_HW_TESTS=1`
+    /// or returning `None` so headless CI without `/dev/dri` can skip gracefully.
+    fn open_hw_or_skip<T>(res: Result<T, String>, label: &str) -> Option<T> {
+        match res {
+            Ok(enc) => Some(enc),
+            Err(err) => {
+                assert!(
+                    !require_hw_tests(),
+                    "FERRDP_REQUIRE_HW_TESTS=1 set, but {label} failed to initialize: {err}"
+                );
+                None
+            }
+        }
+    }
+
     #[test]
     fn encodes_1080p_nv12_when_vaapi_hardware_is_present() {
         let width = 1920u16;
@@ -1771,8 +1791,7 @@ mod tests {
             bitrate_bps: 15_250_000,
             rate_control: mode,
         };
-        let Ok(mut enc) = VaapiH264Encoder::new(cfg) else {
-            // Headless environments without /dev/dri gracefully skip hardware encoding.
+        let Some(mut enc) = open_hw_or_skip(VaapiH264Encoder::new(cfg), "VaapiH264Encoder") else {
             return;
         };
 
@@ -1841,7 +1860,7 @@ mod tests {
             bitrate_bps: 4_000_000,
             rate_control: VaapiRateControl::Cqp,
         };
-        let Ok(mut enc) = VaapiH264Encoder::new(cfg) else {
+        let Some(mut enc) = open_hw_or_skip(VaapiH264Encoder::new(cfg), "VaapiH264Encoder") else {
             return;
         };
 
@@ -1889,7 +1908,10 @@ mod tests {
             bitrate_bps: 12_000_000,
             rate_control: VaapiRateControl::Cqp,
         };
-        let Ok(mut enc) = VaapiH264Encoder::new_avc444(cfg) else {
+        let Some(mut enc) = open_hw_or_skip(
+            VaapiH264Encoder::new_avc444(cfg),
+            "VaapiH264Encoder(AVC444)",
+        ) else {
             return;
         };
 
@@ -2032,18 +2054,19 @@ mod tests {
     #[test]
     fn rejects_avc444_pair_on_single_ref_avc420_encoder() {
         let cfg = VaapiEncoderConfig {
-            width: 64,
-            height: 64,
+            width: 320,
+            height: 240,
             fps: 60,
             qp: 24,
             bitrate_bps: 2_000_000,
             rate_control: VaapiRateControl::Cqp,
         };
-        let Ok(mut avc420_enc) = VaapiH264Encoder::new(cfg) else {
+        let Some(mut avc420_enc) = open_hw_or_skip(VaapiH264Encoder::new(cfg), "VaapiH264Encoder")
+        else {
             return;
         };
-        let y = vec![64u8; 64 * 64];
-        let uv = vec![128u8; 64 * 32];
+        let y = vec![64u8; 320 * 240];
+        let uv = vec![128u8; 320 * 120];
         let err = avc420_enc
             .encode_nv12_avc444_pair(&y, &uv, &y, &uv, true, None)
             .expect_err("AVC420 encoder must reject encode_nv12_avc444_pair");
@@ -2062,7 +2085,7 @@ mod tests {
             bitrate_bps: 10_000_000,
             rate_control: VaapiRateControl::Cqp,
         };
-        let Ok(mut enc) = VaapiHevcEncoder::new(cfg) else {
+        let Some(mut enc) = open_hw_or_skip(VaapiHevcEncoder::new(cfg), "VaapiHevcEncoder") else {
             return;
         };
 

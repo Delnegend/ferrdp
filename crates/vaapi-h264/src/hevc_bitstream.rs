@@ -417,4 +417,88 @@ mod tests {
         let total_len: usize = parsed.iter().map(|&(_, l)| l).sum();
         assert_eq!(total_len, combined.len());
     }
+
+    #[test]
+    fn golden_hevc_vps_and_pps_wire_bytes() {
+        let vps = build_vps(60);
+        let pps = build_hevc_pps(24, false);
+        assert_emulation_safe(&vps.bytes);
+        assert_emulation_safe(&pps.bytes);
+        assert_eq!(
+            vps.bytes,
+            vec![
+                0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x40, 0x00, 0x00,
+                0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x99, 0x2C, 0x0C, 0x00,
+                0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xF1, 0x40,
+            ]
+        );
+        assert_eq!(
+            pps.bytes,
+            vec![
+                0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC0, 0x65, 0x18, 0x19, 0x92
+            ]
+        );
+    }
+
+    /// Verifies `nal_bytes` starts with `00 00 00 01` and has no unescaped start codes in payload.
+    fn assert_emulation_safe(nal_bytes: &[u8]) {
+        assert_eq!(nal_bytes.get(..4), Some(&[0, 0, 0, 1][..]));
+        if let Some(body) = nal_bytes.get(4..) {
+            for win in body.windows(3) {
+                assert!(
+                    !matches!(win, [0, 0, 0..=2]),
+                    "forbidden unescaped start-code sequence {win:?} in HEVC NAL"
+                );
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn proptest_hevc_nals_are_emulation_safe_and_parseable(
+            mb_w in 4u16..=240,
+            mb_h in 4u16..=135,
+            crop_right in 0u32..=7,
+            crop_bottom in 0u32..=7,
+            fps in 1u32..=240,
+            qp in 0u8..=51,
+            cu_qp_delta in proptest::prelude::any::<bool>(),
+            is_idr in proptest::prelude::any::<bool>(),
+            poc_lsb in 0u8..=255,
+            qp_delta in -24i8..=24,
+        ) {
+            let vps = build_vps(fps);
+            let sps = build_hevc_sps(HevcSpsParams {
+                coded_width: mb_w.saturating_mul(16),
+                coded_height: mb_h.saturating_mul(16),
+                crop_right,
+                crop_bottom,
+                fps,
+                log2_min_cb_minus3: 0,
+                log2_diff_max_min_cb: 3,
+                log2_min_tb_minus2: 0,
+                log2_diff_max_min_tb: 3,
+                max_transform_hierarchy_depth_inter: 2,
+                max_transform_hierarchy_depth_intra: 2,
+            });
+            let pps = build_hevc_pps(qp, cu_qp_delta);
+            let slice = build_hevc_slice_header(is_idr, poc_lsb, qp_delta);
+
+            for nal in [&vps, &sps, &pps, &slice] {
+                assert_emulation_safe(&nal.bytes);
+            }
+
+            let mut au = Vec::new();
+            au.extend_from_slice(&vps.bytes);
+            au.extend_from_slice(&sps.bytes);
+            au.extend_from_slice(&pps.bytes);
+            au.extend_from_slice(&slice.bytes);
+            let parsed = parse_hevc_nal_types(&au);
+            let expected_vcl = if is_idr { NAL_IDR_W_RADL } else { NAL_TRAIL_R };
+            let types: Vec<u8> = parsed.iter().map(|&(t, _)| t).collect();
+            proptest::prop_assert_eq!(types, vec![NAL_VPS, NAL_SPS, NAL_PPS, expected_vcl]);
+            let total: usize = parsed.iter().map(|&(_, len)| len).sum();
+            proptest::prop_assert_eq!(total, au.len());
+        }
+    }
 }
