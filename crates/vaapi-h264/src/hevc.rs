@@ -7,7 +7,6 @@
 //! Annex-B headers so the output bitstream can be wrapped directly in
 //! `RDPGFX_HEVC_BITMAP_STREAM` (`RDPGFX_CODECID_HEVC420`).
 
-use std::ffi::c_int;
 use std::mem::zeroed;
 
 use crate::bitstream::PackedNal;
@@ -16,10 +15,10 @@ use crate::ffi::sys::{
     VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_PICTURE, VA_ENC_PACKED_HEADER_SEQUENCE,
     VA_ENC_PACKED_HEADER_SLICE, VA_INVALID_SURFACE, VA_PICTURE_HEVC_INVALID,
     VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE, VABufferID, VAConfigAttrib,
-    VAConfigAttribEncHEVCBlockSizes, VAConfigAttribValEncHEVCBlockSizes, VAConfigID, VAContextID,
-    VADisplay, VAEncPictureParameterBufferHEVC, VAEncPictureParameterBufferType,
+    VAConfigAttribEncHEVCBlockSizes, VAConfigAttribValEncHEVCBlockSizes, VADisplay,
+    VAEncPictureParameterBufferHEVC, VAEncPictureParameterBufferType,
     VAEncSequenceParameterBufferHEVC, VAEncSequenceParameterBufferType,
-    VAEncSliceParameterBufferHEVC, VAEncSliceParameterBufferType, VAEntrypointEncSlice, VAImage,
+    VAEncSliceParameterBufferHEVC, VAEncSliceParameterBufferType, VAEntrypointEncSlice,
     VAPictureHEVC, VAProfileHEVCMain, VASurfaceID,
 };
 use crate::hevc_bitstream::{
@@ -27,12 +26,7 @@ use crate::hevc_bitstream::{
     NAL_IDR_W_RADL, NAL_TRAIL_R, build_hevc_pps, build_hevc_slice_header, build_hevc_sps,
     build_vps,
 };
-use crate::{
-    OpenedVaDevice, SURFACE_COUNT, VaapiEncoderConfig, VaapiEncoderInfo, VaapiRateControl,
-    allocate_va_resources, candidate_drm_devices, check_va, create_buffer_from_ref,
-    create_misc_framerate_buffer, create_misc_rate_control_buffer, push_packed_header,
-    read_coded_buffer, try_open_device_for_profile, upload_nv12_to_input_surface,
-};
+use crate::{VaapiEncoderConfig, VaapiEncoderInfo, VaapiRateControl, VaapiSession};
 
 /// VA-API packed header type for HEVC VPS / SPS (`VAEncPackedHeaderSequence = 1`).
 const PACKED_HDR_HEVC_SEQUENCE: u32 = 1;
@@ -85,40 +79,8 @@ impl Default for HevcBlockSizes {
 
 /// Hardware HEVC (H.265 Main Profile) encoder backed by Linux VA-API (`libva`).
 pub struct VaapiHevcEncoder {
-    /// Dynamically loaded `libva` and `libva-drm` function table.
-    va: VaLib,
-    /// Open DRM render node file descriptor.
-    drm_fd: c_int,
-    /// Initialized `VADisplay` handle.
-    display: VADisplay,
-    /// Active HEVC Main `VAConfigID`.
-    config_id: VAConfigID,
-    /// Active HEVC encoding `VAContextID`.
-    context_id: VAContextID,
-    /// Reusable VA surfaces: `[0]` input NV12 surface, `[1..4]` rotating recon references.
-    surfaces: [VASurfaceID; SURFACE_COUNT],
-    /// Reusable NV12 staging `VAImage` for uploading frames via `vaPutImage`.
-    upload_image: VAImage,
-    /// Reusable coded output bitstream `VABufferID`.
-    coded_buf: VABufferID,
-    /// Visible frame width in pixels.
-    width: u16,
-    /// Visible frame height in pixels.
-    height: u16,
-    /// Coded width in luma samples (aligned to 16 pixels).
-    aligned_w: u16,
-    /// Coded height in luma samples (aligned to 16 pixels).
-    aligned_h: u16,
-    /// Target frame rate in frames per second.
-    fps: u32,
-    /// Clamped initial quantization parameter (`18..=40`).
-    qp: u8,
-    /// Target bitrate in bits per second.
-    bitrate_bps: u32,
-    /// Active rate control mode negotiated with the driver.
-    rate_control: VaapiRateControl,
-    /// Bitmask of enabled `VA_ENC_PACKED_HEADER_*` flags supported by the driver.
-    packed_headers: u32,
+    /// Owned VA-API device, surfaces, context, staging image, and coded buffer.
+    session: VaapiSession,
     /// Negotiated CTU/CB/TB block hierarchy.
     block_sizes: HevcBlockSizes,
     /// Prebuilt Annex-B VPS header.
@@ -133,13 +95,7 @@ pub struct VaapiHevcEncoder {
     last_ref: Option<HevcRefSlot>,
     /// Next reconstructed surface slot index (`0..3`, mapped to `surfaces[1..4]`).
     next_recon_idx: usize,
-    /// Device and driver identification metadata.
-    info: VaapiEncoderInfo,
 }
-
-// SAFETY: All VA-API handles (`VADisplay`, `VAContextID`, `VASurfaceID`, `drm_fd`) are
-// exclusively owned by this `VaapiHevcEncoder` instance and never aliased across threads.
-unsafe impl Send for VaapiHevcEncoder {}
 
 impl VaapiHevcEncoder {
     /// Opens a DRM render node with VA-API HEVC Main encoding support and allocates all
@@ -152,40 +108,43 @@ impl VaapiHevcEncoder {
     /// Returns an error description if `libva` cannot be loaded, no DRM device exposes
     /// `VAProfileHEVCMain` + `VAEntrypointEncSlice`, or VA-API resource creation fails.
     pub fn new(config: VaapiEncoderConfig) -> Result<Self, String> {
-        if config.width < 64
-            || config.height < 64
-            || !config.width.is_multiple_of(2)
-            || !config.height.is_multiple_of(2)
-        {
-            return Err(format!(
-                "VA-API HEVC requires even dimensions >= 64x64, got {}x{}",
-                config.width, config.height
-            ));
-        }
+        let session = VaapiSession::open(config, VAProfileHEVCMain, 64, "HEVC")?;
+        let block_sizes = query_hevc_block_sizes(&session.va, session.display);
+        let (crop_right, crop_bottom) = session.crop_offsets();
+        let cu_qp_delta_enabled = session.rate_control == VaapiRateControl::Vbr;
 
-        let va = VaLib::load()?;
-        let candidates = candidate_drm_devices();
-        let mut errors = Vec::new();
-        for path in candidates {
-            match try_open_device_for_profile(&va, &path, VAProfileHEVCMain, config.rate_control) {
-                Ok(opened) => {
-                    return Self::finish_init(va, opened, config);
-                }
-                Err(err) => {
-                    errors.push(format!("{path}: {err}"));
-                }
-            }
-        }
-        Err(format!(
-            "no VA-API HEVC encoder device available ({})",
-            errors.join("; ")
-        ))
+        let vps_header = build_vps(session.fps);
+        let sps_header = build_hevc_sps(HevcSpsParams {
+            coded_width: session.aligned_w,
+            coded_height: session.aligned_h,
+            crop_right,
+            crop_bottom,
+            fps: session.fps,
+            log2_min_cb_minus3: block_sizes.log2_min_cb_minus3,
+            log2_diff_max_min_cb: block_sizes.log2_diff_max_min_cb,
+            log2_min_tb_minus2: block_sizes.log2_min_tb_minus2,
+            log2_diff_max_min_tb: block_sizes.log2_diff_max_min_tb,
+            max_transform_hierarchy_depth_inter: block_sizes.max_th_inter,
+            max_transform_hierarchy_depth_intra: block_sizes.max_th_intra,
+        });
+        let pps_header = build_hevc_pps(session.qp, cu_qp_delta_enabled);
+
+        Ok(Self {
+            session,
+            block_sizes,
+            vps_header,
+            sps_header,
+            pps_header,
+            has_encoded_frame: false,
+            last_ref: None,
+            next_recon_idx: 0,
+        })
     }
 
     /// Returns metadata describing the active DRM render node and VA-API driver.
     #[must_use]
     pub const fn info(&self) -> &VaapiEncoderInfo {
-        &self.info
+        &self.session.info
     }
 
     /// Encodes one full-range BT.709 NV12 frame (`y_plane` of size `width * height`,
@@ -203,31 +162,10 @@ impl VaapiHevcEncoder {
         force_keyframe: bool,
         target_qp: Option<u8>,
     ) -> Result<(Vec<u8>, bool), String> {
-        let expected_y = usize::from(self.width).saturating_mul(usize::from(self.height));
-        let expected_uv = usize::from(self.width).saturating_mul(usize::from(self.height) / 2);
-        if y_plane.len() < expected_y || uv_plane.len() < expected_uv {
-            return Err(format!(
-                "NV12 buffer too small: got y={} uv={}, expected y>={expected_y} uv>={expected_uv}",
-                y_plane.len(),
-                uv_plane.len()
-            ));
-        }
-
-        upload_nv12_to_input_surface(
-            &self.va,
-            self.display,
-            &self.upload_image,
-            self.surfaces[0],
-            self.width,
-            self.height,
-            self.aligned_w,
-            self.aligned_h,
-            y_plane,
-            uv_plane,
-        )?;
+        self.session.validate_and_upload_nv12(y_plane, uv_plane)?;
 
         let is_idr = force_keyframe || !self.has_encoded_frame || self.last_ref.is_none();
-        let curr_recon = self.recon_surface(self.next_recon_idx);
+        let curr_recon = self.session.recon_surface(self.next_recon_idx);
         let poc = if is_idr {
             0
         } else {
@@ -236,12 +174,12 @@ impl VaapiHevcEncoder {
         let active_ref = if is_idr { None } else { self.last_ref };
         let slice_qp_delta = target_qp.map_or(0i8, |qp| {
             let clamped = qp.clamp(18, 42);
-            let delta = i16::from(clamped).saturating_sub(i16::from(self.qp));
+            let delta = i16::from(clamped).saturating_sub(i16::from(self.session.qp));
             i8::try_from(delta.clamp(-24, 24)).unwrap_or(0)
         });
 
         self.submit_frame(is_idr, curr_recon, active_ref, poc, slice_qp_delta)?;
-        let bitstream = read_coded_buffer(&self.va, self.display, self.coded_buf)?;
+        let bitstream = self.session.read_coded_buffer()?;
 
         self.has_encoded_frame = true;
         self.last_ref = Some(HevcRefSlot {
@@ -253,89 +191,6 @@ impl VaapiHevcEncoder {
         Ok((bitstream, is_idr))
     }
 
-    /// Allocates VA resources, queries driver HEVC block sizes, and prebuilds VPS/SPS/PPS.
-    fn finish_init(
-        va: VaLib,
-        dev: OpenedVaDevice,
-        config: VaapiEncoderConfig,
-    ) -> Result<Self, String> {
-        let block_sizes = query_hevc_block_sizes(&va, dev.display);
-        let aligned_w = config.width.div_ceil(16).saturating_mul(16);
-        let aligned_h = config.height.div_ceil(16).saturating_mul(16);
-        let qp = config.qp.clamp(18, 40);
-
-        let resources =
-            match allocate_va_resources(&va, &dev, VAProfileHEVCMain, aligned_w, aligned_h) {
-                Ok(res) => res,
-                Err(err) => {
-                    dev.cleanup(&va);
-                    return Err(err);
-                }
-            };
-
-        let crop_right = u32::from(aligned_w.saturating_sub(config.width)) / 2;
-        let crop_bottom = u32::from(aligned_h.saturating_sub(config.height)) / 2;
-        let fps = config.fps.max(1);
-        let cu_qp_delta_enabled = dev.rate_control == VaapiRateControl::Vbr;
-
-        let vps_header = build_vps(fps);
-        let sps_header = build_hevc_sps(HevcSpsParams {
-            coded_width: aligned_w,
-            coded_height: aligned_h,
-            crop_right,
-            crop_bottom,
-            fps,
-            log2_min_cb_minus3: block_sizes.log2_min_cb_minus3,
-            log2_diff_max_min_cb: block_sizes.log2_diff_max_min_cb,
-            log2_min_tb_minus2: block_sizes.log2_min_tb_minus2,
-            log2_diff_max_min_tb: block_sizes.log2_diff_max_min_tb,
-            max_transform_hierarchy_depth_inter: block_sizes.max_th_inter,
-            max_transform_hierarchy_depth_intra: block_sizes.max_th_intra,
-        });
-        let pps_header = build_hevc_pps(qp, cu_qp_delta_enabled);
-
-        Ok(Self {
-            va,
-            drm_fd: dev.drm_fd,
-            display: dev.display,
-            config_id: resources.config_id,
-            context_id: resources.context_id,
-            surfaces: resources.surfaces,
-            upload_image: resources.upload_image,
-            coded_buf: resources.coded_buf,
-            width: config.width,
-            height: config.height,
-            aligned_w,
-            aligned_h,
-            fps,
-            qp,
-            bitrate_bps: config.bitrate_bps.max(500_000),
-            rate_control: dev.rate_control,
-            packed_headers: dev.packed_headers,
-            block_sizes,
-            vps_header,
-            sps_header,
-            pps_header,
-            has_encoded_frame: false,
-            last_ref: None,
-            next_recon_idx: 0,
-            info: VaapiEncoderInfo {
-                device_path: dev.device_path,
-                vendor: dev.vendor,
-                rate_control: dev.rate_control,
-            },
-        })
-    }
-
-    /// Returns the reconstructed surface ID for reference slot `0`, `1`, or `2`.
-    const fn recon_surface(&self, slot: usize) -> VASurfaceID {
-        match slot {
-            0 => self.surfaces[1],
-            1 => self.surfaces[2],
-            _ => self.surfaces[3],
-        }
-    }
-
     /// Submits HEVC parameter + packed header buffers for one frame and waits for completion.
     fn submit_frame(
         &self,
@@ -345,144 +200,51 @@ impl VaapiHevcEncoder {
         poc: i32,
         slice_qp_delta: i8,
     ) -> Result<(), String> {
-        let mut temp_buffers: Vec<VABufferID> = Vec::with_capacity(14);
-        let submit_result = (|| -> Result<(), String> {
-            // SAFETY: valid display, context, and input surface IDs.
-            check_va(
-                &self.va,
-                unsafe { (self.va.begin_picture)(self.display, self.context_id, self.surfaces[0]) },
-                "vaBeginPicture(HEVC)",
-            )?;
-
+        self.session.submit_picture(|temp_buffers| {
             if is_idr {
-                self.push_idr_sequence_buffers(&mut temp_buffers)?;
+                self.push_idr_sequence_buffers(temp_buffers)?;
             }
 
             let mut pic = self.build_pic_param(is_idr, curr_recon, active_ref, poc);
-            temp_buffers.push(create_buffer_from_ref(
-                &self.va,
-                self.display,
-                self.context_id,
-                VAEncPictureParameterBufferType,
-                &mut pic,
-            )?);
+            temp_buffers.push(
+                self.session
+                    .create_buffer_from_ref(VAEncPictureParameterBufferType, &mut pic)?,
+            );
 
-            if (self.packed_headers & VA_ENC_PACKED_HEADER_SLICE) != 0 {
+            if (self.session.packed_headers & VA_ENC_PACKED_HEADER_SLICE) != 0 {
                 let poc_lsb = u8::try_from(poc & 0xFF).unwrap_or(0);
                 let slice_hdr = build_hevc_slice_header(is_idr, poc_lsb, slice_qp_delta);
-                push_packed_header(
-                    &self.va,
-                    self.display,
-                    self.context_id,
-                    &mut temp_buffers,
-                    PACKED_HDR_HEVC_SLICE,
-                    &slice_hdr,
-                )?;
+                self.session
+                    .push_packed_header(temp_buffers, PACKED_HDR_HEVC_SLICE, &slice_hdr)?;
             }
 
             let mut slice_param = self.build_slice_param(is_idr, active_ref, slice_qp_delta);
-            temp_buffers.push(create_buffer_from_ref(
-                &self.va,
-                self.display,
-                self.context_id,
-                VAEncSliceParameterBufferType,
-                &mut slice_param,
-            )?);
-
-            let num_bufs = c_int::try_from(temp_buffers.len())
-                .map_err(|_| "HEVC buffer list length overflow".to_owned())?;
-            // SAFETY: `temp_buffers` contains valid `VABufferID`s created for `context_id`.
-            check_va(
-                &self.va,
-                unsafe {
-                    (self.va.render_picture)(
-                        self.display,
-                        self.context_id,
-                        temp_buffers.as_mut_ptr(),
-                        num_bufs,
-                    )
-                },
-                "vaRenderPicture(HEVC)",
-            )?;
-
-            // SAFETY: matches preceding `vaBeginPicture`.
-            check_va(
-                &self.va,
-                unsafe { (self.va.end_picture)(self.display, self.context_id) },
-                "vaEndPicture(HEVC)",
-            )?;
-
-            // SAFETY: waits for hardware encoding on `surfaces[0]` to finish.
-            check_va(
-                &self.va,
-                unsafe { (self.va.sync_surface)(self.display, self.surfaces[0]) },
-                "vaSyncSurface(HEVC)",
-            )
-        })();
-
-        for buf_id in temp_buffers {
-            // SAFETY: every `buf_id` in `temp_buffers` was created by `vaCreateBuffer`.
-            unsafe {
-                let _ = (self.va.destroy_buffer)(self.display, buf_id);
-            }
-        }
-        submit_result
+            temp_buffers.push(
+                self.session
+                    .create_buffer_from_ref(VAEncSliceParameterBufferType, &mut slice_param)?,
+            );
+            Ok(())
+        })
     }
 
     /// Creates sequence parameters, optional VBR misc buffers, and packed VPS/SPS/PPS buffers.
     fn push_idr_sequence_buffers(&self, buffers: &mut Vec<VABufferID>) -> Result<(), String> {
         let mut seq = self.build_seq_param();
-        buffers.push(create_buffer_from_ref(
-            &self.va,
-            self.display,
-            self.context_id,
-            VAEncSequenceParameterBufferType,
-            &mut seq,
-        )?);
+        buffers.push(
+            self.session
+                .create_buffer_from_ref(VAEncSequenceParameterBufferType, &mut seq)?,
+        );
+        self.session.push_vbr_misc_buffers(buffers)?;
 
-        if self.rate_control == VaapiRateControl::Vbr {
-            buffers.push(create_misc_rate_control_buffer(
-                &self.va,
-                self.display,
-                self.context_id,
-                self.bitrate_bps,
-                self.qp,
-            )?);
-            buffers.push(create_misc_framerate_buffer(
-                &self.va,
-                self.display,
-                self.context_id,
-                self.fps,
-            )?);
+        if (self.session.packed_headers & VA_ENC_PACKED_HEADER_SEQUENCE) != 0 {
+            self.session
+                .push_packed_header(buffers, PACKED_HDR_HEVC_SEQUENCE, &self.vps_header)?;
+            self.session
+                .push_packed_header(buffers, PACKED_HDR_HEVC_SEQUENCE, &self.sps_header)?;
         }
-
-        if (self.packed_headers & VA_ENC_PACKED_HEADER_SEQUENCE) != 0 {
-            push_packed_header(
-                &self.va,
-                self.display,
-                self.context_id,
-                buffers,
-                PACKED_HDR_HEVC_SEQUENCE,
-                &self.vps_header,
-            )?;
-            push_packed_header(
-                &self.va,
-                self.display,
-                self.context_id,
-                buffers,
-                PACKED_HDR_HEVC_SEQUENCE,
-                &self.sps_header,
-            )?;
-        }
-        if (self.packed_headers & VA_ENC_PACKED_HEADER_PICTURE) != 0 {
-            push_packed_header(
-                &self.va,
-                self.display,
-                self.context_id,
-                buffers,
-                PACKED_HDR_HEVC_PICTURE,
-                &self.pps_header,
-            )?;
+        if (self.session.packed_headers & VA_ENC_PACKED_HEADER_PICTURE) != 0 {
+            self.session
+                .push_packed_header(buffers, PACKED_HDR_HEVC_PICTURE, &self.pps_header)?;
         }
         Ok(())
     }
@@ -497,9 +259,9 @@ impl VaapiHevcEncoder {
         seq.intra_period = 0;
         seq.intra_idr_period = 0;
         seq.ip_period = 1;
-        seq.bits_per_second = self.bitrate_bps;
-        seq.pic_width_in_luma_samples = self.aligned_w;
-        seq.pic_height_in_luma_samples = self.aligned_h;
+        seq.bits_per_second = self.session.bitrate_bps;
+        seq.pic_width_in_luma_samples = self.session.aligned_w;
+        seq.pic_height_in_luma_samples = self.session.aligned_h;
 
         // SAFETY: writing bitfield union inside POD struct.
         unsafe {
@@ -529,7 +291,7 @@ impl VaapiHevcEncoder {
             seq.vui_fields.bits.set_log2_max_mv_length_vertical(15);
         }
         seq.vui_num_units_in_tick = 1;
-        seq.vui_time_scale = self.fps;
+        seq.vui_time_scale = self.session.fps;
         seq
     }
 
@@ -560,10 +322,10 @@ impl VaapiHevcEncoder {
                 va_reserved: [0; 4],
             };
         }
-        pic.coded_buf = self.coded_buf;
+        pic.coded_buf = self.session.coded_buf;
         pic.collocated_ref_pic_index = 0xFF;
         pic.last_picture = 0;
-        pic.pic_init_qp = self.qp;
+        pic.pic_init_qp = self.session.qp;
         pic.num_ref_idx_l0_default_active_minus1 = 0;
         pic.num_ref_idx_l1_default_active_minus1 = 0;
         pic.slice_pic_parameter_set_id = 0;
@@ -577,7 +339,7 @@ impl VaapiHevcEncoder {
                 .set_coding_type(if is_idr { 1 } else { 2 });
             pic.pic_fields.bits.set_reference_pic_flag(1);
             pic.pic_fields.bits.set_cu_qp_delta_enabled_flag(u32::from(
-                self.rate_control == VaapiRateControl::Vbr,
+                self.session.rate_control == VaapiRateControl::Vbr,
             ));
             pic.pic_fields
                 .bits
@@ -596,8 +358,8 @@ impl VaapiHevcEncoder {
         // SAFETY: zero-initializing C POD struct.
         let mut slice_param: VAEncSliceParameterBufferHEVC = unsafe { zeroed() };
         let ctu = self.block_sizes.ctu_size.max(16);
-        let width_in_ctus = u32::from(self.aligned_w.div_ceil(ctu));
-        let height_in_ctus = u32::from(self.aligned_h.div_ceil(ctu));
+        let width_in_ctus = u32::from(self.session.aligned_w.div_ceil(ctu));
+        let height_in_ctus = u32::from(self.session.aligned_h.div_ceil(ctu));
         slice_param.slice_segment_address = 0;
         slice_param.num_ctu_in_slice = width_in_ctus.saturating_mul(height_in_ctus);
         slice_param.slice_type = if is_idr {
@@ -635,23 +397,6 @@ impl VaapiHevcEncoder {
                 .set_slice_loop_filter_across_slices_enabled_flag(1);
         }
         slice_param
-    }
-}
-
-impl Drop for VaapiHevcEncoder {
-    fn drop(&mut self) {
-        let num_surfaces = c_int::try_from(SURFACE_COUNT).unwrap_or(4);
-        // SAFETY: all handles are owned by `self` and destroyed in reverse creation order.
-        unsafe {
-            let _ = (self.va.destroy_buffer)(self.display, self.coded_buf);
-            let _ = (self.va.destroy_image)(self.display, self.upload_image.image_id);
-            let _ = (self.va.destroy_context)(self.display, self.context_id);
-            let _ =
-                (self.va.destroy_surfaces)(self.display, self.surfaces.as_mut_ptr(), num_surfaces);
-            let _ = (self.va.destroy_config)(self.display, self.config_id);
-            let _ = (self.va.terminate)(self.display);
-            libc::close(self.drm_fd);
-        }
     }
 }
 

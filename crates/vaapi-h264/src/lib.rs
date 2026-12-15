@@ -102,48 +102,316 @@ struct RefSlot {
     poc: i32,
 }
 
-/// Hardware H.264 Constrained Baseline encoder backed by Linux VA-API (`libva`).
-pub struct VaapiH264Encoder {
+/// Shared RAII owner of an opened VA-API device, encoding context, surfaces, staging image,
+/// and coded bitstream buffer used by both H.264 and HEVC encoders.
+pub(crate) struct VaapiSession {
     /// Dynamically loaded `libva` and `libva-drm` function table.
-    va: VaLib,
+    pub(crate) va: VaLib,
     /// Open DRM render node file descriptor.
     drm_fd: c_int,
     /// Initialized `VADisplay` handle.
-    display: VADisplay,
-    /// Active H.264 Constrained Baseline `VAConfigID`.
+    pub(crate) display: VADisplay,
+    /// Active profile `VAConfigID`.
     config_id: VAConfigID,
-    /// Active H.264 encoding `VAContextID`.
+    /// Active encoding `VAContextID`.
     context_id: VAContextID,
     /// Reusable VA surfaces: `[0]` input NV12 surface, `[1..4]` rotating recon references.
     surfaces: [VASurfaceID; SURFACE_COUNT],
     /// Reusable NV12 staging `VAImage` for uploading frames via `vaPutImage`.
     upload_image: VAImage,
     /// Reusable coded output bitstream `VABufferID`.
-    coded_buf: VABufferID,
+    pub(crate) coded_buf: VABufferID,
     /// Visible frame width in pixels.
-    width: u16,
+    pub(crate) width: u16,
     /// Visible frame height in pixels.
-    height: u16,
+    pub(crate) height: u16,
     /// Macroblock-aligned coded width in pixels.
-    aligned_w: u16,
+    pub(crate) aligned_w: u16,
     /// Macroblock-aligned coded height in pixels.
-    aligned_h: u16,
+    pub(crate) aligned_h: u16,
+    /// Target frame rate in frames per second (`>= 1`).
+    pub(crate) fps: u32,
+    /// Clamped initial quantization parameter (`18..=40`).
+    pub(crate) qp: u8,
+    /// Target bitrate in bits per second (`>= 500_000`).
+    pub(crate) bitrate_bps: u32,
+    /// Active rate control mode negotiated with the driver.
+    pub(crate) rate_control: VaapiRateControl,
+    /// Bitmask of enabled `VA_ENC_PACKED_HEADER_*` flags supported by the driver.
+    pub(crate) packed_headers: u32,
+    /// Device and driver identification metadata.
+    pub(crate) info: VaapiEncoderInfo,
+}
+
+// SAFETY: All VA-API handles (`VADisplay`, `VAContextID`, `VASurfaceID`, `drm_fd`) are
+// exclusively owned by this `VaapiSession` instance and never aliased across threads.
+unsafe impl Send for VaapiSession {}
+
+impl VaapiSession {
+    /// Validates `config` dimensions, probes DRM render nodes for `profile`, and allocates
+    /// all VA-API surfaces, context, upload image, and coded output buffer.
+    pub(crate) fn open(
+        config: VaapiEncoderConfig,
+        profile: VAProfile,
+        min_dim: u16,
+        codec_label: &str,
+    ) -> Result<Self, String> {
+        if config.width < min_dim
+            || config.height < min_dim
+            || !config.width.is_multiple_of(2)
+            || !config.height.is_multiple_of(2)
+        {
+            return Err(format!(
+                "VA-API {codec_label} requires even dimensions >= {min_dim}x{min_dim}, got {}x{}",
+                config.width, config.height
+            ));
+        }
+
+        let va = VaLib::load()?;
+        let mut errors = Vec::new();
+        let mut opened = None;
+        for path in candidate_drm_devices() {
+            match try_open_device_for_profile(&va, &path, profile, config.rate_control) {
+                Ok(dev) => {
+                    opened = Some(dev);
+                    break;
+                }
+                Err(err) => errors.push(format!("{path}: {err}")),
+            }
+        }
+        let Some(dev) = opened else {
+            return Err(format!(
+                "no VA-API {codec_label} encoder device available ({})",
+                errors.join("; ")
+            ));
+        };
+
+        let aligned_w = config.width.div_ceil(16).saturating_mul(16);
+        let aligned_h = config.height.div_ceil(16).saturating_mul(16);
+        let resources = match allocate_va_resources(&va, &dev, profile, aligned_w, aligned_h) {
+            Ok(res) => res,
+            Err(err) => {
+                dev.cleanup(&va);
+                return Err(err);
+            }
+        };
+
+        Ok(Self {
+            va,
+            drm_fd: dev.drm_fd,
+            display: dev.display,
+            config_id: resources.config_id,
+            context_id: resources.context_id,
+            surfaces: resources.surfaces,
+            upload_image: resources.upload_image,
+            coded_buf: resources.coded_buf,
+            width: config.width,
+            height: config.height,
+            aligned_w,
+            aligned_h,
+            fps: config.fps.max(1),
+            qp: config.qp.clamp(18, 40),
+            bitrate_bps: config.bitrate_bps.max(500_000),
+            rate_control: dev.rate_control,
+            packed_headers: dev.packed_headers,
+            info: VaapiEncoderInfo {
+                device_path: dev.device_path,
+                vendor: dev.vendor,
+                rate_control: dev.rate_control,
+            },
+        })
+    }
+
+    /// Returns `(crop_right, crop_bottom)` in 4:2:0 subsampling units (`2`-pixel units).
+    pub(crate) fn crop_offsets(&self) -> (u32, u32) {
+        (
+            u32::from(self.aligned_w.saturating_sub(self.width)) / 2,
+            u32::from(self.aligned_h.saturating_sub(self.height)) / 2,
+        )
+    }
+
+    /// Returns the reconstructed surface ID for reference slot `0`, `1`, or `2`.
+    pub(crate) const fn recon_surface(&self, slot: usize) -> VASurfaceID {
+        match slot {
+            0 => self.surfaces[1],
+            1 => self.surfaces[2],
+            _ => self.surfaces[3],
+        }
+    }
+
+    /// Validates NV12 slice sizes and DMAs the frame onto `surfaces[0]`.
+    pub(crate) fn validate_and_upload_nv12(
+        &self,
+        y_plane: &[u8],
+        uv_plane: &[u8],
+    ) -> Result<(), String> {
+        let w = usize::from(self.width);
+        let h = usize::from(self.height);
+        let expected_y = w.saturating_mul(h);
+        let expected_uv = w.saturating_mul(h / 2);
+        if y_plane.len() < expected_y || uv_plane.len() < expected_uv {
+            return Err(format!(
+                "NV12 buffer too small for {}x{}: got y={} uv={}, expected y>={expected_y} uv>={expected_uv}",
+                self.width,
+                self.height,
+                y_plane.len(),
+                uv_plane.len()
+            ));
+        }
+        upload_nv12_to_input_surface(
+            &self.va,
+            self.display,
+            &self.upload_image,
+            self.surfaces[0],
+            self.width,
+            self.height,
+            self.aligned_w,
+            self.aligned_h,
+            y_plane,
+            uv_plane,
+        )
+    }
+
+    /// Reads all segments from `self.coded_buf` into a contiguous Annex-B byte vector.
+    pub(crate) fn read_coded_buffer(&self) -> Result<Vec<u8>, String> {
+        read_coded_buffer(&self.va, self.display, self.coded_buf)
+    }
+
+    /// Creates a VA buffer initialized from a typed struct reference.
+    pub(crate) fn create_buffer_from_ref<T>(
+        &self,
+        buf_type: ffi::sys::VABufferType,
+        value: &mut T,
+    ) -> Result<VABufferID, String> {
+        create_buffer_from_ref(&self.va, self.display, self.context_id, buf_type, value)
+    }
+
+    /// Appends packed-header parameter and data VA buffers for `nal` to `buffers`.
+    pub(crate) fn push_packed_header(
+        &self,
+        buffers: &mut Vec<VABufferID>,
+        header_type: u32,
+        nal: &PackedNal,
+    ) -> Result<(), String> {
+        push_packed_header(
+            &self.va,
+            self.display,
+            self.context_id,
+            buffers,
+            header_type,
+            nal,
+        )
+    }
+
+    /// Appends VBR rate-control and frame-rate misc buffers when `rate_control == Vbr`.
+    pub(crate) fn push_vbr_misc_buffers(
+        &self,
+        buffers: &mut Vec<VABufferID>,
+    ) -> Result<(), String> {
+        if self.rate_control == VaapiRateControl::Vbr {
+            buffers.push(create_misc_rate_control_buffer(
+                &self.va,
+                self.display,
+                self.context_id,
+                self.bitrate_bps,
+                self.qp,
+            )?);
+            buffers.push(create_misc_framerate_buffer(
+                &self.va,
+                self.display,
+                self.context_id,
+                self.fps,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Runs `vaBeginPicture`, invokes `populate` to build per-frame buffers, submits them via
+    /// `vaRenderPicture`, finishes with `vaEndPicture` + `vaSyncSurface`, and always destroys
+    /// all temporary VA buffers.
+    pub(crate) fn submit_picture(
+        &self,
+        populate: impl FnOnce(&mut Vec<VABufferID>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut temp_buffers: Vec<VABufferID> = Vec::with_capacity(14);
+        let submit_result = (|| -> Result<(), String> {
+            // SAFETY: `display`, `context_id`, and `surfaces[0]` are valid and live.
+            check_va(
+                &self.va,
+                unsafe { (self.va.begin_picture)(self.display, self.context_id, self.surfaces[0]) },
+                "vaBeginPicture",
+            )?;
+
+            populate(&mut temp_buffers)?;
+
+            let num_bufs = c_int::try_from(temp_buffers.len())
+                .map_err(|_| "buffer list length overflow".to_owned())?;
+            // SAFETY: `temp_buffers` contains valid `VABufferID`s created for `context_id`.
+            check_va(
+                &self.va,
+                unsafe {
+                    (self.va.render_picture)(
+                        self.display,
+                        self.context_id,
+                        temp_buffers.as_mut_ptr(),
+                        num_bufs,
+                    )
+                },
+                "vaRenderPicture",
+            )?;
+
+            // SAFETY: matches preceding `vaBeginPicture`.
+            check_va(
+                &self.va,
+                unsafe { (self.va.end_picture)(self.display, self.context_id) },
+                "vaEndPicture",
+            )?;
+
+            // SAFETY: waits for hardware encoding on `surfaces[0]` to finish.
+            check_va(
+                &self.va,
+                unsafe { (self.va.sync_surface)(self.display, self.surfaces[0]) },
+                "vaSyncSurface",
+            )
+        })();
+
+        for buf_id in temp_buffers {
+            // SAFETY: every `buf_id` in `temp_buffers` was created by `vaCreateBuffer`.
+            unsafe {
+                let _ = (self.va.destroy_buffer)(self.display, buf_id);
+            }
+        }
+        submit_result
+    }
+}
+
+impl Drop for VaapiSession {
+    fn drop(&mut self) {
+        let num_surfaces = c_int::try_from(SURFACE_COUNT).unwrap_or(4);
+        // SAFETY: all handles are owned by `self` and destroyed in reverse creation order.
+        unsafe {
+            let _ = (self.va.destroy_buffer)(self.display, self.coded_buf);
+            let _ = (self.va.destroy_image)(self.display, self.upload_image.image_id);
+            let _ = (self.va.destroy_context)(self.display, self.context_id);
+            let _ =
+                (self.va.destroy_surfaces)(self.display, self.surfaces.as_mut_ptr(), num_surfaces);
+            let _ = (self.va.destroy_config)(self.display, self.config_id);
+            let _ = (self.va.terminate)(self.display);
+            libc::close(self.drm_fd);
+        }
+    }
+}
+
+/// Hardware H.264 Constrained Baseline encoder backed by Linux VA-API (`libva`).
+pub struct VaapiH264Encoder {
+    /// Owned VA-API device, surfaces, context, staging image, and coded buffer.
+    session: VaapiSession,
     /// Coded width in 16x16 macroblocks.
     width_in_mbs: u16,
     /// Coded height in 16x16 macroblocks.
     height_in_mbs: u16,
-    /// Target frame rate in frames per second.
-    fps: u32,
-    /// Clamped initial quantization parameter (`18..=40`).
-    qp: u8,
-    /// Target bitrate in bits per second.
-    bitrate_bps: u32,
     /// Maximum short-term DPB reference frames (`1` for AVC420, `2` for interleaved AVC444).
     max_ref_frames: u32,
-    /// Active rate control mode negotiated with the driver.
-    rate_control: VaapiRateControl,
-    /// Bitmask of enabled `VA_ENC_PACKED_HEADER_*` flags supported by the driver.
-    packed_headers: u32,
     /// Prebuilt Annex-B SPS header for the configured geometry.
     seq_header: PackedNal,
     /// Prebuilt Annex-B PPS header for the configured QP.
@@ -160,13 +428,7 @@ pub struct VaapiH264Encoder {
     last_poc: i32,
     /// Monotonically incrementing `idr_pic_id` across IDR keyframes.
     next_idr_pic_id: u16,
-    /// Device and driver identification metadata.
-    info: VaapiEncoderInfo,
 }
-
-// SAFETY: All VA-API handles (`VADisplay`, `VAContextID`, `VASurfaceID`, `drm_fd`) are
-// exclusively owned by this `VaapiH264Encoder` instance and never aliased across threads.
-unsafe impl Send for VaapiH264Encoder {}
 
 /// Per-frame H.264 reference and picture numbering state passed into VA-API submission.
 struct FrameSubmitParams {
@@ -217,45 +479,41 @@ impl VaapiH264Encoder {
 
     /// Shared constructor configuring `max_ref_frames` (`1` for AVC420, `2` for AVC444).
     fn new_with_max_refs(config: VaapiEncoderConfig, max_ref_frames: u32) -> Result<Self, String> {
-        if config.width < 16
-            || config.height < 16
-            || !config.width.is_multiple_of(2)
-            || !config.height.is_multiple_of(2)
-        {
-            return Err(format!(
-                "VA-API H.264 requires even dimensions >= 16x16, got {}x{}",
-                config.width, config.height
-            ));
-        }
+        let session = VaapiSession::open(config, VAProfileH264ConstrainedBaseline, 16, "H.264")?;
+        let width_in_mbs = session.aligned_w / 16;
+        let height_in_mbs = session.aligned_h / 16;
+        let max_ref_frames = max_ref_frames.clamp(1, 2);
+        let (crop_right, crop_bottom) = session.crop_offsets();
+        let seq_header = build_sps(SpsParams {
+            width_in_mbs,
+            height_in_mbs,
+            crop_right,
+            crop_bottom,
+            fps: session.fps,
+            max_num_ref_frames: max_ref_frames,
+        });
+        let pic_header = build_pps(session.qp);
 
-        let va = VaLib::load()?;
-        let candidates = candidate_drm_devices();
-        let mut errors = Vec::new();
-        for path in candidates {
-            match try_open_device_for_profile(
-                &va,
-                &path,
-                VAProfileH264ConstrainedBaseline,
-                config.rate_control,
-            ) {
-                Ok(opened) => {
-                    return Self::finish_init(va, opened, config, max_ref_frames);
-                }
-                Err(err) => {
-                    errors.push(format!("{path}: {err}"));
-                }
-            }
-        }
-        Err(format!(
-            "no VA-API H.264 encoder device available ({})",
-            errors.join("; ")
-        ))
+        Ok(Self {
+            session,
+            width_in_mbs,
+            height_in_mbs,
+            max_ref_frames,
+            seq_header,
+            pic_header,
+            has_encoded_frame: false,
+            ref_history: [None, None],
+            next_recon_idx: 0,
+            last_frame_num: 0,
+            last_poc: 0,
+            next_idr_pic_id: 0,
+        })
     }
 
     /// Returns metadata describing the active DRM render node and VA-API driver.
     #[must_use]
     pub const fn info(&self) -> &VaapiEncoderInfo {
-        &self.info
+        &self.session.info
     }
 
     /// Encodes one full-range BT.709 NV12 frame (`y_plane` of size `width * height`,
@@ -378,21 +636,7 @@ impl VaapiH264Encoder {
         active_ref: Option<RefSlot>,
         target_qp: Option<u8>,
     ) -> Result<Vec<u8>, String> {
-        let w = usize::from(self.width);
-        let h = usize::from(self.height);
-        let expected_y = w.saturating_mul(h);
-        let expected_uv = w.saturating_mul(h / 2);
-        if y_plane.len() < expected_y || uv_plane.len() < expected_uv {
-            return Err(format!(
-                "NV12 planes too small for {}x{}: got Y={} UV={}",
-                self.width,
-                self.height,
-                y_plane.len(),
-                uv_plane.len()
-            ));
-        }
-
-        self.upload_nv12_to_input_surface(y_plane, uv_plane)?;
+        self.session.validate_and_upload_nv12(y_plane, uv_plane)?;
 
         let is_idr = matches!(kind, SliceKind::Idr);
         let (frame_num, poc, idr_pic_id) = if is_idr {
@@ -404,12 +648,13 @@ impl VaapiH264Encoder {
             (self.last_frame_num.wrapping_add(1) & 0x0f, next_poc, 0u16)
         };
 
-        let clamped_qp = target_qp.map_or(self.qp, |q| q.clamp(18, 42));
+        let clamped_qp = target_qp.map_or(self.session.qp, |q| q.clamp(18, 42));
         let slice_qp_delta =
-            i8::try_from(i16::from(clamped_qp).saturating_sub(i16::from(self.qp))).unwrap_or(0);
+            i8::try_from(i16::from(clamped_qp).saturating_sub(i16::from(self.session.qp)))
+                .unwrap_or(0);
 
         let curr_slot = if is_idr { 0 } else { self.next_recon_idx };
-        let curr_recon = self.recon_surface(curr_slot);
+        let curr_recon = self.session.recon_surface(curr_slot);
         let dpb_refs = if is_idr {
             [None, None]
         } else {
@@ -427,7 +672,7 @@ impl VaapiH264Encoder {
         };
         self.submit_and_sync_frame(&params)?;
 
-        let encoded = self.read_coded_buffer()?;
+        let encoded = self.session.read_coded_buffer()?;
         let new_ref = RefSlot {
             surface: curr_recon,
             frame_num,
@@ -448,24 +693,18 @@ impl VaapiH264Encoder {
     /// Submits parameter and packed-header buffers for one frame, triggers VA-API encode,
     /// waits for completion, and destroys all temporary per-frame VA buffers.
     fn submit_and_sync_frame(&self, params: &FrameSubmitParams) -> Result<(), String> {
-        let mut temp_buffers: Vec<VABufferID> = Vec::with_capacity(12);
-        let submit_result = (|| -> Result<(), String> {
-            // SAFETY: `display`, `context_id`, and `surfaces[0]` are valid and live.
-            check_va(
-                &self.va,
-                unsafe { (self.va.begin_picture)(self.display, self.context_id, self.surfaces[0]) },
-                "vaBeginPicture",
-            )?;
-
+        self.session.submit_picture(|temp_buffers| {
             if matches!(params.kind, SliceKind::Idr) {
-                self.push_idr_sequence_buffers(&mut temp_buffers)?;
+                self.push_idr_sequence_buffers(temp_buffers)?;
             }
 
             let mut pic = self.build_pic_param(params);
-            temp_buffers
-                .push(self.create_buffer_from_ref(VAEncPictureParameterBufferType, &mut pic)?);
+            temp_buffers.push(
+                self.session
+                    .create_buffer_from_ref(VAEncPictureParameterBufferType, &mut pic)?,
+            );
 
-            if (self.packed_headers & VA_ENC_PACKED_HEADER_SLICE) != 0 {
+            if (self.session.packed_headers & VA_ENC_PACKED_HEADER_SLICE) != 0 {
                 let poc_lsb = u16::try_from(params.poc & 0xff).unwrap_or(0);
                 let slice_hdr = build_slice_header(
                     params.kind,
@@ -474,8 +713,8 @@ impl VaapiH264Encoder {
                     poc_lsb,
                     params.slice_qp_delta,
                 );
-                self.push_packed_header(
-                    &mut temp_buffers,
+                self.session.push_packed_header(
+                    temp_buffers,
                     VAEncPackedHeaderH264_Slice,
                     &slice_hdr,
                 )?;
@@ -483,65 +722,36 @@ impl VaapiH264Encoder {
 
             let mut slice_param = self.build_slice_param(params);
             temp_buffers.push(
-                self.create_buffer_from_ref(VAEncSliceParameterBufferType, &mut slice_param)?,
+                self.session
+                    .create_buffer_from_ref(VAEncSliceParameterBufferType, &mut slice_param)?,
             );
-
-            let num_bufs = c_int::try_from(temp_buffers.len())
-                .map_err(|_| "buffer list length overflow".to_owned())?;
-            // SAFETY: `temp_buffers` contains valid `VABufferID`s created for `context_id`.
-            check_va(
-                &self.va,
-                unsafe {
-                    (self.va.render_picture)(
-                        self.display,
-                        self.context_id,
-                        temp_buffers.as_mut_ptr(),
-                        num_bufs,
-                    )
-                },
-                "vaRenderPicture",
-            )?;
-
-            // SAFETY: matches preceding `vaBeginPicture`.
-            check_va(
-                &self.va,
-                unsafe { (self.va.end_picture)(self.display, self.context_id) },
-                "vaEndPicture",
-            )?;
-
-            // SAFETY: waits for hardware encoding on `surfaces[0]` to finish.
-            check_va(
-                &self.va,
-                unsafe { (self.va.sync_surface)(self.display, self.surfaces[0]) },
-                "vaSyncSurface",
-            )
-        })();
-
-        for buf_id in temp_buffers {
-            // SAFETY: every `buf_id` in `temp_buffers` was created by `vaCreateBuffer`.
-            unsafe {
-                let _ = (self.va.destroy_buffer)(self.display, buf_id);
-            }
-        }
-        submit_result
+            Ok(())
+        })
     }
 
     /// Creates sequence parameters, optional VBR misc buffers, and packed SPS/PPS buffers
     /// submitted ahead of an IDR keyframe.
     fn push_idr_sequence_buffers(&self, buffers: &mut Vec<VABufferID>) -> Result<(), String> {
         let mut seq = self.build_seq_param();
-        buffers.push(self.create_buffer_from_ref(VAEncSequenceParameterBufferType, &mut seq)?);
+        buffers.push(
+            self.session
+                .create_buffer_from_ref(VAEncSequenceParameterBufferType, &mut seq)?,
+        );
+        self.session.push_vbr_misc_buffers(buffers)?;
 
-        if self.rate_control == VaapiRateControl::Vbr {
-            buffers.push(self.create_misc_rate_control_buffer()?);
-            buffers.push(self.create_misc_framerate_buffer()?);
+        if (self.session.packed_headers & VA_ENC_PACKED_HEADER_SEQUENCE) != 0 {
+            self.session.push_packed_header(
+                buffers,
+                VAEncPackedHeaderH264_SPS,
+                &self.seq_header,
+            )?;
         }
-
-        if (self.packed_headers & VA_ENC_PACKED_HEADER_SEQUENCE) != 0 {
-            self.push_packed_header(buffers, VAEncPackedHeaderH264_SPS, &self.seq_header)?;
-        }
-        if (self.packed_headers & VA_ENC_PACKED_HEADER_PICTURE) != 0 {
-            self.push_packed_header(buffers, VAEncPackedHeaderH264_PPS, &self.pic_header)?;
+        if (self.session.packed_headers & VA_ENC_PACKED_HEADER_PICTURE) != 0 {
+            self.session.push_packed_header(
+                buffers,
+                VAEncPackedHeaderH264_PPS,
+                &self.pic_header,
+            )?;
         }
         Ok(())
     }
@@ -970,156 +1180,6 @@ pub(crate) fn create_misc_framerate_buffer(
 }
 
 impl VaapiH264Encoder {
-    /// Allocates VA config, surfaces, context, upload `VAImage`, and coded output buffer.
-    fn finish_init(
-        va: VaLib,
-        dev: OpenedVaDevice,
-        config: VaapiEncoderConfig,
-        max_ref_frames: u32,
-    ) -> Result<Self, String> {
-        let width_in_mbs = config.width.div_ceil(16);
-        let height_in_mbs = config.height.div_ceil(16);
-        let aligned_w = width_in_mbs.saturating_mul(16);
-        let aligned_h = height_in_mbs.saturating_mul(16);
-        let qp = config.qp.clamp(18, 40);
-        let max_ref_frames = max_ref_frames.clamp(1, 2);
-
-        let resources = match allocate_va_resources(
-            &va,
-            &dev,
-            VAProfileH264ConstrainedBaseline,
-            aligned_w,
-            aligned_h,
-        ) {
-            Ok(res) => res,
-            Err(err) => {
-                dev.cleanup(&va);
-                return Err(err);
-            }
-        };
-
-        let crop_right = u32::from(aligned_w.saturating_sub(config.width)) / 2;
-        let crop_bottom = u32::from(aligned_h.saturating_sub(config.height)) / 2;
-        let seq_header = build_sps(SpsParams {
-            width_in_mbs,
-            height_in_mbs,
-            crop_right,
-            crop_bottom,
-            fps: config.fps.max(1),
-            max_num_ref_frames: max_ref_frames,
-        });
-        let pic_header = build_pps(qp);
-
-        Ok(Self {
-            va,
-            drm_fd: dev.drm_fd,
-            display: dev.display,
-            config_id: resources.config_id,
-            context_id: resources.context_id,
-            surfaces: resources.surfaces,
-            upload_image: resources.upload_image,
-            coded_buf: resources.coded_buf,
-            width: config.width,
-            height: config.height,
-            aligned_w,
-            aligned_h,
-            width_in_mbs,
-            height_in_mbs,
-            fps: config.fps.max(1),
-            qp,
-            bitrate_bps: config.bitrate_bps.max(500_000),
-            max_ref_frames,
-            rate_control: dev.rate_control,
-            packed_headers: dev.packed_headers,
-            seq_header,
-            pic_header,
-            has_encoded_frame: false,
-            ref_history: [None, None],
-            next_recon_idx: 0,
-            last_frame_num: 0,
-            last_poc: 0,
-            next_idr_pic_id: 0,
-            info: VaapiEncoderInfo {
-                device_path: dev.device_path,
-                vendor: dev.vendor,
-                rate_control: dev.rate_control,
-            },
-        })
-    }
-
-    /// Returns the reconstructed surface ID for reference slot `0`, `1`, or `2`.
-    const fn recon_surface(&self, slot: usize) -> VASurfaceID {
-        match slot {
-            0 => self.surfaces[1],
-            1 => self.surfaces[2],
-            _ => self.surfaces[3],
-        }
-    }
-
-    /// Copies the NV12 luma and chroma planes into `upload_image` (repeating edge rows
-    /// across macroblock alignment padding) and DMAs the image onto `surfaces[0]`.
-    fn upload_nv12_to_input_surface(&self, y_plane: &[u8], uv_plane: &[u8]) -> Result<(), String> {
-        upload_nv12_to_input_surface(
-            &self.va,
-            self.display,
-            &self.upload_image,
-            self.surfaces[0],
-            self.width,
-            self.height,
-            self.aligned_w,
-            self.aligned_h,
-            y_plane,
-            uv_plane,
-        )
-    }
-
-    /// Reads all segments from `self.coded_buf` into a contiguous Annex-B byte vector.
-    fn read_coded_buffer(&self) -> Result<Vec<u8>, String> {
-        read_coded_buffer(&self.va, self.display, self.coded_buf)
-    }
-
-    /// Creates a VA buffer initialized from a typed struct reference.
-    fn create_buffer_from_ref<T>(
-        &self,
-        buf_type: ffi::sys::VABufferType,
-        value: &mut T,
-    ) -> Result<VABufferID, String> {
-        create_buffer_from_ref(&self.va, self.display, self.context_id, buf_type, value)
-    }
-
-    /// Appends packed-header parameter and data VA buffers for `nal` to `buffers`.
-    fn push_packed_header(
-        &self,
-        buffers: &mut Vec<VABufferID>,
-        header_type: u32,
-        nal: &PackedNal,
-    ) -> Result<(), String> {
-        push_packed_header(
-            &self.va,
-            self.display,
-            self.context_id,
-            buffers,
-            header_type,
-            nal,
-        )
-    }
-
-    /// Creates a `VAEncMiscParameterBuffer` containing `VAEncMiscParameterRateControl`.
-    fn create_misc_rate_control_buffer(&self) -> Result<VABufferID, String> {
-        create_misc_rate_control_buffer(
-            &self.va,
-            self.display,
-            self.context_id,
-            self.bitrate_bps,
-            self.qp,
-        )
-    }
-
-    /// Creates a `VAEncMiscParameterBuffer` containing `VAEncMiscParameterFrameRate`.
-    fn create_misc_framerate_buffer(&self) -> Result<VABufferID, String> {
-        create_misc_framerate_buffer(&self.va, self.display, self.context_id, self.fps)
-    }
-
     /// Builds `VAEncSequenceParameterBufferH264` matching [`build_sps`].
     fn build_seq_param(&self) -> VAEncSequenceParameterBufferH264 {
         // SAFETY: zero-initializing C POD struct.
@@ -1129,7 +1189,7 @@ impl VaapiH264Encoder {
         seq.intra_period = 0;
         seq.intra_idr_period = 0;
         seq.ip_period = 1;
-        seq.bits_per_second = self.bitrate_bps;
+        seq.bits_per_second = self.session.bitrate_bps;
         seq.max_num_ref_frames = self.max_ref_frames;
         seq.picture_width_in_mbs = self.width_in_mbs;
         seq.picture_height_in_mbs = self.height_in_mbs;
@@ -1144,8 +1204,7 @@ impl VaapiH264Encoder {
             seq.seq_fields.bits.set_log2_max_pic_order_cnt_lsb_minus4(4);
         }
 
-        let crop_right = u32::from(self.aligned_w.saturating_sub(self.width)) / 2;
-        let crop_bottom = u32::from(self.aligned_h.saturating_sub(self.height)) / 2;
+        let (crop_right, crop_bottom) = self.session.crop_offsets();
         if crop_right > 0 || crop_bottom > 0 {
             seq.frame_cropping_flag = 1;
             seq.frame_crop_right_offset = crop_right;
@@ -1164,7 +1223,7 @@ impl VaapiH264Encoder {
                 .set_motion_vectors_over_pic_boundaries_flag(1);
         }
         seq.num_units_in_tick = 1;
-        seq.time_scale = self.fps.saturating_mul(2);
+        seq.time_scale = self.session.fps.saturating_mul(2);
         seq
     }
 
@@ -1198,12 +1257,12 @@ impl VaapiH264Encoder {
                 ref_idx = ref_idx.saturating_add(1);
             }
         }
-        pic.coded_buf = self.coded_buf;
+        pic.coded_buf = self.session.coded_buf;
         pic.pic_parameter_set_id = 0;
         pic.seq_parameter_set_id = 0;
         pic.last_picture = 0;
         pic.frame_num = params.frame_num;
-        pic.pic_init_qp = self.qp;
+        pic.pic_init_qp = self.session.qp;
         pic.num_ref_idx_l0_active_minus1 = 0;
         pic.num_ref_idx_l1_active_minus1 = 0;
         pic.chroma_qp_index_offset = 0;
@@ -1256,23 +1315,6 @@ impl VaapiH264Encoder {
         slice_param.slice_alpha_c0_offset_div2 = 0;
         slice_param.slice_beta_offset_div2 = 0;
         slice_param
-    }
-}
-
-impl Drop for VaapiH264Encoder {
-    fn drop(&mut self) {
-        let num_surfaces = c_int::try_from(SURFACE_COUNT).unwrap_or(4);
-        // SAFETY: all handles are owned by `self` and destroyed in reverse creation order.
-        unsafe {
-            let _ = (self.va.destroy_buffer)(self.display, self.coded_buf);
-            let _ = (self.va.destroy_image)(self.display, self.upload_image.image_id);
-            let _ = (self.va.destroy_context)(self.display, self.context_id);
-            let _ =
-                (self.va.destroy_surfaces)(self.display, self.surfaces.as_mut_ptr(), num_surfaces);
-            let _ = (self.va.destroy_config)(self.display, self.config_id);
-            let _ = (self.va.terminate)(self.display);
-            libc::close(self.drm_fd);
-        }
     }
 }
 
