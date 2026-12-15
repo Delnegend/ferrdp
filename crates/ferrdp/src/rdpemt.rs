@@ -518,7 +518,7 @@ async fn pump_rdpemt_data<S>(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
-mod tests {
+pub mod tests {
     use ironrdp_server::tokio_rustls::TlsConnector;
     use ironrdp_server::tokio_rustls::rustls::client::danger::{
         HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
@@ -580,7 +580,8 @@ mod tests {
         }
     }
 
-    fn make_test_tls_connector() -> TlsConnector {
+    /// Builds a `TlsConnector` accepting self-signed loopback test certificates.
+    pub fn make_test_tls_connector() -> TlsConnector {
         let cfg = ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptSelfSignedCert))

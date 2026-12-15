@@ -593,4 +593,39 @@ mod tests {
         let downloaded = fs::read(top[0].join("hello.txt")).unwrap();
         assert_eq!(downloaded, b"Hello clipboard files!");
     }
+
+    proptest::proptest! {
+        #[test]
+        fn proptest_safe_staging_path_never_escapes_base(
+            name_bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..64),
+            rel_bytes in proptest::option::of(proptest::collection::vec(proptest::prelude::any::<u8>(), 0..64)),
+        ) {
+            let base = Path::new("/tmp/ferrdp-proptest-stage");
+            let name = String::from_utf8_lossy(&name_bytes).into_owned();
+            let mut desc = FileDescriptor::new(name);
+            if let Some(rb) = rel_bytes {
+                desc = desc.with_relative_path(String::from_utf8_lossy(&rb).into_owned());
+            }
+            if let Some(resolved) = safe_staging_path(base, &desc) {
+                proptest::prop_assert!(resolved.starts_with(base));
+                let rel = resolved.strip_prefix(base).unwrap();
+                for comp in rel.components() {
+                    proptest::prop_assert!(
+                        matches!(comp, std::path::Component::Normal(_)),
+                        "unexpected non-normal component {comp:?} in {resolved:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn proptest_parse_file_uri_never_panics(
+            raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..128),
+        ) {
+            let text = String::from_utf8_lossy(&raw);
+            let _ = parse_file_uri(&text);
+            let prefixed = format!("file:///{text}");
+            let _ = parse_file_uri(&prefixed);
+        }
+    }
 }

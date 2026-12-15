@@ -587,4 +587,33 @@ mod tests {
             ]
         );
     }
+
+    proptest::proptest! {
+        #[test]
+        fn proptest_rdpei_process_never_panics(
+            payload in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..256),
+        ) {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let shared: SharedInputSender = Arc::new(RwLock::new(Some(tx)));
+            let mut proc = RdpeiServerProcessor::new(shared);
+            let _ = proc.process(1, &payload);
+            proc.close(1);
+        }
+
+        #[test]
+        fn proptest_rdpei_compressed_integers_roundtrip(
+            v2u in 0u16..=0x7FFF,
+            v4u in 0u32..=0x3FFF_FFFF,
+            v4s in -0x001F_FFFFi32..=0x001F_FFFF,
+        ) {
+            let mut buf = Vec::new();
+            enc_2b_uint(v2u, &mut buf);
+            enc_4b_uint(v4u, &mut buf);
+            enc_4b_sint(v4s, &mut buf);
+            let mut cur = RdpeiCursor::new(&buf);
+            proptest::prop_assert_eq!(cur.read_2b_uint(), Some(v2u));
+            proptest::prop_assert_eq!(cur.read_4b_uint(), Some(v4u));
+            proptest::prop_assert_eq!(cur.read_4b_sint(), Some(i64::from(v4s)));
+        }
+    }
 }

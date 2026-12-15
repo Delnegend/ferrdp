@@ -524,4 +524,126 @@ mod tests {
             }
         ));
     }
+
+    /// Minimal in-memory `RdpServerDisplay` for exercising full `RdpServer` + TLS contract wiring
+    /// without a Wayland compositor or XDG Portal session.
+    struct StubDisplay;
+
+    #[async_trait::async_trait]
+    impl ironrdp_server::RdpServerDisplay for StubDisplay {
+        async fn size(&mut self) -> ironrdp_server::DesktopSize {
+            ironrdp_server::DesktopSize {
+                width: 640,
+                height: 480,
+            }
+        }
+
+        async fn updates(
+            &mut self,
+        ) -> anyhow::Result<Box<dyn ironrdp_server::RdpServerDisplayUpdates>> {
+            /// Idle display updates stream that stays open until dropped.
+            struct IdleUpdates;
+
+            #[async_trait::async_trait]
+            impl ironrdp_server::RdpServerDisplayUpdates for IdleUpdates {
+                async fn next_update(
+                    &mut self,
+                ) -> anyhow::Result<Option<ironrdp_server::DisplayUpdate>> {
+                    std::future::pending().await
+                }
+            }
+
+            Ok(Box::new(IdleUpdates))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rdp_server_completes_x224_negotiation_and_tls_upgrade_with_all_channel_factories() {
+        use ironrdp_server::tokio_rustls::rustls::pki_types::ServerName;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cert_path = tmp.path().join("contract.crt");
+        let key_path = tmp.path().join("contract.key");
+        let tls_identity = load_or_generate_tls(&cert_path, &key_path, true).unwrap();
+        let tls_acceptor = tls_identity.make_acceptor().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let input_sender: SharedInputSender = Arc::new(RwLock::new(None));
+        let suppressed = Arc::new(AtomicBool::new(false));
+        let audio_coord = AudioCoordinator::new();
+
+        let mut server = RdpServer::builder()
+            .with_addr(addr)
+            .with_tls(tls_acceptor)
+            .with_input_handler(RdpInputBridge::new(Arc::clone(&input_sender)))
+            .with_display_handler(StubDisplay)
+            .with_honor_client_desktop_size(true)
+            .with_cliprdr_factory(Some(Box::new(FerrdpCliprdrFactory::new())))
+            .with_gfx_factory(Some(Box::new(
+                FerrdpGfxFactory::new(SharedEgfxState::new()),
+            )))
+            .with_sound_factory(Some(Box::new(PipeWireSoundFactory::new(
+                audio_coord.clone(),
+            ))))
+            .with_dvc_factory(Box::new(AudioPlaybackDvcFactory::new(audio_coord)))
+            .with_dvc_factory(Box::new(AudioInputDvcFactory))
+            .with_dvc_factory(Box::new(RdpeiDvcFactory::new(input_sender)))
+            .with_svc_factory(Box::new(RdpdrSvcFactory::new()))
+            .with_display_suppressed_handle(suppressed)
+            .build();
+        server.enable_autodetect();
+
+        let local = LocalSet::new();
+        local
+            .run_until(async move {
+                let server_task = tokio::task::spawn_local(async move {
+                    let (server_stream, _) = listener.accept().await.unwrap();
+                    let _ = server.run_connection(server_stream).await;
+                });
+
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                // TPKT (len=19) + X.224 Connection Request + RDP_NEG_REQ (PROTOCOL_SSL = 0x01).
+                let x224_cr: [u8; 19] = [
+                    0x03, 0x00, 0x00, 0x13, // TPKT header (v3, len=19)
+                    0x0E, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, // X.224 CR TPDU
+                    0x01, 0x00, 0x08, 0x00, // TYPE_RDP_NEG_REQ, flags=0, len=8
+                    0x01, 0x00, 0x00, 0x00, // requestedProtocols = PROTOCOL_SSL
+                ];
+                client.write_all(&x224_cr).await.unwrap();
+
+                let mut resp = [0u8; 19];
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    client.read_exact(&mut resp),
+                )
+                .await
+                .expect("X.224 CC timeout")
+                .unwrap();
+                // Expect TPKT v3, X.224 CC (0xD0), RDP_NEG_RSP (0x02), selected PROTOCOL_SSL (0x01).
+                assert_eq!(&resp[0..4], &[0x03, 0x00, 0x00, 0x13]);
+                assert_eq!(resp[5], 0xD0);
+                assert_eq!(resp[11], 0x02);
+                assert_eq!(&resp[15..19], &[0x01, 0x00, 0x00, 0x00]);
+
+                let connector = crate::rdpemt::tests::make_test_tls_connector();
+                let server_name = ServerName::try_from("localhost").unwrap();
+                let tls_stream = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    connector.connect(server_name, client),
+                )
+                .await
+                .expect("TLS upgrade timeout")
+                .expect("TLS upgrade over negotiated RDP socket must succeed");
+                drop(tls_stream);
+
+                tokio::time::timeout(std::time::Duration::from_secs(3), server_task)
+                    .await
+                    .expect("server task should exit cleanly on client disconnect")
+                    .unwrap();
+            })
+            .await;
+    }
 }

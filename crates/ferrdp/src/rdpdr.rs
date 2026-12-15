@@ -1106,4 +1106,34 @@ mod tests {
         let content = read_task.await.expect("join").expect("read_file ok");
         assert_eq!(content, b"hello world");
     }
+
+    #[test]
+    fn golden_rdpdr_handshake_pdu_wire_bytes() {
+        // PAKID_CORE_SERVER_ANNOUNCE: "rD" + "nI" + v1.12 + client_id=0x01020304
+        assert_eq!(
+            encode_server_announce(0x0102_0304),
+            vec![
+                0x72, 0x44, 0x6E, 0x49, // RDPDR_CTYP_CORE, PAKID_CORE_SERVER_ANNOUNCE
+                0x01, 0x00, 0x0C, 0x00, // versionMajor=1, versionMinor=12
+                0x04, 0x03, 0x02, 0x01, // clientId
+            ]
+        );
+        // PAKID_CORE_USER_LOGGEDON: 4-byte header only
+        assert_eq!(encode_user_logged_on(), vec![0x72, 0x44, 0x4C, 0x55]);
+        // PAKID_CORE_DEVICE_REPLY: device_id=7, STATUS_SUCCESS
+        assert_eq!(
+            encode_device_reply(7, STATUS_SUCCESS),
+            vec![
+                0x72, 0x44, 0x72, 0x64, // RDPDR_CTYP_CORE, PAKID_CORE_DEVICE_REPLY
+                0x07, 0x00, 0x00, 0x00, // deviceId=7
+                0x00, 0x00, 0x00, 0x00, // resultCode=STATUS_SUCCESS
+            ]
+        );
+        let caps = encode_server_capabilities();
+        assert_eq!(caps.len(), 60);
+        assert_eq!(
+            &caps[..8],
+            &[0x72, 0x44, 0x50, 0x53, 0x02, 0x00, 0x00, 0x00]
+        );
+    }
 }

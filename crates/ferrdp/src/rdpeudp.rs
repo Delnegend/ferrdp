@@ -1857,4 +1857,142 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
     }
+
+    #[test]
+    fn golden_rdpeudp_unpadded_syn_and_bare_ack_wire_bytes() {
+        let syn = RdpeudpPacket {
+            header: FecHeader {
+                sn_source_ack: 0xFFFF_FFFF,
+                receive_window_size: 256,
+                flags: FLAG_SYN | FLAG_SYNEX,
+            },
+            syn_data: Some(SynData {
+                initial_seq_num: 0x0102_0304,
+                upstream_mtu: 1232,
+                downstream_mtu: 1232,
+            }),
+            correlation_id: None,
+            syn_ex: Some(SynDataEx {
+                flags: RDPUDP_VERSION_INFO_VALID,
+                udp_version: RDPUDP_PROTOCOL_VERSION_1,
+            }),
+            ack_vector: None,
+            ack_of_acks: None,
+            source_header: None,
+            payload: Bytes::new(),
+        };
+        let syn_wire = syn.encode().unwrap();
+        assert_eq!(
+            syn_wire.as_ref(),
+            &[
+                0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00, 0x10,
+                0x01, // FEC header (sn_ack, win=256, SYN|SYNEX=0x1001)
+                0x01, 0x02, 0x03, 0x04, 0x04, 0xD0, 0x04,
+                0xD0, // SynData (isn, mtu=1232, mtu=1232)
+                0x00, 0x01, 0x00, 0x01, // SynDataEx (VERSION_INFO_VALID, v1)
+            ]
+        );
+        // Bare 8-byte Windows mstsc.exe handshake ACK wire format.
+        let bare_ack = Bytes::from_static(&[0x12, 0x34, 0x56, 0x78, 0x01, 0x00, 0x00, 0x04]);
+        let decoded = RdpeudpPacket::decode(bare_ack).unwrap();
+        assert_eq!(decoded.header.sn_source_ack, 0x1234_5678);
+        assert_eq!(decoded.header.receive_window_size, 256);
+        assert_eq!(decoded.header.flags, FLAG_ACK);
+        assert!(decoded.ack_vector.is_none());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn proptest_rdpeudp_decode_never_panics(
+            raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512),
+        ) {
+            let _ = RdpeudpPacket::decode(Bytes::from(raw));
+        }
+
+        #[test]
+        fn proptest_rdpeudp_data_ack_packet_roundtrips(
+            sn_source_ack in proptest::prelude::any::<u32>(),
+            receive_window_size in proptest::prelude::any::<u16>(),
+            raw_entries in proptest::collection::vec((proptest::prelude::any::<bool>(), 1u8..=63), 0..12),
+            aoa in proptest::option::of(proptest::prelude::any::<u32>()),
+            sn_coded in proptest::prelude::any::<u32>(),
+            payload in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..64),
+        ) {
+            let entries: Vec<AckVectorEntry> = raw_entries
+                .into_iter()
+                .map(|(received, count)| AckVectorEntry {
+                    state: if received { ACK_STATE_RECEIVED } else { ACK_STATE_NOT_YET_RECEIVED },
+                    count,
+                })
+                .collect();
+            let mut flags = FLAG_ACK | FLAG_DATA;
+            if aoa.is_some() {
+                flags |= FLAG_AOA;
+            }
+            let pkt = RdpeudpPacket {
+                header: FecHeader {
+                    sn_source_ack,
+                    receive_window_size,
+                    flags,
+                },
+                syn_data: None,
+                correlation_id: None,
+                syn_ex: None,
+                ack_vector: Some(entries),
+                ack_of_acks: aoa,
+                source_header: Some(SourcePayloadHeader {
+                    sn_coded,
+                    sn_source_start: sn_coded,
+                }),
+                payload: Bytes::from(payload),
+            };
+            let wire = pkt.encode().unwrap();
+            let decoded = RdpeudpPacket::decode(wire).unwrap();
+            proptest::prop_assert_eq!(decoded, pkt);
+        }
+
+        #[test]
+        fn proptest_sequence_wraparound_ordering(
+            base in proptest::prelude::any::<u32>(),
+            delta in 0u32..=0x7FFF_FFFF,
+        ) {
+            let ahead = base.wrapping_add(delta);
+            proptest::prop_assert!(sn_le(base, ahead));
+            if delta > 0 && delta < 0x8000_0000 {
+                proptest::prop_assert!(!sn_le(ahead, base));
+            }
+        }
+
+        #[test]
+        fn proptest_build_ack_vector_matches_received_bitmap(
+            expected_sn in 0u64..=0x0001_0000_0000,
+            mask in proptest::prelude::any::<u64>(),
+        ) {
+            let mut reorder = BTreeMap::new();
+            let mut max_offset = 0u32;
+            for bit in 1u32..=64 {
+                if (mask >> bit.saturating_sub(1)) & 1 == 1 {
+                    reorder.insert(expected_sn.saturating_add(u64::from(bit)), Bytes::new());
+                    max_offset = bit;
+                }
+            }
+            let vec = build_ack_vector(expected_sn, &reorder);
+            let mut expanded = Vec::new();
+            for entry in vec {
+                for _ in 0..entry.count {
+                    expanded.push(entry.state == ACK_STATE_RECEIVED);
+                }
+            }
+            if max_offset == 0 {
+                proptest::prop_assert!(expanded.is_empty());
+            } else {
+                proptest::prop_assert_eq!(expanded.len(), usize::try_from(max_offset).unwrap().saturating_add(1));
+                proptest::prop_assert!(!expanded[0]);
+                for offset in 1..=max_offset {
+                    let expected_rec = (mask >> offset.saturating_sub(1)) & 1 == 1;
+                    proptest::prop_assert_eq!(expanded[usize::try_from(offset).unwrap()], expected_rec);
+                }
+            }
+        }
+    }
 }
