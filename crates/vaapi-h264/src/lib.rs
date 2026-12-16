@@ -23,10 +23,11 @@ use std::slice;
 use bitstream::{PackedNal, SliceKind, SpsParams, build_pps, build_slice_header, build_sps};
 use ffi::VaLib;
 use ffi::sys::{
-    VA_ENC_PACKED_HEADER_PICTURE, VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE,
-    VA_INVALID_ID, VA_INVALID_SURFACE, VA_PICTURE_H264_INVALID,
-    VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_PROGRESSIVE, VA_RC_CQP, VA_RC_VBR,
-    VA_RT_FORMAT_YUV420, VA_SURFACE_ATTRIB_SETTABLE, VABufferID, VACodedBufferSegment,
+    VA_CODED_BUF_STATUS_BAD_BITSTREAM, VA_CODED_BUF_STATUS_FRAME_SIZE_OVERFLOW,
+    VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK, VA_ENC_PACKED_HEADER_PICTURE,
+    VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE, VA_INVALID_ID, VA_INVALID_SURFACE,
+    VA_PICTURE_H264_INVALID, VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_PROGRESSIVE, VA_RC_CQP,
+    VA_RC_VBR, VA_RT_FORMAT_YUV420, VA_SURFACE_ATTRIB_SETTABLE, VABufferID, VACodedBufferSegment,
     VAConfigAttrib, VAConfigAttribEncPackedHeaders, VAConfigAttribRTFormat,
     VAConfigAttribRateControl, VAConfigID, VAContextID, VADisplay, VAEncCodedBufferType,
     VAEncMiscParameterBuffer, VAEncMiscParameterBufferType, VAEncMiscParameterFrameRate,
@@ -592,13 +593,19 @@ impl VaapiH264Encoder {
         if is_key_pair {
             let luma =
                 self.encode_single_frame(luma_y, luma_uv, SliceKind::Idr, None, target_qp)?;
-            let chroma = self.encode_single_frame(
+            let chroma = match self.encode_single_frame(
                 chroma_y,
                 chroma_uv,
                 SliceKind::IntraNonIdr,
                 None,
                 target_qp,
-            )?;
+            ) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.invalidate_dpb();
+                    return Err(err);
+                }
+            };
             Ok((luma, chroma))
         } else {
             // Prior DPB order is [C(k-1), L(k-1)], so ref_history[1] is L(k-1).
@@ -614,7 +621,7 @@ impl VaapiH264Encoder {
             )?;
             // After encoding L(k), DPB order is [L(k), C(k-1)], so ref_history[1] is C(k-1).
             let prev_chroma = self.ref_history[1];
-            let chroma = self.encode_single_frame(
+            let chroma = match self.encode_single_frame(
                 chroma_y,
                 chroma_uv,
                 SliceKind::P {
@@ -622,9 +629,21 @@ impl VaapiH264Encoder {
                 },
                 prev_chroma,
                 target_qp,
-            )?;
+            ) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.invalidate_dpb();
+                    return Err(err);
+                }
+            };
             Ok((luma, chroma))
         }
+    }
+
+    /// Resets tracked DPB references so the next encode forces a fresh IDR keyframe pair.
+    const fn invalidate_dpb(&mut self) {
+        self.has_encoded_frame = false;
+        self.ref_history = [None, None];
     }
 
     /// Uploads one NV12 frame, submits it with `kind` and `active_ref`, and updates the DPB.
@@ -1007,7 +1026,22 @@ fn copy_nv12_into_mapped_image(
     Ok(())
 }
 
-/// Reads all segments from `coded_buf` into a contiguous Annex-B byte vector.
+/// Returns a descriptive error when a `VACodedBufferSegment::status` flags a corrupted or
+/// truncated bitstream that would desynchronize the remote decoder's reference picture buffer.
+const fn coded_buffer_status_error(status: u32) -> Option<&'static str> {
+    if (status & VA_CODED_BUF_STATUS_BAD_BITSTREAM) != 0 {
+        Some("VA-API coded buffer reported BAD_BITSTREAM")
+    } else if (status & VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK) != 0 {
+        Some("VA-API coded buffer reported SLICE_OVERFLOW")
+    } else if (status & VA_CODED_BUF_STATUS_FRAME_SIZE_OVERFLOW) != 0 {
+        Some("VA-API coded buffer reported FRAME_SIZE_OVERFLOW")
+    } else {
+        None
+    }
+}
+
+/// Reads all segments from `coded_buf` into a contiguous Annex-B byte vector, rejecting empty,
+/// overflowed, or corrupted bitstreams before the caller advances DPB state.
 pub(crate) fn read_coded_buffer(
     va: &VaLib,
     display: VADisplay,
@@ -1022,10 +1056,14 @@ pub(crate) fn read_coded_buffer(
     )?;
 
     let mut out = Vec::new();
+    let mut status_err: Option<&'static str> = None;
     let mut seg_ptr = mapped.cast::<VACodedBufferSegment>();
     while !seg_ptr.is_null() {
         // SAFETY: VA-API links valid `VACodedBufferSegment` nodes ending with NULL.
         let seg = unsafe { &*seg_ptr };
+        if status_err.is_none() {
+            status_err = coded_buffer_status_error(seg.status);
+        }
         let seg_len = usize::try_from(seg.size).unwrap_or(0);
         if seg_len > 0 && !seg.buf.is_null() {
             // SAFETY: `seg.buf` holds `seg.size` bytes of encoded bitstream data.
@@ -1035,12 +1073,18 @@ pub(crate) fn read_coded_buffer(
         seg_ptr = seg.next.cast::<VACodedBufferSegment>();
     }
 
-    // SAFETY: unmap `coded_buf` after copying segments.
+    // SAFETY: always unmap `coded_buf` before inspecting segment status or length.
     check_va(
         va,
         unsafe { (va.unmap_buffer)(display, coded_buf) },
         "vaUnmapBuffer(coded_buf)",
     )?;
+    if let Some(err) = status_err {
+        return Err(err.to_owned());
+    }
+    if out.is_empty() {
+        return Err("VA-API produced empty coded bitstream".to_owned());
+    }
     Ok(out)
 }
 
@@ -2141,5 +2185,14 @@ mod tests {
         {
             let _ = std::fs::write(dump_path, &stream);
         }
+    }
+
+    #[test]
+    fn coded_buffer_status_flags_detect_corruption_and_overflow() {
+        assert_eq!(coded_buffer_status_error(0), None);
+        assert_eq!(coded_buffer_status_error(20), None);
+        assert!(coded_buffer_status_error(VA_CODED_BUF_STATUS_BAD_BITSTREAM).is_some());
+        assert!(coded_buffer_status_error(VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK).is_some());
+        assert!(coded_buffer_status_error(VA_CODED_BUF_STATUS_FRAME_SIZE_OVERFLOW).is_some());
     }
 }
