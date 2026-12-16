@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ironrdp_dvc::encode_dvc_messages;
@@ -498,6 +499,35 @@ impl AdaptiveQpController {
     }
 }
 
+/// Active-stream interval between periodic IDR keyframes so a client decoder that loses
+/// reference state (for example after a DXVA/GPU reset) recovers automatically without
+/// disconnecting, while idle desktops emit zero extra frames.
+const PERIODIC_KEYFRAME_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Controls whether the next encoded frame emits an IDR keyframe and whether it bypasses
+/// duplicate-frame skipping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyframeTrigger {
+    /// Normal inter-predicted P-frame; skipped when pixels are unchanged.
+    None,
+    /// Routine periodic IDR refresh; skipped while the desktop is idle, emitted on the next change.
+    Periodic,
+    /// Immediate recovery/setup IDR; bypasses duplicate-frame skipping.
+    Explicit,
+}
+
+impl KeyframeTrigger {
+    /// Returns `true` when the encoder must emit an IDR keyframe (SPS/PPS + I-slice).
+    const fn encode_idr(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Returns `true` when the frame must be sent even if its pixels match `last_frame_hash`.
+    const fn bypass_dedup(self) -> bool {
+        matches!(self, Self::Explicit)
+    }
+}
+
 /// Encodes raw BGRA/RGBA desktop frames to H.264 Annex-B bitstreams (preferring VA-API
 /// hardware encoding with automatic `OpenH264` fallback) and submits them over
 /// `ironrdp-egfx` (`AVC444` when negotiated, otherwise `AVC420`).
@@ -533,6 +563,8 @@ pub struct EgfxH264Submitter {
     last_frame_hash: Option<(u64, u64)>,
     /// Set when an encoded H.264 frame could not be transmitted so the next frame forces an IDR.
     force_next_keyframe: bool,
+    /// Timestamp of the last transmitted IDR keyframe for active-stream periodic refresh.
+    last_keyframe_at: Option<Instant>,
     /// Reusable full-range Y plane buffer shared by both VA-API (NV12) and `OpenH264` (I420).
     y_plane: Vec<u8>,
     /// Reusable interleaved UV plane buffer used by the VA-API NV12 backend.
@@ -634,6 +666,7 @@ impl EgfxH264Submitter {
             scale_map: ScaleMap::default(),
             last_frame_hash: None,
             force_next_keyframe: false,
+            last_keyframe_at: None,
             y_plane: Vec::new(),
             uv_plane: Vec::new(),
             u_plane: Vec::new(),
@@ -655,6 +688,33 @@ impl EgfxH264Submitter {
     /// Registers or clears the lock-free wake callback for this submitter's monitor slot.
     pub fn set_wake_callback(&self, wake: Option<WakeCallback>) {
         self.shared.set_wake_callback(self.monitor_slot, wake);
+    }
+
+    /// Forces the next submitted frame to emit a full IDR keyframe, bypassing duplicate-frame
+    /// skipping (for example when the client resumes from `SuppressOutput`).
+    pub const fn request_keyframe(&mut self) {
+        self.force_next_keyframe = true;
+        self.last_frame_hash = None;
+    }
+
+    /// Returns whether an explicit keyframe has been requested for the next frame.
+    #[cfg(test)]
+    pub const fn has_pending_keyframe(&self) -> bool {
+        self.force_next_keyframe
+    }
+
+    /// Determines whether the upcoming frame should emit an explicit, periodic, or no IDR keyframe.
+    fn keyframe_trigger(&self, needs_keyframe: bool) -> KeyframeTrigger {
+        if needs_keyframe || self.force_next_keyframe {
+            KeyframeTrigger::Explicit
+        } else if self
+            .last_keyframe_at
+            .is_some_and(|at| at.elapsed() >= PERIODIC_KEYFRAME_INTERVAL)
+        {
+            KeyframeTrigger::Periodic
+        } else {
+            KeyframeTrigger::None
+        }
     }
 
     /// Ensures `ResetGraphics` and this monitor slot's mapped surface are initialized on `gfx`.
@@ -858,18 +918,18 @@ impl EgfxH264Submitter {
             return SubmitOutcome::FallbackToBitmap;
         }
 
-        let prep = match self.prepare_submission(enc_w, enc_h) {
+        let mut prep = match self.prepare_submission(enc_w, enc_h) {
             Ok(prep) => prep,
             Err(outcome) => return outcome,
         };
 
         let has_setup = !prep.setup_dvc_messages.is_empty();
-        let force_keyframe = prep.needs_keyframe || self.force_next_keyframe;
+        let keyframe = self.keyframe_trigger(prep.needs_keyframe);
         let payload = match self.encode_frame_video(
             frame,
             enc_w,
             enc_h,
-            force_keyframe,
+            keyframe,
             prep.codec_mode,
             prep.target_qp,
         ) {
@@ -908,7 +968,7 @@ impl EgfxH264Submitter {
             return SubmitOutcome::Deferred;
         };
 
-        let mut all_dvc_messages = prep.setup_dvc_messages;
+        let mut all_dvc_messages = std::mem::take(&mut prep.setup_dvc_messages);
         all_dvc_messages.extend(dvc_messages);
 
         match encode_dvc_messages(
@@ -917,19 +977,13 @@ impl EgfxH264Submitter {
             ChannelFlags::SHOW_PROTOCOL,
         ) {
             Ok(messages) => {
-                self.force_next_keyframe = false;
-                if force_keyframe {
-                    info!(
-                        backend = self.backend_name(),
-                        codec = codec_label,
-                        surface_id = prep.surface_id,
-                        width = enc_w,
-                        height = enc_h,
-                        qp = prep.target_qp,
-                        bytes = payload_bytes,
-                        "Sent EGFX video keyframe"
-                    );
-                }
+                self.record_transmitted_frame(
+                    keyframe,
+                    &prep,
+                    codec_label,
+                    (enc_w, enc_h),
+                    payload_bytes,
+                );
                 let _ = prep
                     .sender
                     .send(ServerEvent::Egfx(EgfxServerMessage::SendMessages {
@@ -938,9 +992,52 @@ impl EgfxH264Submitter {
                 SubmitOutcome::Sent
             }
             Err(err) => {
+                self.abort_unsubmitted_frame(has_setup);
                 warn!(error = %err, "Failed encoding EGFX DVC messages");
                 SubmitOutcome::FallbackToBitmap
             }
+        }
+    }
+
+    /// Updates keyframe tracking state and logs explicit or periodic IDR transmissions.
+    fn record_transmitted_frame(
+        &mut self,
+        keyframe: KeyframeTrigger,
+        prep: &PreparedSubmission,
+        codec_label: &str,
+        size: (u16, u16),
+        payload_bytes: usize,
+    ) {
+        self.force_next_keyframe = false;
+        if keyframe.encode_idr() || self.last_keyframe_at.is_none() {
+            self.last_keyframe_at = Some(Instant::now());
+        }
+        match keyframe {
+            KeyframeTrigger::Explicit => {
+                info!(
+                    backend = self.backend_name(),
+                    codec = codec_label,
+                    surface_id = prep.surface_id,
+                    width = size.0,
+                    height = size.1,
+                    qp = prep.target_qp,
+                    bytes = payload_bytes,
+                    "Sent EGFX video keyframe"
+                );
+            }
+            KeyframeTrigger::Periodic => {
+                debug!(
+                    backend = self.backend_name(),
+                    codec = codec_label,
+                    surface_id = prep.surface_id,
+                    width = size.0,
+                    height = size.1,
+                    qp = prep.target_qp,
+                    bytes = payload_bytes,
+                    "Sent periodic EGFX video keyframe"
+                );
+            }
+            KeyframeTrigger::None => {}
         }
     }
 
@@ -1009,6 +1106,7 @@ impl EgfxH264Submitter {
                     self.encoded_size = (enc_w, enc_h);
                     self.encoded_mode = ActiveCodecMode::Hevc420;
                     self.last_frame_hash = None;
+                    self.last_keyframe_at = None;
                     self.y_plane.resize(w.saturating_mul(h), 0);
                     self.uv_plane.resize(w.saturating_mul(h / 2), 128);
                     self.aux_y_plane.clear();
@@ -1071,6 +1169,7 @@ impl EgfxH264Submitter {
                         ActiveCodecMode::Avc420
                     };
                     self.last_frame_hash = None;
+                    self.last_keyframe_at = None;
                     let main_h = if effective_avc444 { aux_h_usize } else { h };
                     self.y_plane.resize(w.saturating_mul(main_h), 0);
                     self.uv_plane.resize(w.saturating_mul(main_h / 2), 128);
@@ -1125,6 +1224,7 @@ impl EgfxH264Submitter {
         self.encoded_size = (enc_w, enc_h);
         self.encoded_mode = ActiveCodecMode::Avc420;
         self.last_frame_hash = None;
+        self.last_keyframe_at = None;
 
         let w = usize::from(enc_w);
         let h = usize::from(enc_h);
@@ -1145,7 +1245,7 @@ impl EgfxH264Submitter {
         frame: &RawVideoFrame<'_>,
         enc_w: u16,
         enc_h: u16,
-        force_keyframe: bool,
+        keyframe: KeyframeTrigger,
         codec_mode: ActiveCodecMode,
         target_qp: u8,
     ) -> Result<Option<EncodedEgfxPayload>> {
@@ -1181,7 +1281,7 @@ impl EgfxH264Submitter {
                 enc_w,
                 enc_h,
                 is_bgra,
-                force_keyframe,
+                keyframe,
                 ActiveCodecMode::Hevc420,
                 target_qp,
             ) {
@@ -1198,7 +1298,14 @@ impl EgfxH264Submitter {
                     } else {
                         ActiveCodecMode::Avc420
                     };
-                    return self.encode_frame_video(frame, enc_w, enc_h, true, fallback, target_qp);
+                    return self.encode_frame_video(
+                        frame,
+                        enc_w,
+                        enc_h,
+                        KeyframeTrigger::Explicit,
+                        fallback,
+                        target_qp,
+                    );
                 }
             }
         }
@@ -1210,7 +1317,7 @@ impl EgfxH264Submitter {
                 enc_w,
                 enc_h,
                 is_bgra,
-                force_keyframe,
+                keyframe,
                 self.encoded_mode,
                 target_qp,
             );
@@ -1224,12 +1331,17 @@ impl EgfxH264Submitter {
                     self.vaapi_disabled = true;
                     self.encoder = None;
                     self.init_openh264_encoder(enc_w, enc_h)?;
-                    return self.encode_openh264_from_raw(frame, enc_w, enc_h, true);
+                    return self.encode_openh264_from_raw(
+                        frame,
+                        enc_w,
+                        enc_h,
+                        KeyframeTrigger::Explicit,
+                    );
                 }
             }
         }
 
-        self.encode_openh264_from_raw(frame, enc_w, enc_h, force_keyframe)
+        self.encode_openh264_from_raw(frame, enc_w, enc_h, keyframe)
     }
 
     /// Converts `frame` to NV12 (single `HEVC420` / `AVC420` or interleaved `AVC444`)
@@ -1241,7 +1353,7 @@ impl EgfxH264Submitter {
         enc_w: u16,
         enc_h: u16,
         is_bgra: bool,
-        force_keyframe: bool,
+        keyframe: KeyframeTrigger,
         mode: ActiveCodecMode,
         target_qp: u8,
     ) -> Result<Option<EncodedEgfxPayload>> {
@@ -1296,21 +1408,19 @@ impl EgfxH264Submitter {
             fingerprint_slices(&[&self.y_plane, &self.uv_plane])
         };
 
-        if !force_keyframe && self.last_frame_hash == Some(frame_hash) {
+        if !keyframe.bypass_dedup() && self.last_frame_hash == Some(frame_hash) {
             return Ok(None);
         }
 
+        let encode_idr = keyframe.encode_idr();
         let payload = match (mode, self.encoder.as_mut()) {
             (ActiveCodecMode::Hevc420, Some(H264EncoderBackend::VaapiHevc(hevc_va))) => {
                 let (bitstream, is_keyframe) = hevc_va
-                    .encode_nv12_with_qp(
-                        &self.y_plane,
-                        &self.uv_plane,
-                        force_keyframe,
-                        Some(target_qp),
-                    )
+                    .encode_nv12_with_qp(&self.y_plane, &self.uv_plane, encode_idr, Some(target_qp))
                     .map_err(|err| anyhow::anyhow!(err))?;
                 if bitstream.is_empty() {
+                    warn!("VA-API HEVC returned empty bitstream; forcing next keyframe");
+                    self.request_keyframe();
                     return Ok(None);
                 }
                 EncodedEgfxPayload::Hevc420 {
@@ -1325,25 +1435,28 @@ impl EgfxH264Submitter {
                         &self.uv_plane,
                         &self.aux_y_plane,
                         &self.aux_uv_plane,
-                        force_keyframe,
+                        encode_idr,
                         Some(target_qp),
                     )
                     .map_err(|err| anyhow::anyhow!(err))?;
                 if luma.is_empty() || chroma.is_empty() {
+                    warn!(
+                        luma_bytes = luma.len(),
+                        chroma_bytes = chroma.len(),
+                        "VA-API AVC444 returned empty subframe; forcing next keyframe"
+                    );
+                    self.request_keyframe();
                     return Ok(None);
                 }
                 EncodedEgfxPayload::Avc444 { luma, chroma }
             }
             (ActiveCodecMode::Avc420, Some(H264EncoderBackend::Vaapi(main_va))) => {
                 let main_bytes = main_va
-                    .encode_nv12_with_qp(
-                        &self.y_plane,
-                        &self.uv_plane,
-                        force_keyframe,
-                        Some(target_qp),
-                    )
+                    .encode_nv12_with_qp(&self.y_plane, &self.uv_plane, encode_idr, Some(target_qp))
                     .map_err(|err| anyhow::anyhow!(err))?;
                 if main_bytes.is_empty() {
+                    warn!("VA-API AVC420 returned empty bitstream; forcing next keyframe");
+                    self.request_keyframe();
                     return Ok(None);
                 }
                 EncodedEgfxPayload::Avc420(main_bytes)
@@ -1361,7 +1474,7 @@ impl EgfxH264Submitter {
         frame: &RawVideoFrame<'_>,
         enc_w: u16,
         enc_h: u16,
-        force_keyframe: bool,
+        keyframe: KeyframeTrigger,
     ) -> Result<Option<EncodedEgfxPayload>> {
         let src_w = usize::from(frame.src_width);
         let src_h = usize::from(frame.src_height);
@@ -1388,7 +1501,7 @@ impl EgfxH264Submitter {
         .map_err(|err| anyhow::anyhow!(err))?;
         let frame_hash = fingerprint_slices(&[&self.y_plane, &self.u_plane, &self.v_plane]);
 
-        if !force_keyframe && self.last_frame_hash == Some(frame_hash) {
+        if !keyframe.bypass_dedup() && self.last_frame_hash == Some(frame_hash) {
             return Ok(None);
         }
 
@@ -1400,7 +1513,7 @@ impl EgfxH264Submitter {
         let Some(H264EncoderBackend::OpenH264(main_enc)) = self.encoder.as_mut() else {
             anyhow::bail!("missing OpenH264 encoder");
         };
-        if force_keyframe {
+        if keyframe.encode_idr() {
             main_enc.force_intra_frame();
         }
         let main_bytes = main_enc
@@ -1408,6 +1521,8 @@ impl EgfxH264Submitter {
             .context("encoding OpenH264 primary frame")?
             .to_vec();
         if main_bytes.is_empty() {
+            warn!("OpenH264 returned empty bitstream; forcing next keyframe");
+            self.request_keyframe();
             return Ok(None);
         }
 
@@ -1644,7 +1759,7 @@ mod tests {
                     stride,
                 };
                 let encoded = submitter
-                    .encode_frame_video(&raw, width, height, true, mode, 24)
+                    .encode_frame_video(&raw, width, height, KeyframeTrigger::Explicit, mode, 24)
                     .expect("encoder should encode 64x64 frame")
                     .expect("keyframe should emit bitstream");
                 let expect_avc444 = use_avc444 && submitter.backend_name() == "vaapi";
@@ -1670,7 +1785,7 @@ mod tests {
                 // Identical non-keyframe should be skipped cleanly on both VA-API and OpenH264.
                 assert!(
                     submitter
-                        .encode_frame_video(&raw, width, height, false, mode, 24)
+                        .encode_frame_video(&raw, width, height, KeyframeTrigger::None, mode, 24)
                         .unwrap()
                         .is_none()
                 );
@@ -1740,8 +1855,13 @@ mod tests {
                     bytes: &frame,
                     stride,
                 };
+                let trigger = if step == 0 {
+                    KeyframeTrigger::Explicit
+                } else {
+                    KeyframeTrigger::None
+                };
                 let payload = submitter
-                    .encode_frame_video(&raw, width, height, step == 0, ActiveCodecMode::Avc444, 24)
+                    .encode_frame_video(&raw, width, height, trigger, ActiveCodecMode::Avc444, 24)
                     .expect("non-16-aligned encode should succeed")
                     .expect("distinct frame should emit bitstream");
 
@@ -1900,7 +2020,14 @@ mod tests {
             VideoCodecPreference::Auto,
         );
         let payload = submitter
-            .encode_frame_video(&raw, width, height, true, ActiveCodecMode::Hevc420, 24)
+            .encode_frame_video(
+                &raw,
+                width,
+                height,
+                KeyframeTrigger::Explicit,
+                ActiveCodecMode::Hevc420,
+                24,
+            )
             .expect("HEVC or fallback encode should succeed")
             .expect("keyframe should emit bitstream");
         if matches!(submitter.encoder, Some(H264EncoderBackend::VaapiHevc(_))) {
@@ -1917,10 +2044,116 @@ mod tests {
             // Duplicate frame skips cleanly.
             assert!(
                 submitter
-                    .encode_frame_video(&raw, width, height, false, ActiveCodecMode::Hevc420, 24)
+                    .encode_frame_video(
+                        &raw,
+                        width,
+                        height,
+                        KeyframeTrigger::None,
+                        ActiveCodecMode::Hevc420,
+                        24,
+                    )
                     .unwrap()
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn periodic_keyframe_skips_idle_frames_and_explicit_request_bypasses_dedup() {
+        let width = 64u16;
+        let height = 64u16;
+        let stride = usize::from(width) * 4;
+        let mut frame = vec![0x20u8; stride * usize::from(height)];
+        let mut submitter = EgfxH264Submitter::new_with_options(
+            SharedEgfxState::new(),
+            75,
+            false,
+            false,
+            false,
+            VideoCodecPreference::Avc420,
+        );
+
+        let raw = RawVideoFrame {
+            src_width: width,
+            src_height: height,
+            dst_width: width,
+            dst_height: height,
+            pixel_format: PixelFormat::BgrX32,
+            bytes: &frame,
+            stride,
+        };
+        assert_eq!(submitter.keyframe_trigger(true), KeyframeTrigger::Explicit);
+        assert!(
+            submitter
+                .encode_frame_video(
+                    &raw,
+                    width,
+                    height,
+                    KeyframeTrigger::Explicit,
+                    ActiveCodecMode::Avc420,
+                    24,
+                )
+                .unwrap()
+                .is_some()
+        );
+        submitter.last_keyframe_at = Instant::now().checked_sub(PERIODIC_KEYFRAME_INTERVAL);
+        assert_eq!(submitter.keyframe_trigger(false), KeyframeTrigger::Periodic);
+
+        // Periodic refresh must NOT transmit redundant frames while the desktop is idle.
+        assert!(
+            submitter
+                .encode_frame_video(
+                    &raw,
+                    width,
+                    height,
+                    KeyframeTrigger::Periodic,
+                    ActiveCodecMode::Avc420,
+                    24,
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        // Explicit keyframe request (e.g. SuppressOutput resume) must bypass duplicate skipping.
+        submitter.request_keyframe();
+        assert_eq!(submitter.keyframe_trigger(false), KeyframeTrigger::Explicit);
+        assert!(
+            submitter
+                .encode_frame_video(
+                    &raw,
+                    width,
+                    height,
+                    KeyframeTrigger::Explicit,
+                    ActiveCodecMode::Avc420,
+                    24,
+                )
+                .unwrap()
+                .is_some()
+        );
+
+        // Periodic refresh emits an IDR keyframe as soon as pixels actually change.
+        frame[0] = 0xE0;
+        let changed = RawVideoFrame {
+            src_width: width,
+            src_height: height,
+            dst_width: width,
+            dst_height: height,
+            pixel_format: PixelFormat::BgrX32,
+            bytes: &frame,
+            stride,
+        };
+        assert!(
+            submitter
+                .encode_frame_video(
+                    &changed,
+                    width,
+                    height,
+                    KeyframeTrigger::Periodic,
+                    ActiveCodecMode::Avc420,
+                    24,
+                )
+                .unwrap()
+                .is_some()
+        );
     }
 }

@@ -167,9 +167,31 @@ struct SharedCaptureState {
     cached_frame: Option<CachedFrame>,
     /// Set when a frame was deferred due to EGFX negotiation or backpressure.
     pending_egfx_frame: bool,
+    /// Tracks whether output was previously suppressed so resume forces a fresh IDR keyframe.
+    was_suppressed: bool,
 }
 
 impl SharedCaptureState {
+    /// Tracks client output-suppression transitions and forces an EGFX keyframe on resume,
+    /// returning `true` while output remains suppressed.
+    fn sync_suppression(&mut self, is_suppressed: bool) -> bool {
+        if is_suppressed {
+            if !self.was_suppressed {
+                self.was_suppressed = true;
+                info!("Client suppressed display output");
+            }
+            return true;
+        }
+        if self.was_suppressed {
+            self.was_suppressed = false;
+            info!("Client resumed display output; forcing EGFX keyframe");
+            if let Some(egfx) = self.egfx.as_mut() {
+                egfx.request_keyframe();
+            }
+        }
+        false
+    }
+
     /// Stores `raw` into the deferred frame cache, reusing an existing buffer when possible.
     fn cache_deferred(&mut self, raw: &RawVideoFrame<'_>) {
         if let Some(existing) = self.cached_frame.as_mut() {
@@ -518,7 +540,13 @@ fn handle_process_buffer(stream: &pw::stream::Stream, state: &mut VideoListenerS
             }
         }
 
-        if state.suppressed.load(Ordering::Relaxed) || state.width == 0 || state.height == 0 {
+        if state
+            .shared
+            .borrow_mut()
+            .sync_suppression(state.suppressed.load(Ordering::Relaxed))
+            || state.width == 0
+            || state.height == 0
+        {
             return;
         }
 
@@ -613,10 +641,13 @@ fn handle_egfx_wake(
     let mut buf = [0u8; 64];
     while reader.recv(&mut buf).is_ok() {}
     let flags = wake_flags.swap(0, Ordering::AcqRel);
-    if flags == 0 || suppressed.load(Ordering::Relaxed) {
+    if flags == 0 {
         return;
     }
     let mut state = shared.borrow_mut();
+    if state.sync_suppression(suppressed.load(Ordering::Relaxed)) {
+        return;
+    }
     let should_flush =
         (flags & WAKE_READY) != 0 || ((flags & WAKE_ACK) != 0 && state.pending_egfx_frame);
     if !should_flush {
@@ -710,6 +741,7 @@ fn run_video_capture_loop(
         egfx,
         cached_frame: None,
         pending_egfx_frame: false,
+        was_suppressed: false,
     }));
 
     let state = VideoListenerState {
@@ -729,8 +761,16 @@ fn run_video_capture_loop(
 
     let _listener = stream
         .add_local_listener_with_user_data(state)
-        .state_changed(|_, _, old, new| {
-            debug!(?old, ?new, "PipeWire video stream state changed");
+        .state_changed(|_, _, old, new| match &new {
+            pw::stream::StreamState::Error(msg) => {
+                warn!(?old, error = %msg, "PipeWire video stream entered error state");
+            }
+            _ if matches!(old, pw::stream::StreamState::Streaming) => {
+                info!(?old, ?new, "PipeWire video stream left streaming state");
+            }
+            _ => {
+                debug!(?old, ?new, "PipeWire video stream state changed");
+            }
         })
         .param_changed(handle_param_changed)
         .process(handle_process_buffer)
@@ -939,5 +979,36 @@ mod tests {
         assert_eq!(&dst[4..8], &[10, 20, 30, 255]);
         // Column 3 (right bar) is opaque black.
         assert_eq!(&dst[12..16], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn suppression_resume_requests_egfx_keyframe() {
+        let mut state = SharedCaptureState {
+            egfx: Some(EgfxH264Submitter::new(
+                crate::egfx::SharedEgfxState::new(),
+                80,
+                false,
+            )),
+            cached_frame: None,
+            pending_egfx_frame: false,
+            was_suppressed: false,
+        };
+        assert!(!state.sync_suppression(false));
+        assert!(
+            !state
+                .egfx
+                .as_ref()
+                .is_some_and(EgfxH264Submitter::has_pending_keyframe)
+        );
+        assert!(state.sync_suppression(true));
+        assert!(state.was_suppressed);
+        assert!(!state.sync_suppression(false));
+        assert!(!state.was_suppressed);
+        assert!(
+            state
+                .egfx
+                .as_ref()
+                .is_some_and(EgfxH264Submitter::has_pending_keyframe)
+        );
     }
 }
