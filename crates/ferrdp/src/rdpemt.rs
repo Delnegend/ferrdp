@@ -523,6 +523,7 @@ pub mod tests {
     use ironrdp_server::tokio_rustls::rustls::client::danger::{
         HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
     };
+    use ironrdp_server::tokio_rustls::rustls::crypto::aws_lc_rs;
     use ironrdp_server::tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use ironrdp_server::tokio_rustls::rustls::{
         ClientConfig, DigitallySignedStruct, SignatureScheme,
@@ -582,7 +583,10 @@ pub mod tests {
 
     /// Builds a `TlsConnector` accepting self-signed loopback test certificates.
     pub fn make_test_tls_connector() -> TlsConnector {
-        let cfg = ClientConfig::builder()
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptSelfSignedCert))
             .with_no_client_auth();
