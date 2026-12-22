@@ -236,7 +236,7 @@ fn xdg_data_root() -> PathBuf {
 }
 
 /// Resolves default TLS certificate/key paths, preferring `ferrdp/` while reusing
-/// existing KDE `krdpserver/krdp.{crt,key}` files when present.
+/// existing non-expired KDE `krdpserver/krdp.{crt,key}` files when present.
 pub fn default_certificate_paths() -> (PathBuf, PathBuf) {
     let root = xdg_data_root();
     let ferrdp_cert = root.join("ferrdp/ferrdp.crt");
@@ -246,7 +246,7 @@ pub fn default_certificate_paths() -> (PathBuf, PathBuf) {
     }
     let kde_cert = root.join("krdpserver/krdp.crt");
     let kde_key = root.join("krdpserver/krdp.key");
-    if kde_cert.exists() && kde_key.exists() {
+    if kde_cert.exists() && kde_key.exists() && !crate::tls::is_pem_cert_expired(&kde_cert) {
         return (kde_cert, kde_key);
     }
     (ferrdp_cert, ferrdp_key)
