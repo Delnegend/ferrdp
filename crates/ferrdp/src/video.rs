@@ -184,9 +184,9 @@ impl SharedCaptureState {
         }
         if self.was_suppressed {
             self.was_suppressed = false;
-            info!("Client resumed display output; forcing EGFX keyframe");
+            info!("Client resumed display output; resetting EGFX surface and forcing keyframe");
             if let Some(egfx) = self.egfx.as_mut() {
-                egfx.request_keyframe();
+                egfx.reset_surface();
             }
         }
         false
@@ -982,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn suppression_resume_requests_egfx_keyframe() {
+    fn suppression_resume_resets_egfx_surface_and_requests_keyframe() {
         let mut state = SharedCaptureState {
             egfx: Some(EgfxH264Submitter::new(
                 crate::egfx::SharedEgfxState::new(),
@@ -1009,6 +1009,12 @@ mod tests {
                 .egfx
                 .as_ref()
                 .is_some_and(EgfxH264Submitter::has_pending_keyframe)
+        );
+        assert!(
+            state
+                .egfx
+                .as_ref()
+                .is_some_and(EgfxH264Submitter::has_pending_surface_reset)
         );
     }
 }

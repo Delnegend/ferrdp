@@ -183,6 +183,13 @@ impl SharedEgfxState {
         }
     }
 
+    /// Returns `true` when `ResetGraphics` must be emitted before the next frame.
+    fn needs_graphics_reset(&self) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|slot| !slot.graphics_initialized)
+    }
+
     /// Stores the `ironrdp-server` event sender for outgoing EGFX DVC messages.
     fn set_sender(&self, sender: mpsc::UnboundedSender<ServerEvent>) {
         if let Ok(mut slot) = self.inner.lock() {
@@ -691,16 +698,33 @@ impl EgfxH264Submitter {
     }
 
     /// Forces the next submitted frame to emit a full IDR keyframe, bypassing duplicate-frame
-    /// skipping (for example when the client resumes from `SuppressOutput`).
+    /// skipping.
     pub const fn request_keyframe(&mut self) {
         self.force_next_keyframe = true;
         self.last_frame_hash = None;
+    }
+
+    /// Resets EGFX surface state and forces a fresh IDR keyframe so the next frame sends
+    /// `DeleteSurface` + `ResetGraphics` + `CreateSurface` + `MapSurfaceToOutput` + IDR.
+    ///
+    /// Recreating the surface tears down and re-initializes the client's H.264/AVC444
+    /// decoder context (recovering a stuck client decoder on window minimize/restore
+    /// without disconnecting).
+    pub fn reset_surface(&mut self) {
+        self.shared.reset_surface_state();
+        self.request_keyframe();
     }
 
     /// Returns whether an explicit keyframe has been requested for the next frame.
     #[cfg(test)]
     pub const fn has_pending_keyframe(&self) -> bool {
         self.force_next_keyframe
+    }
+
+    /// Returns whether the next submitted frame will re-emit `ResetGraphics` and a fresh surface.
+    #[cfg(test)]
+    pub fn has_pending_surface_reset(&self) -> bool {
+        self.shared.needs_graphics_reset()
     }
 
     /// Determines whether the upcoming frame should emit an explicit, periodic, or no IDR keyframe.
@@ -817,7 +841,7 @@ impl EgfxH264Submitter {
                 }
             }
 
-            if gfx.should_backpressure() {
+            if !self.shared.needs_graphics_reset() && gfx.should_backpressure() {
                 return Err(SubmitOutcome::Deferred);
             }
 
@@ -2155,5 +2179,80 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn reset_surface_recreates_egfx_surface_and_bypasses_stale_backpressure() {
+        use ironrdp_core::Encode as _;
+        use ironrdp_dvc::DvcProcessor as _;
+        use ironrdp_egfx::pdu::{CapabilitiesAdvertisePdu, CapabilitySet, GfxPdu};
+        use ironrdp_server::GfxServerFactory as _;
+
+        let shared = SharedEgfxState::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut factory = FerrdpGfxFactory::new(shared.clone());
+        factory.set_sender(tx);
+        let (_bridge, handle) = factory
+            .build_server_with_handle()
+            .expect("gfx server handle");
+
+        // Negotiate V10_6 capabilities so AVC420/AVC444 is ready on channel_id = 7.
+        {
+            let mut gfx = handle.lock().unwrap();
+            let _ = gfx.start(7).unwrap();
+            let adv = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[
+                CapabilitySet::V10_6 {
+                    flags: CapabilitiesV104Flags::empty(),
+                },
+            ]));
+            let mut buf = vec![0u8; adv.size()];
+            let mut cur = ironrdp_core::WriteCursor::new(&mut buf);
+            adv.encode(&mut cur).unwrap();
+            let _ = gfx.process(7, &buf).unwrap();
+        }
+
+        let mut submitter = EgfxH264Submitter::new_with_options(
+            shared,
+            75,
+            false,
+            false,
+            false,
+            VideoCodecPreference::Avc420,
+        );
+
+        let prep1 = submitter
+            .prepare_submission(640, 480)
+            .expect("initial submission should allocate surface 0");
+        assert_eq!(prep1.surface_id, 0);
+        assert!(prep1.needs_keyframe);
+        assert!(!prep1.setup_dvc_messages.is_empty());
+
+        // Simulate client stopping ACKs while minimized (fill in-flight window to trigger backpressure).
+        {
+            let mut gfx = handle.lock().unwrap();
+            gfx.set_max_frames_in_flight(1);
+            let reg = Avc420Region::full_frame(640, 480, 24);
+            let _ = gfx.send_avc420_frame(0, &[0, 0, 0, 1, 0x65], &[reg], 1);
+            let backpressured = gfx.should_backpressure();
+            drop(gfx);
+            assert!(backpressured);
+        }
+        assert!(matches!(
+            submitter.prepare_submission(640, 480),
+            Err(SubmitOutcome::Deferred)
+        ));
+
+        // Resetting the surface (e.g. on SuppressOutput resume) must bypass stale backpressure,
+        // emit DeleteSurface + ResetGraphics + CreateSurface(1) + MapSurfaceToOutput(1), and
+        // force a fresh IDR keyframe.
+        submitter.reset_surface();
+        assert!(submitter.has_pending_surface_reset());
+        let prep2 = submitter
+            .prepare_submission(640, 480)
+            .expect("surface reset must proceed despite stale backpressure");
+        assert_eq!(prep2.surface_id, 1);
+        assert!(prep2.needs_keyframe);
+        assert!(prep2.setup_dvc_messages.len() >= 4);
+        assert!(!submitter.has_pending_surface_reset());
     }
 }
