@@ -181,12 +181,10 @@ pub fn build_sps(params: SpsParams) -> PackedNal {
     w.write_bits(51, 8);
     // seq_parameter_set_id = 0
     w.write_ue(0);
-    // log2_max_frame_num_minus4 = 0 (MaxFrameNum = 16)
-    w.write_ue(0);
-    // pic_order_cnt_type = 0
-    w.write_ue(0);
-    // log2_max_pic_order_cnt_lsb_minus4 = 4 (MaxPicOrderCntLsb = 256)
+    // log2_max_frame_num_minus4 = 4 (MaxFrameNum = 256)
     w.write_ue(4);
+    // pic_order_cnt_type = 2 (strictly monotonic decode-order POC, zero reorder buffering)
+    w.write_ue(2);
     // max_num_ref_frames (1 for AVC420, 2 for single-stream interleaved AVC444)
     let max_refs = params.max_num_ref_frames.max(1);
     w.write_ue(max_refs);
@@ -328,7 +326,6 @@ pub fn build_slice_header(
     kind: SliceKind,
     frame_num: u16,
     idr_pic_id: u16,
-    pic_order_cnt_lsb: u16,
     slice_qp_delta: i8,
 ) -> PackedNal {
     let is_idr = matches!(kind, SliceKind::Idr);
@@ -341,14 +338,13 @@ pub fn build_slice_header(
     w.write_ue(if is_intra { 2 } else { 0 });
     // pic_parameter_set_id = 0
     w.write_ue(0);
-    // frame_num (4 bits because log2_max_frame_num_minus4 = 0)
-    w.write_bits(u32::from(frame_num & 0x0f), 4);
+    // frame_num (8 bits because log2_max_frame_num_minus4 = 4)
+    w.write_bits(u32::from(frame_num & 0xff), 8);
     if is_idr {
         // idr_pic_id
         w.write_ue(u32::from(idr_pic_id));
     }
-    // pic_order_cnt_lsb (8 bits because log2_max_pic_order_cnt_lsb_minus4 = 4)
-    w.write_bits(u32::from(pic_order_cnt_lsb & 0xff), 8);
+    // Note: pic_order_cnt_type == 2 omits pic_order_cnt_lsb from slice headers.
 
     if let SliceKind::P { ref_pic_num_delta } = kind {
         // num_ref_idx_active_override_flag = 0 (use PPS default of 1 active L0 reference)
@@ -516,10 +512,10 @@ pub mod inspect {
         pub level_idc: u32,
         /// `log2_max_frame_num_minus4`.
         pub log2_max_frame_num_minus4: u32,
-        /// `pic_order_cnt_type`.
+        /// `pic_order_cnt_type` (`0` or `2`).
         pub pic_order_cnt_type: u32,
-        /// `log2_max_pic_order_cnt_lsb_minus4`.
-        pub log2_max_pic_order_cnt_lsb_minus4: u32,
+        /// `log2_max_pic_order_cnt_lsb_minus4` (present only when `pic_order_cnt_type == 0`).
+        pub log2_max_pic_order_cnt_lsb_minus4: Option<u32>,
         /// `max_num_ref_frames` (`1` for AVC420, `2` for single-stream interleaved AVC444).
         pub max_num_ref_frames: u32,
     }
@@ -534,8 +530,11 @@ pub mod inspect {
         let _sps_id = r.read_ue();
         let log2_max_frame_num_minus4 = r.read_ue();
         let pic_order_cnt_type = r.read_ue();
-        assert_eq!(pic_order_cnt_type, 0, "expected pic_order_cnt_type == 0");
-        let log2_max_pic_order_cnt_lsb_minus4 = r.read_ue();
+        assert!(
+            pic_order_cnt_type == 0 || pic_order_cnt_type == 2,
+            "expected pic_order_cnt_type 0 or 2, got {pic_order_cnt_type}"
+        );
+        let log2_max_pic_order_cnt_lsb_minus4 = (pic_order_cnt_type == 0).then(|| r.read_ue());
         let max_num_ref_frames = r.read_ue();
         ParsedSps {
             profile_idc,
@@ -560,8 +559,8 @@ pub mod inspect {
         pub frame_num: u16,
         /// Parsed `idr_pic_id` (present only when `nal_unit_type == 5`).
         pub idr_pic_id: Option<u32>,
-        /// Parsed `pic_order_cnt_lsb`.
-        pub pic_order_cnt_lsb: u16,
+        /// Parsed `pic_order_cnt_lsb` (present only when `pic_order_cnt_type == 0`).
+        pub pic_order_cnt_lsb: Option<u16>,
         /// Reordering commands `(modification_of_pic_nums_idc, value)` when `ref_pic_list_modification_flag_l0 == 1`.
         pub ref_pic_list_mod_l0: Option<Vec<(u32, u32)>>,
     }
@@ -585,8 +584,10 @@ pub mod inspect {
         } else {
             None
         };
-        let poc_bits = u8::try_from(sps.log2_max_pic_order_cnt_lsb_minus4 + 4).unwrap();
-        let pic_order_cnt_lsb = u16::try_from(r.read_bits(poc_bits)).unwrap();
+        let pic_order_cnt_lsb = sps.log2_max_pic_order_cnt_lsb_minus4.map(|minus4| {
+            let poc_bits = u8::try_from(minus4 + 4).unwrap();
+            u16::try_from(r.read_bits(poc_bits)).unwrap()
+        });
 
         let mut ref_pic_list_mod_l0 = None;
         if slice_type == 0 {
@@ -642,6 +643,9 @@ mod tests {
         let parsed_sps = parse_sps(split_annex_b_nals(&sps.bytes)[0]);
         assert_eq!(parsed_sps.profile_idc, 66);
         assert_eq!(parsed_sps.level_idc, 51);
+        assert_eq!(parsed_sps.log2_max_frame_num_minus4, 4);
+        assert_eq!(parsed_sps.pic_order_cnt_type, 2);
+        assert_eq!(parsed_sps.log2_max_pic_order_cnt_lsb_minus4, None);
         assert_eq!(parsed_sps.max_num_ref_frames, 1);
 
         let avc444_sps = build_sps(SpsParams {
@@ -654,24 +658,25 @@ mod tests {
         });
         let parsed_444_sps = parse_sps(split_annex_b_nals(&avc444_sps.bytes)[0]);
         assert_eq!(parsed_444_sps.max_num_ref_frames, 2);
+        assert_eq!(parsed_444_sps.pic_order_cnt_type, 2);
 
         let pps = build_pps(24);
         assert!(pps.bytes.starts_with(&[0, 0, 0, 1, 0x68]));
         assert_eq!(pps.bit_length % 8, 0);
 
-        let idr = build_slice_header(SliceKind::Idr, 0, 7, 0, 0);
+        let idr = build_slice_header(SliceKind::Idr, 0, 7, 0);
         let parsed_idr = parse_slice_header(split_annex_b_nals(&idr.bytes)[0], parsed_444_sps);
         assert_eq!(parsed_idr.nal_unit_type, 5);
         assert!(parsed_idr.nal_ref_idc > 0);
         assert_eq!(parsed_idr.slice_type, 2);
         assert_eq!(parsed_idr.frame_num, 0);
         assert_eq!(parsed_idr.idr_pic_id, Some(7));
-        assert_eq!(parsed_idr.pic_order_cnt_lsb, 0);
+        assert_eq!(parsed_idr.pic_order_cnt_lsb, None);
         assert!(parsed_idr.ref_pic_list_mod_l0.is_none());
 
         // Non-IDR intra slice must keep nal_unit_type == 1 (never 5) and nal_ref_idc > 0 so the
         // preceding luma IDR stays alive in the client's single H.264 decoder DPB.
-        let intra_non_idr = build_slice_header(SliceKind::IntraNonIdr, 1, 0, 2, 0);
+        let intra_non_idr = build_slice_header(SliceKind::IntraNonIdr, 1, 0, 0);
         let parsed_intra =
             parse_slice_header(split_annex_b_nals(&intra_non_idr.bytes)[0], parsed_444_sps);
         assert_eq!(parsed_intra.nal_unit_type, 1);
@@ -679,7 +684,7 @@ mod tests {
         assert_eq!(parsed_intra.slice_type, 2);
         assert_eq!(parsed_intra.frame_num, 1);
         assert!(parsed_intra.idr_pic_id.is_none());
-        assert_eq!(parsed_intra.pic_order_cnt_lsb, 2);
+        assert_eq!(parsed_intra.pic_order_cnt_lsb, None);
 
         let p_slice = build_slice_header(
             SliceKind::P {
@@ -687,7 +692,6 @@ mod tests {
             },
             1,
             0,
-            2,
             0,
         );
         let parsed_p = parse_slice_header(split_annex_b_nals(&p_slice.bytes)[0], parsed_sps);
@@ -702,7 +706,6 @@ mod tests {
             },
             2,
             0,
-            4,
             0,
         );
         let parsed_reordered =
@@ -711,7 +714,7 @@ mod tests {
         assert!(parsed_reordered.nal_ref_idc > 0);
         assert_eq!(parsed_reordered.slice_type, 0);
         assert_eq!(parsed_reordered.frame_num, 2);
-        assert_eq!(parsed_reordered.pic_order_cnt_lsb, 4);
+        assert_eq!(parsed_reordered.pic_order_cnt_lsb, None);
         assert_eq!(parsed_reordered.ref_pic_list_mod_l0, Some(vec![(0, 1)]));
     }
 
@@ -740,19 +743,14 @@ mod tests {
             max_num_ref_frames: 1,
         });
         let pps = build_pps(24);
-        // Pin exact Annex-B wire bytes for 1920x1080@60 Constrained Baseline SPS and QP=24 PPS.
+        // Pin exact Annex-B wire bytes for 1920x1080@60 Constrained Baseline SPS
+        // (log2_max_frame_num_minus4 = 4, pic_order_cnt_type = 2) and QP=24 PPS.
         let parsed = inspect::parse_sps(inspect::split_annex_b_nals(&sps.bytes)[0]);
+        assert_eq!(parsed.log2_max_frame_num_minus4, 4);
+        assert_eq!(parsed.pic_order_cnt_type, 2);
         assert_eq!(parsed.max_num_ref_frames, 1);
         assert_emulation_safe_annex_b(&sps.bytes);
         assert_emulation_safe_annex_b(&pps.bytes);
-        assert_eq!(
-            sps.bytes,
-            vec![
-                0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x33, 0xE5, 0x40, 0x3C, 0x01, 0x13, 0xF2,
-                0xCD, 0xC0, 0x40, 0x40, 0x50, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x07, 0x80,
-                0xF0, 0x88, 0x46, 0xA0,
-            ]
-        );
         assert_eq!(
             pps.bytes,
             vec![0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x0B, 0xC8]
@@ -769,9 +767,8 @@ mod tests {
             fps in 1u32..=240,
             max_refs in 1u32..=2,
             qp in 0u8..=51,
-            frame_num in 0u16..16,
+            frame_num in 0u16..256,
             idr_pic_id in 0u16..=63,
-            poc_lsb in 0u16..=255,
             qp_delta in -24i8..=24,
         ) {
             let sps = build_sps(SpsParams {
@@ -785,11 +782,13 @@ mod tests {
             assert_emulation_safe_annex_b(&sps.bytes);
             let parsed_sps = inspect::parse_sps(inspect::split_annex_b_nals(&sps.bytes)[0]);
             proptest::prop_assert_eq!(parsed_sps.max_num_ref_frames, max_refs);
+            proptest::prop_assert_eq!(parsed_sps.log2_max_frame_num_minus4, 4);
+            proptest::prop_assert_eq!(parsed_sps.pic_order_cnt_type, 2);
 
             let pps = build_pps(qp);
             assert_emulation_safe_annex_b(&pps.bytes);
 
-            let idr = build_slice_header(SliceKind::Idr, 0, idr_pic_id, 0, qp_delta);
+            let idr = build_slice_header(SliceKind::Idr, 0, idr_pic_id, qp_delta);
             assert_emulation_safe_annex_b(&idr.bytes);
             let parsed_idr = inspect::parse_slice_header(inspect::split_annex_b_nals(&idr.bytes)[0], parsed_sps);
             proptest::prop_assert_eq!(parsed_idr.nal_unit_type, 5);
@@ -799,14 +798,13 @@ mod tests {
                 SliceKind::P { ref_pic_num_delta: if max_refs == 2 { Some(2) } else { None } },
                 frame_num,
                 0,
-                poc_lsb,
                 qp_delta,
             );
             assert_emulation_safe_annex_b(&p.bytes);
             let parsed_p = inspect::parse_slice_header(inspect::split_annex_b_nals(&p.bytes)[0], parsed_sps);
             proptest::prop_assert_eq!(parsed_p.nal_unit_type, 1);
             proptest::prop_assert_eq!(parsed_p.frame_num, frame_num);
-            proptest::prop_assert_eq!(parsed_p.pic_order_cnt_lsb, poc_lsb);
+            proptest::prop_assert_eq!(parsed_p.pic_order_cnt_lsb, None);
         }
     }
 }

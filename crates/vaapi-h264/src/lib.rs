@@ -97,7 +97,7 @@ pub(crate) const SURFACE_COUNT: usize = 4;
 struct RefSlot {
     /// VA surface holding the reconstructed reference frame.
     surface: VASurfaceID,
-    /// H.264 `frame_num` modulo 16.
+    /// H.264 `frame_num` modulo 256 (`log2_max_frame_num_minus4 = 4`).
     frame_num: u16,
     /// Monotonic full H.264 `PicOrderCnt`.
     poc: i32,
@@ -423,7 +423,7 @@ pub struct VaapiH264Encoder {
     ref_history: [Option<RefSlot>; 2],
     /// Next reconstructed surface slot index (`0..3`, mapped to `surfaces[1..4]`).
     next_recon_idx: usize,
-    /// `frame_num` of the most recently encoded reference picture (`0..16`).
+    /// `frame_num` of the most recently encoded reference picture (`0..256`).
     last_frame_num: u16,
     /// Monotonic full `PicOrderCnt` of the most recently encoded reference picture (`0, 2, 4, ...`).
     last_poc: i32,
@@ -441,9 +441,9 @@ struct FrameSubmitParams {
     dpb_refs: [Option<RefSlot>; 2],
     /// Selected L0 prediction reference slot for `RefPicList0[0]` (when `kind` is `P`).
     active_ref: Option<RefSlot>,
-    /// H.264 `frame_num` modulo 16.
+    /// H.264 `frame_num` modulo 256.
     frame_num: u16,
-    /// Monotonic full H.264 `PicOrderCnt` (`0, 2, 4, ...`), masked `& 0xff` for `pic_order_cnt_lsb`.
+    /// Monotonic full H.264 `PicOrderCnt` (`0, 2, 4, ...`).
     poc: i32,
     /// H.264 `idr_pic_id` (used only when `kind` is `SliceKind::Idr`).
     idr_pic_id: u16,
@@ -664,7 +664,7 @@ impl VaapiH264Encoder {
             (0u16, 0i32, id)
         } else {
             let next_poc = self.last_poc.checked_add(2).unwrap_or(0);
-            (self.last_frame_num.wrapping_add(1) & 0x0f, next_poc, 0u16)
+            (self.last_frame_num.wrapping_add(1) & 0xff, next_poc, 0u16)
         };
 
         let clamped_qp = target_qp.map_or(self.session.qp, |q| q.clamp(18, 42));
@@ -724,12 +724,10 @@ impl VaapiH264Encoder {
             );
 
             if (self.session.packed_headers & VA_ENC_PACKED_HEADER_SLICE) != 0 {
-                let poc_lsb = u16::try_from(params.poc & 0xff).unwrap_or(0);
                 let slice_hdr = build_slice_header(
                     params.kind,
                     params.frame_num,
                     params.idr_pic_id,
-                    poc_lsb,
                     params.slice_qp_delta,
                 );
                 self.session.push_packed_header(
@@ -1243,9 +1241,9 @@ impl VaapiH264Encoder {
             seq.seq_fields.bits.set_chroma_format_idc(1);
             seq.seq_fields.bits.set_frame_mbs_only_flag(1);
             seq.seq_fields.bits.set_direct_8x8_inference_flag(1);
-            seq.seq_fields.bits.set_log2_max_frame_num_minus4(0);
-            seq.seq_fields.bits.set_pic_order_cnt_type(0);
-            seq.seq_fields.bits.set_log2_max_pic_order_cnt_lsb_minus4(4);
+            seq.seq_fields.bits.set_log2_max_frame_num_minus4(4);
+            seq.seq_fields.bits.set_pic_order_cnt_type(2);
+            seq.seq_fields.bits.set_log2_max_pic_order_cnt_lsb_minus4(0);
         }
 
         let (crop_right, crop_bottom) = self.session.crop_offsets();
@@ -1336,7 +1334,7 @@ impl VaapiH264Encoder {
         slice_param.slice_type = if is_intra { 2 } else { 0 };
         slice_param.pic_parameter_set_id = 0;
         slice_param.idr_pic_id = params.idr_pic_id;
-        slice_param.pic_order_cnt_lsb = u16::try_from(params.poc & 0xff).unwrap_or(0);
+        slice_param.pic_order_cnt_lsb = 0;
 
         for slot in &mut slice_param.RefPicList0 {
             *slot = invalid_va_pic_h264();
@@ -1968,14 +1966,13 @@ mod tests {
         let mut interleaved = Vec::new();
         let qps = [24u8, 26, 29, 32, 27, 24];
 
-        // Encode 40 pairs (80 subframes) crossing frame_num (mod 16) wraparound multiple times,
-        // plus a mid-stream forced keyframe pair at index 20 to verify clean DPB recovery.
+        // Encode 160 pairs (320 subframes) crossing frame_num (mod 256) wraparound,
+        // plus a mid-stream forced keyframe pair at index 140 to verify clean DPB recovery.
         let mut parsed_sps = None;
         let mut seq_in_gop = 0u16;
-        let mut poc_in_gop = 0u16;
 
-        for frame_idx in 0usize..40 {
-            let force_kf = frame_idx == 0 || frame_idx == 20;
+        for frame_idx in 0usize..160 {
+            let force_kf = frame_idx == 0 || frame_idx == 140;
             let qp = qps.get(frame_idx % qps.len()).copied().unwrap_or(24);
             let row = (frame_idx % 40).saturating_mul(24);
             luma_y.fill(24);
@@ -2038,7 +2035,7 @@ mod tests {
                 assert_eq!(luma_hdr.nal_unit_type, 5, "luma keyframe must be IDR");
                 assert_eq!(luma_hdr.slice_type, 2, "luma keyframe must be I-slice");
                 assert_eq!(luma_hdr.frame_num, 0);
-                assert_eq!(luma_hdr.pic_order_cnt_lsb, 0);
+                assert_eq!(luma_hdr.pic_order_cnt_lsb, None);
 
                 // Critical MS-RDPEGFX invariant: chroma keyframe MUST NOT be an IDR (nal_unit_type 5),
                 // otherwise it flushes luma from the client's single H.264 decoder DPB.
@@ -2052,28 +2049,26 @@ mod tests {
                 );
                 assert_eq!(chroma_hdr.slice_type, 2, "chroma keyframe must be I-slice");
                 assert_eq!(chroma_hdr.frame_num, 1);
-                assert_eq!(chroma_hdr.pic_order_cnt_lsb, 2);
+                assert_eq!(chroma_hdr.pic_order_cnt_lsb, None);
                 seq_in_gop = 2;
-                poc_in_gop = 4;
             } else {
                 assert_eq!(luma_hdr.nal_unit_type, 1);
                 assert!(luma_hdr.nal_ref_idc > 0);
                 assert_eq!(luma_hdr.slice_type, 0, "luma delta must be P-slice");
-                assert_eq!(luma_hdr.frame_num, seq_in_gop & 0x0f);
-                assert_eq!(luma_hdr.pic_order_cnt_lsb, poc_in_gop & 0xff);
+                assert_eq!(luma_hdr.frame_num, seq_in_gop & 0xff);
+                assert_eq!(luma_hdr.pic_order_cnt_lsb, None);
                 assert_eq!(
                     luma_hdr.ref_pic_list_mod_l0,
                     Some(vec![(0, 1)]),
                     "luma P-slice on pair {frame_idx} must reference currPicNum - 2 (previous luma)"
                 );
 
-                let chroma_fn = seq_in_gop.wrapping_add(1) & 0x0f;
-                let chroma_poc = poc_in_gop.wrapping_add(2) & 0xff;
+                let chroma_fn = seq_in_gop.wrapping_add(1) & 0xff;
                 assert_eq!(chroma_hdr.nal_unit_type, 1);
                 assert!(chroma_hdr.nal_ref_idc > 0);
                 assert_eq!(chroma_hdr.slice_type, 0, "chroma delta must be P-slice");
                 assert_eq!(chroma_hdr.frame_num, chroma_fn);
-                assert_eq!(chroma_hdr.pic_order_cnt_lsb, chroma_poc);
+                assert_eq!(chroma_hdr.pic_order_cnt_lsb, None);
                 assert_eq!(
                     chroma_hdr.ref_pic_list_mod_l0,
                     Some(vec![(0, 1)]),
@@ -2081,7 +2076,6 @@ mod tests {
                 );
 
                 seq_in_gop = seq_in_gop.wrapping_add(2);
-                poc_in_gop = poc_in_gop.wrapping_add(4);
             }
 
             interleaved.extend_from_slice(&luma_nal);
