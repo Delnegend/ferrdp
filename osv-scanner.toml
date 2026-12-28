@@ -76,3 +76,8 @@ reason = "Alias of RUSTSEC-2023-0071 on transitive rsa 0.10.0-rc.18 pinned by pi
 id = "RUSTSEC-2025-0134"
 ignoreUntil = 2027-03-06
 reason = "Transitive unmaintained rustls-pemfile 2.2.0 via ironrdp-server 0.13; awaiting upstream ironrdp-server migration to rustls-pki-types"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0724"
+ignoreUntil = 2027-01-03
+reason = "zbus 6.8.0; fix (6.9.0) is still inside the 7-day publish quarantine. Session-bus only, so low risk"
