@@ -7,8 +7,7 @@ use std::collections::HashSet;
 use ironrdp_core::{Encode, EncodeResult, WriteCursor, ensure_size, impl_as_any};
 use ironrdp_dvc::{DrdynvcServer, DvcEncode, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_pdu::PduResult;
-use ironrdp_server::{DvcServerFactory, ServerEvent, ServerEventSender};
-use tokio::sync::mpsc;
+use ironrdp_server::DynamicChannelFactory;
 use tracing::{debug, info, warn};
 
 use crate::input::{InputAction, SharedInputSender};
@@ -399,7 +398,7 @@ impl DvcProcessor for RdpeiServerProcessor {
 
 impl DvcServerProcessor for RdpeiServerProcessor {}
 
-/// Factory registered via `RdpServer::builder().with_dvc_factory(...)` for `MS-RDPEI`.
+/// Factory registered via `RdpServer::builder().with_dynamic_channel_factory(...)` for `MS-RDPEI`.
 pub struct RdpeiDvcFactory {
     /// Shared input sender passed to each connection's [`RdpeiServerProcessor`].
     input_sender: SharedInputSender,
@@ -412,13 +411,9 @@ impl RdpeiDvcFactory {
     }
 }
 
-impl ServerEventSender for RdpeiDvcFactory {
-    fn set_sender(&mut self, _sender: mpsc::UnboundedSender<ServerEvent>) {}
-}
-
-impl DvcServerFactory for RdpeiDvcFactory {
-    fn attach_dvc(&self, dvc: DrdynvcServer) -> DrdynvcServer {
-        dvc.with_dynamic_channel(RdpeiServerProcessor::new(self.input_sender.clone()))
+impl DynamicChannelFactory for RdpeiDvcFactory {
+    fn attach(&self, channels: DrdynvcServer) -> DrdynvcServer {
+        channels.with_dynamic_channel(RdpeiServerProcessor::new(self.input_sender.clone()))
     }
 }
 
@@ -427,6 +422,7 @@ mod tests {
     use std::sync::{Arc, RwLock};
 
     use ironrdp_core::encode_vec;
+    use tokio::sync::mpsc;
 
     use super::*;
 

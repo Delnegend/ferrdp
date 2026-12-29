@@ -6,7 +6,10 @@ use std::thread;
 
 use anyhow::Result;
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
-use ironrdp_server::{DesktopSize, DisplayUpdate, RdpServerDisplay, RdpServerDisplayUpdates};
+use ironrdp_server::{
+    DesktopSize, DisplayContext, DisplayUpdate, RdpServerDisplay, RdpServerDisplayUpdates,
+    ServerError, ServerErrorExt as _, ServerResult,
+};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
@@ -120,7 +123,7 @@ pub struct ChannelDisplayUpdates {
 
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for ChannelDisplayUpdates {
-    async fn next_update(&mut self) -> Result<Option<DisplayUpdate>> {
+    async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
         let mut rx = self.rx.lock().await;
         Ok(rx.recv().await)
     }
@@ -154,7 +157,6 @@ impl PortalDisplayHandler {
     /// Creates a new [`PortalDisplayHandler`] paired with a [`SessionResetHandle`].
     pub fn new(
         config: ResolvedConfig,
-        suppressed: Arc<AtomicBool>,
         egfx: Option<SharedEgfxState>,
         input_sender: SharedInputSender,
     ) -> (Self, SessionResetHandle) {
@@ -180,7 +182,7 @@ impl PortalDisplayHandler {
 
         let handler = Self {
             config,
-            suppressed,
+            suppressed: Arc::new(AtomicBool::new(false)),
             egfx,
             pointer_mapping: Arc::new(RwLock::new(PointerMappingState::default())),
             input_sender,
@@ -427,8 +429,15 @@ impl RdpServerDisplay for PortalDisplayHandler {
         self.size().await
     }
 
-    async fn updates(&mut self) -> Result<Box<dyn RdpServerDisplayUpdates>> {
-        let rx = self.ensure_session_rx().await?;
+    async fn updates(
+        &mut self,
+        ctx: DisplayContext,
+    ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        self.suppressed = ctx.display_suppressed;
+        let rx = self
+            .ensure_session_rx()
+            .await
+            .map_err(|err| ServerError::reason("portal display session", format!("{err:#}")))?;
         Ok(Box::new(ChannelDisplayUpdates { rx }))
     }
 

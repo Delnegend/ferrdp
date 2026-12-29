@@ -9,11 +9,10 @@ use std::sync::{Arc, Mutex};
 use ironrdp_core::impl_as_any;
 use ironrdp_dvc::{DrdynvcServer, DvcMessage, DvcProcessor, DvcServerProcessor};
 use ironrdp_pdu::PduResult;
-use ironrdp_server::{DvcServerFactory, ServerEvent, ServerEventSender};
+use ironrdp_server::DynamicChannelFactory;
 use libspa::pod::Pod;
 use pipewire as pw;
 use pw::properties::properties;
-use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::pw_util::{PipeWireThread, build_s16le_format_pod};
@@ -620,16 +619,12 @@ impl DvcProcessor for AudioInputProcessor {
 
 impl DvcServerProcessor for AudioInputProcessor {}
 
-/// Factory registered via `RdpServer::builder().with_dvc_factory(...)` for `AUDIO_INPUT`.
+/// Factory registered via `RdpServer::builder().with_dynamic_channel_factory(...)` for `AUDIO_INPUT`.
 pub struct AudioInputDvcFactory;
 
-impl ServerEventSender for AudioInputDvcFactory {
-    fn set_sender(&mut self, _sender: mpsc::UnboundedSender<ServerEvent>) {}
-}
-
-impl DvcServerFactory for AudioInputDvcFactory {
-    fn attach_dvc(&self, dvc: DrdynvcServer) -> DrdynvcServer {
-        dvc.with_dynamic_channel(AudioInputProcessor::new())
+impl DynamicChannelFactory for AudioInputDvcFactory {
+    fn attach(&self, channels: DrdynvcServer) -> DrdynvcServer {
+        channels.with_dynamic_channel(AudioInputProcessor::new())
     }
 }
 

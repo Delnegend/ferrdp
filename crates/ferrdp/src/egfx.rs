@@ -15,8 +15,8 @@ use ironrdp_egfx::pdu::{
 use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer, QoeMetrics};
 use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use ironrdp_server::{
-    EgfxServerMessage, GfxDvcBridge, GfxServerFactory, GfxServerHandle, PixelFormat, ServerEvent,
-    ServerEventSender,
+    EgfxServerMessage, GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle, PixelFormat,
+    ServerEvent, ServerEventSender,
 };
 use ironrdp_svc::ChannelFlags;
 use openh264::OpenH264API;
@@ -230,14 +230,14 @@ impl ServerEventSender for FerrdpGfxFactory {
 }
 
 impl GfxServerFactory for FerrdpGfxFactory {
-    fn build_gfx_handler(&self) -> Box<dyn GraphicsPipelineHandler> {
+    fn build_gfx_handler(&self, _ctx: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
         Box::new(FerrdpGfxHandler {
             shared: self.shared.clone(),
         })
     }
 
-    fn build_server_with_handle(&self) -> Option<(GfxDvcBridge, GfxServerHandle)> {
-        let handler = self.build_gfx_handler();
+    fn build_server_with_handle(&self, ctx: GfxContext) -> Option<(GfxDvcBridge, GfxServerHandle)> {
+        let handler = self.build_gfx_handler(ctx);
         let server = GraphicsPipelineServer::new(handler);
         let handle = Arc::new(Mutex::new(server));
         self.shared.attach_server(Arc::clone(&handle));
@@ -2186,15 +2186,16 @@ mod tests {
         use ironrdp_core::Encode as _;
         use ironrdp_dvc::DvcProcessor as _;
         use ironrdp_egfx::pdu::{CapabilitiesAdvertisePdu, CapabilitySet, GfxPdu};
-        use ironrdp_server::GfxServerFactory as _;
 
         let shared = SharedEgfxState::new();
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut factory = FerrdpGfxFactory::new(shared.clone());
         factory.set_sender(tx);
-        let (_bridge, handle) = factory
-            .build_server_with_handle()
-            .expect("gfx server handle");
+        let handler: Box<dyn GraphicsPipelineHandler> = Box::new(FerrdpGfxHandler {
+            shared: shared.clone(),
+        });
+        let handle = Arc::new(Mutex::new(GraphicsPipelineServer::new(handler)));
+        shared.attach_server(Arc::clone(&handle));
 
         // Negotiate V10_6 capabilities so AVC420/AVC444 is ready on channel_id = 7.
         {

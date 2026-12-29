@@ -77,5 +77,5 @@ RUST_LOG=ferrdp=info,ironrdp_server=info ./target/release/ferrdp
 - **Audio or UDP diagnostics:** Run foreground with debug logs:
 
 ```bash
-RUST_LOG=ferrdp=info,ferrdp::audio=debug,ferrdp::rdpeudp=debug,ironrdp_server=info ferrdp
+RUST_LOG=ferrdp=info,ferrdp::audio=debug,ironrdp_rdpeudp=debug,ironrdp_server=debug ferrdp
 ```

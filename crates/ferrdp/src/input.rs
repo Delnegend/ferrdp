@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
-use ironrdp_server::{KeyboardEvent, MouseEvent, RdpServerInputHandler};
+use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
 use tokio::sync::mpsc;
 use tracing::debug;
 
@@ -125,7 +125,7 @@ impl RdpInputBridge {
 impl RdpServerInputHandler for RdpInputBridge {
     fn keyboard(&mut self, event: KeyboardEvent) {
         match event {
-            KeyboardEvent::Pressed { code, extended } => {
+            KeyboardEvent::Pressed { code, extended, .. } => {
                 if let Some(evdev) = rdp_scancode_to_evdev(code, extended) {
                     self.pressed_keys.insert(evdev);
                     self.emit(InputAction::Key {
@@ -134,7 +134,7 @@ impl RdpServerInputHandler for RdpInputBridge {
                     });
                 }
             }
-            KeyboardEvent::Released { code, extended } => {
+            KeyboardEvent::Released { code, extended, .. } => {
                 if let Some(evdev) = rdp_scancode_to_evdev(code, extended) {
                     self.pressed_keys.remove(&evdev);
                     self.emit(InputAction::Key {
@@ -174,66 +174,74 @@ impl RdpServerInputHandler for RdpInputBridge {
                 dx: i16::try_from(x).unwrap_or(0),
                 dy: i16::try_from(y).unwrap_or(0),
             }),
-            MouseEvent::LeftPressed => self.emit(InputAction::MouseButton {
-                button: BTN_LEFT,
-                pressed: true,
-            }),
-            MouseEvent::LeftReleased => self.emit(InputAction::MouseButton {
-                button: BTN_LEFT,
-                pressed: false,
-            }),
-            MouseEvent::RightPressed => self.emit(InputAction::MouseButton {
-                button: BTN_RIGHT,
-                pressed: true,
-            }),
-            MouseEvent::RightReleased => self.emit(InputAction::MouseButton {
-                button: BTN_RIGHT,
-                pressed: false,
-            }),
-            MouseEvent::MiddlePressed => self.emit(InputAction::MouseButton {
-                button: BTN_MIDDLE,
-                pressed: true,
-            }),
-            MouseEvent::MiddleReleased => self.emit(InputAction::MouseButton {
-                button: BTN_MIDDLE,
-                pressed: false,
-            }),
-            MouseEvent::Button4Pressed => self.emit(InputAction::MouseButton {
-                button: BTN_SIDE,
-                pressed: true,
-            }),
-            MouseEvent::Button4Released => self.emit(InputAction::MouseButton {
-                button: BTN_SIDE,
-                pressed: false,
-            }),
-            MouseEvent::Button5Pressed => self.emit(InputAction::MouseButton {
-                button: BTN_EXTRA,
-                pressed: true,
-            }),
-            MouseEvent::Button5Released => self.emit(InputAction::MouseButton {
-                button: BTN_EXTRA,
-                pressed: false,
-            }),
-            MouseEvent::VerticalScroll { value } => {
-                if value != 0 {
-                    // Both RDP (PTR_FLAGS_WHEEL) and EIS scroll_discrete use 120 units per notch
-                    // and support fractional sub-notch deltas (e.g. 15, 30, 60);
-                    // RDP positive = scroll up, EIS negative Y = scroll up.
-                    self.emit(InputAction::Scroll {
-                        dx: 0,
-                        dy: i32::from(value).saturating_neg(),
+            MouseEvent::Button {
+                x,
+                y,
+                button,
+                pressed,
+            } => {
+                self.emit(InputAction::MouseMove { x, y });
+                if let Some(code) = map_mouse_button(button) {
+                    self.emit(InputAction::MouseButton {
+                        button: code,
+                        pressed,
                     });
                 }
             }
-            MouseEvent::Scroll { x, y } => {
+            MouseEvent::ButtonRel {
+                x,
+                y,
+                button,
+                pressed,
+            } => {
                 if x != 0 || y != 0 {
-                    self.emit(InputAction::Scroll {
-                        dx: x,
-                        dy: y.saturating_neg(),
+                    self.emit(InputAction::MouseRelMove {
+                        dx: i16::try_from(x).unwrap_or(0),
+                        dy: i16::try_from(y).unwrap_or(0),
+                    });
+                }
+                if let Some(code) = map_mouse_button(button) {
+                    self.emit(InputAction::MouseButton {
+                        button: code,
+                        pressed,
                     });
                 }
             }
+            MouseEvent::VerticalScroll { value } if value != 0 => {
+                // Both RDP (PTR_FLAGS_WHEEL) and EIS scroll_discrete use 120 units per notch
+                // and support fractional sub-notch deltas (e.g. 15, 30, 60);
+                // RDP positive = scroll up, EIS negative Y = scroll up.
+                self.emit(InputAction::Scroll {
+                    dx: 0,
+                    dy: i32::from(value).saturating_neg(),
+                });
+            }
+            MouseEvent::HorizontalScroll { value } if value != 0 => {
+                self.emit(InputAction::Scroll {
+                    dx: i32::from(value),
+                    dy: 0,
+                });
+            }
+            MouseEvent::Scroll { x, y } if x != 0 || y != 0 => {
+                self.emit(InputAction::Scroll {
+                    dx: x,
+                    dy: y.saturating_neg(),
+                });
+            }
+            _ => {}
         }
+    }
+}
+
+/// Maps an `ironrdp-server` [`MouseButton`] to its Linux evdev button code.
+const fn map_mouse_button(button: MouseButton) -> Option<u32> {
+    match button {
+        MouseButton::Left => Some(BTN_LEFT),
+        MouseButton::Right => Some(BTN_RIGHT),
+        MouseButton::Middle => Some(BTN_MIDDLE),
+        MouseButton::X1 => Some(BTN_SIDE),
+        MouseButton::X2 => Some(BTN_EXTRA),
+        _ => None,
     }
 }
 
@@ -312,6 +320,7 @@ mod tests {
         bridge.keyboard(KeyboardEvent::Pressed {
             code: 0x1E,
             extended: false,
+            extended1: false,
         });
         bridge.keyboard(KeyboardEvent::Synchronize(
             ironrdp_pdu::input::fast_path::SynchronizeFlags::empty(),

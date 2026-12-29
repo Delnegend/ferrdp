@@ -90,17 +90,6 @@ impl PipeWireThread {
         }
     }
 
-    /// Creates a no-op completed thread handle for unit tests that exercise ownership logic.
-    #[cfg(test)]
-    pub fn mock() -> Self {
-        let (stop_tx, _stop_rx) = pw::channel::channel::<()>();
-        let thread = thread::spawn(|| {});
-        Self {
-            stop_tx,
-            thread: Some(thread),
-        }
-    }
-
     /// Signals the `PipeWire` mainloop to quit and joins the worker thread.
     pub fn stop(&mut self) {
         let _ = self.stop_tx.send(());

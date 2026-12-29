@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use ironrdp_server::{Credentials, RdpServer, TlsIdentityCtx};
+use ironrdp_server::{Credentials, DesktopSize, RdpServer, TlsIdentityCtx};
 use socket2::SockRef;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{RwLock as AsyncRwLock, watch};
 use tokio::task::{JoinHandle, LocalSet};
 use tracing::{debug, info, warn};
 
-use crate::audio::{AudioCoordinator, AudioPlaybackDvcFactory, PipeWireSoundFactory};
+use crate::audio::PipeWireSoundFactory;
 use crate::audio_input::AudioInputDvcFactory;
 use crate::auth::{MultiUserValidator, load_user_accounts};
 use crate::clipboard::FerrdpCliprdrFactory;
@@ -23,9 +22,10 @@ use crate::egfx::{FerrdpGfxFactory, SharedEgfxState};
 use crate::input::{RdpInputBridge, SharedInputSender};
 use crate::rdpdr::RdpdrSvcFactory;
 use crate::rdpei::RdpeiDvcFactory;
-use crate::rdpemt::{UdpTransportRegistry, run_rdpemt_listener};
-use crate::rdpeudp::UdpMuxListener;
 use crate::tls::load_or_generate_tls;
+
+/// Maximum client-requested desktop dimension honored during connection negotiation.
+const MAX_HONORED_DESKTOP_DIMENSION: u16 = 8192;
 
 /// Maximum number of queued TCP connections on the listening socket.
 const LISTENER_BACKLOG: u32 = 128;
@@ -33,6 +33,9 @@ const LISTENER_BACKLOG: u32 = 128;
 /// Kernel `TCP_NOTSENT_LOWAT` threshold (128 KiB) preventing multi-megabyte video bursts
 /// from piling up in the kernel TCP send queue ahead of audio without stalling normal P-frames.
 const TCP_NOTSENT_LOWAT_BYTES: u32 = 128 * 1024;
+
+/// Periodic interval for `MS-RDPBCGR` Auto-Detect RTT probes and `NetworkCharacteristicsResult` updates.
+const AUTO_DETECT_RTT_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Cached authentication state that upgrades automatically once Secret Service unlocks.
 #[derive(Clone)]
@@ -56,8 +59,6 @@ struct ConnectionContext {
     auth_state: Arc<AsyncRwLock<CachedAuthState>>,
     /// Handle to the most recent connection so a new arrival cancels any stale portal prompt.
     latest_reset: Arc<Mutex<Option<SessionResetHandle>>>,
-    /// Optional shared `MS-RDPEMT` UDP multitransport cookie registry.
-    udp_registry: Option<UdpTransportRegistry>,
 }
 
 impl ConnectionContext {
@@ -133,13 +134,6 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
     let listener = bind_tcp_listener(listen_addr)?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let (udp_registry, udp_listener_task) = start_udp_listener(
-        config.udp_enabled,
-        listen_addr,
-        Arc::clone(&tls_identity),
-        shutdown_rx.clone(),
-    );
-
     let auth_mode = describe_auth_mode(primary_creds.as_ref(), config.system_user_enabled);
 
     info!(
@@ -149,7 +143,7 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
         quality = config.quality,
         h264_egfx = config.h264_enabled,
         audio = config.audio_enabled,
-        udp = udp_registry.is_some(),
+        udp = config.udp_enabled,
         "ferrdp listening for RDP connections"
     );
 
@@ -162,7 +156,6 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
             primary_creds,
         })),
         latest_reset: Arc::new(Mutex::new(None)),
-        udp_registry,
     };
 
     let local = LocalSet::new();
@@ -201,9 +194,6 @@ pub async fn run_server(config: ResolvedConfig) -> Result<()> {
             for handle in active_tasks {
                 let _ = handle.await;
             }
-            if let Some(udp_task) = udp_listener_task {
-                let _ = udp_task.await;
-            }
         })
         .await;
 
@@ -222,40 +212,6 @@ fn describe_auth_mode(primary_creds: Option<&Credentials>, system_user_enabled: 
         },
         |creds| format!("Hybrid/NLA (user={})", creds.username),
     )
-}
-
-/// Optionally binds the `MS-RDPEUDP` v1 listener and spawns the `MS-RDPEMT` tunnel acceptor.
-fn start_udp_listener(
-    enabled: bool,
-    listen_addr: SocketAddr,
-    tls_identity: Arc<TlsIdentityCtx>,
-    shutdown_rx: watch::Receiver<bool>,
-) -> (Option<UdpTransportRegistry>, Option<JoinHandle<()>>) {
-    if !enabled {
-        return (None, None);
-    }
-    match UdpMuxListener::bind(listen_addr, shutdown_rx.clone()) {
-        Ok(mux) => {
-            let bound = mux.local_addr();
-            let registry = UdpTransportRegistry::new();
-            let task = tokio::spawn(run_rdpemt_listener(
-                mux,
-                tls_identity,
-                registry.clone(),
-                shutdown_rx,
-            ));
-            debug!(addr = %bound, "Bound MS-RDPEUDP v1 reliable UDP listener");
-            (Some(registry), Some(task))
-        }
-        Err(err) => {
-            warn!(
-                addr = %listen_addr,
-                error = %err,
-                "Failed binding RDPEUDP listener; continuing in TCP-only mode"
-            );
-            (None, None)
-        }
-    }
 }
 
 /// Binds the TCP listening socket with `SO_REUSEADDR` and `SO_KEEPALIVE`.
@@ -304,11 +260,9 @@ async fn handle_connection(
 
     let auth = ctx.resolve_auth().await;
     let input_sender: SharedInputSender = Arc::new(RwLock::new(None));
-    let suppressed = Arc::new(AtomicBool::new(false));
     let egfx_state = ctx.config.h264_enabled.then(SharedEgfxState::new);
     let (display, session_reset) = PortalDisplayHandler::new(
         ctx.config.clone(),
-        Arc::clone(&suppressed),
         egfx_state.clone(),
         Arc::clone(&input_sender),
     );
@@ -348,41 +302,42 @@ async fn handle_connection(
     };
 
     builder = builder
-        .with_honor_client_desktop_size(true)
+        .with_honor_client_desktop_size(Some(DesktopSize {
+            width: MAX_HONORED_DESKTOP_DIMENSION,
+            height: MAX_HONORED_DESKTOP_DIMENSION,
+        }))
         .with_cliprdr_factory(Some(Box::new(FerrdpCliprdrFactory::new())))
-        .with_dvc_factory(Box::new(RdpeiDvcFactory::new(input_sender)))
-        .with_display_suppressed_handle(suppressed);
+        .with_dynamic_channel_factory(Box::new(RdpeiDvcFactory::new(input_sender)));
 
     if let Some(shared_egfx) = egfx_state {
         builder = builder.with_gfx_factory(Some(Box::new(FerrdpGfxFactory::new(shared_egfx))));
     }
 
     if ctx.config.audio_enabled {
-        let audio_coordinator = AudioCoordinator::new();
-        builder = builder
-            .with_sound_factory(Some(Box::new(PipeWireSoundFactory::new(
-                audio_coordinator.clone(),
-            ))))
-            .with_dvc_factory(Box::new(AudioPlaybackDvcFactory::new(audio_coordinator)));
+        builder = builder.with_sound_factory(Some(Box::new(PipeWireSoundFactory::new())));
     }
     if ctx.config.mic_enabled {
-        builder = builder.with_dvc_factory(Box::new(AudioInputDvcFactory));
+        builder = builder.with_dynamic_channel_factory(Box::new(AudioInputDvcFactory));
     }
-    if ctx.config.drives_enabled {
-        builder = builder.with_svc_factory(Box::new(RdpdrSvcFactory::new()));
-    }
+    let rdpdr_sender_handle = if ctx.config.drives_enabled {
+        let (factory, sender_handle) = RdpdrSvcFactory::new();
+        builder = builder.with_static_channel_factory(Box::new(factory));
+        Some(sender_handle)
+    } else {
+        None
+    };
 
-    // Register a per-connection (request_id, security_cookie) slot for MS-RDPBCGR UDP
-    // bootstrap; dropping `_udp_pending` on disconnect cleans up any unused entry.
-    let (_udp_pending, udp_bootstrap) =
-        ctx.udp_registry.as_ref().map_or((None, None), |registry| {
-            let (pending, bootstrap) = registry.register_bootstrap();
-            (Some(pending), Some(bootstrap))
-        });
-    builder = builder.with_udp_bootstrap(udp_bootstrap);
+    if ctx.config.udp_enabled {
+        builder = builder.with_udp_transport(ctx.listen_addr);
+    }
 
     let mut server = builder.build();
+    if let Some(handle) = rdpdr_sender_handle {
+        handle.set_sender(server.event_sender().clone());
+    }
     server.enable_autodetect();
+    server.enable_rtt_probes(AUTO_DETECT_RTT_PROBE_INTERVAL);
+    server.set_connection_local_addr(stream.local_addr().ok());
     if let Some(creds) = auth.primary_creds {
         server.set_credentials(Some(creds));
     }
@@ -463,66 +418,124 @@ mod tests {
     }
 
     #[test]
-    fn autodetect_builds_netchar_results_and_ignores_idle_bandwidth() {
+    fn autodetect_builds_netchar_results_and_measures_burst_bandwidth() {
         use ironrdp_pdu::rdp::autodetect::{
-            AutoDetectRequest, AutoDetectResponse, NETCHAR_RESULT_ALL, NETCHAR_RESULT_RTT,
+            AutoDetectRequest, AutoDetectResponse, BW_RESULTS_CONTINUOUS, NETCHAR_RESULT_ALL,
         };
-        use ironrdp_server::autodetect::AutoDetectManager;
+        use ironrdp_server::autodetect::{AutoDetectManager, AutoDetectOutcome};
 
         let mut mgr = AutoDetectManager::new();
-        assert!(mgr.build_netchar_result().is_none());
+        assert!(mgr.build_netchar_result(0).is_none());
 
-        let rtt_req = mgr.send_rtt_request();
-        let _ = mgr.handle_response(&AutoDetectResponse::RttResponse {
-            sequence_number: rtt_req.sequence_number(),
-        });
-        let rtt_only = mgr.build_netchar_result().expect("RTT-only netchar result");
-        assert!(matches!(
-            rtt_only,
-            AutoDetectRequest::NetworkCharacteristicsResult {
-                request_type: NETCHAR_RESULT_RTT,
-                base_rtt_ms: Some(_),
-                bandwidth_kbps: None,
-                ..
-            }
-        ));
-
-        let (bw_start, bw_stop) = mgr
-            .next_bandwidth_burst()
-            .expect("initial paired bandwidth burst");
-        assert_eq!(bw_start.sequence_number(), bw_stop.sequence_number());
-        assert!(
-            mgr.next_bandwidth_burst().is_none(),
-            "cooldown must prevent immediate repeat"
+        let rtt_req = mgr.send_rtt_request(100);
+        let outcome = mgr.handle_response(
+            &AutoDetectResponse::RttResponse {
+                sequence_number: rtt_req.sequence_number(),
+            },
+            112,
         );
+        assert_eq!(outcome, AutoDetectOutcome::Rtt(12));
+        // Upstream waits until both RTT and bandwidth are measured before emitting a netchar result.
+        assert!(mgr.build_netchar_result(1_500).is_none());
 
-        // Idle traffic (< 32 KiB) must not overwrite bandwidth with a misleadingly low kbps.
-        let _ = mgr.handle_response(&AutoDetectResponse::BandwidthMeasureResults {
-            sequence_number: bw_start.sequence_number(),
-            response_type: 0x000B,
-            time_delta_ms: 1500,
-            byte_count: 16 * 1024,
-        });
-        assert!(mgr.bandwidth_kbps().is_none());
+        let bw_start = mgr
+            .begin_bandwidth_measure(200_000, 2_000)
+            .expect("initial bandwidth burst start");
+        let bw_stop = mgr
+            .end_bandwidth_measure()
+            .expect("matching bandwidth burst stop");
+        assert_eq!(bw_start.sequence_number(), bw_stop.sequence_number());
 
-        // Real burst (>= 32 KiB): 250_000 bytes / 20 ms = 100_000 kbps (100 Mbps).
-        let _ = mgr.handle_response(&AutoDetectResponse::BandwidthMeasureResults {
-            sequence_number: bw_start.sequence_number(),
-            response_type: 0x000B,
-            time_delta_ms: 20,
-            byte_count: 250_000,
-        });
-        assert_eq!(mgr.bandwidth_kbps(), Some(100_000));
-        let full = mgr.build_netchar_result().expect("full netchar result");
+        // Real burst: 250_000 bytes / 20 ms = 100_000 kbps (100 Mbps).
+        let bw_outcome = mgr.handle_response(
+            &AutoDetectResponse::BandwidthMeasureResults {
+                sequence_number: bw_start.sequence_number(),
+                response_type: BW_RESULTS_CONTINUOUS,
+                time_delta_ms: 20,
+                byte_count: 250_000,
+            },
+            2_050,
+        );
+        assert_eq!(bw_outcome, AutoDetectOutcome::Bandwidth(Some(100_000)));
+        let full = mgr
+            .build_netchar_result(3_500)
+            .expect("full netchar result");
         assert!(matches!(
             full,
             AutoDetectRequest::NetworkCharacteristicsResult {
                 request_type: NETCHAR_RESULT_ALL,
-                base_rtt_ms: Some(_),
+                base_rtt_ms: Some(12),
                 bandwidth_kbps: Some(100_000),
                 ..
             }
         ));
+    }
+
+    /// Test-only TLS verifier accepting our locally generated self-signed certificate.
+    #[derive(Debug)]
+    struct AcceptSelfSignedCert;
+
+    impl tokio_rustls::rustls::client::danger::ServerCertVerifier for AcceptSelfSignedCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[tokio_rustls::rustls::pki_types::CertificateDer<'_>],
+            _server_name: &tokio_rustls::rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: tokio_rustls::rustls::pki_types::UnixTime,
+        ) -> std::result::Result<
+            tokio_rustls::rustls::client::danger::ServerCertVerified,
+            tokio_rustls::rustls::Error,
+        > {
+            Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _dss: &tokio_rustls::rustls::DigitallySignedStruct,
+        ) -> std::result::Result<
+            tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+            tokio_rustls::rustls::Error,
+        > {
+            Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+            _dss: &tokio_rustls::rustls::DigitallySignedStruct,
+        ) -> std::result::Result<
+            tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+            tokio_rustls::rustls::Error,
+        > {
+            Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
+            use tokio_rustls::rustls::SignatureScheme;
+            vec![
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+                SignatureScheme::ECDSA_NISTP384_SHA384,
+                SignatureScheme::ED25519,
+                SignatureScheme::RSA_PSS_SHA256,
+                SignatureScheme::RSA_PKCS1_SHA256,
+            ]
+        }
+    }
+
+    /// Builds a `TlsConnector` accepting self-signed loopback test certificates.
+    fn make_test_tls_connector() -> tokio_rustls::TlsConnector {
+        let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+        let cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptSelfSignedCert))
+            .with_no_client_auth();
+        tokio_rustls::TlsConnector::from(Arc::new(cfg))
     }
 
     /// Minimal in-memory `RdpServerDisplay` for exercising full `RdpServer` + TLS contract wiring
@@ -540,7 +553,9 @@ mod tests {
 
         async fn updates(
             &mut self,
-        ) -> anyhow::Result<Box<dyn ironrdp_server::RdpServerDisplayUpdates>> {
+            _ctx: ironrdp_server::DisplayContext,
+        ) -> ironrdp_server::ServerResult<Box<dyn ironrdp_server::RdpServerDisplayUpdates>>
+        {
             /// Idle display updates stream that stays open until dropped.
             struct IdleUpdates;
 
@@ -548,7 +563,8 @@ mod tests {
             impl ironrdp_server::RdpServerDisplayUpdates for IdleUpdates {
                 async fn next_update(
                     &mut self,
-                ) -> anyhow::Result<Option<ironrdp_server::DisplayUpdate>> {
+                ) -> ironrdp_server::ServerResult<Option<ironrdp_server::DisplayUpdate>>
+                {
                     std::future::pending().await
                 }
             }
@@ -559,8 +575,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn rdp_server_completes_x224_negotiation_and_tls_upgrade_with_all_channel_factories() {
-        use ironrdp_server::tokio_rustls::rustls::pki_types::ServerName;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio_rustls::rustls::pki_types::ServerName;
 
         let tmp = tempfile::tempdir().unwrap();
         let cert_path = tmp.path().join("contract.crt");
@@ -572,28 +588,27 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let input_sender: SharedInputSender = Arc::new(RwLock::new(None));
-        let suppressed = Arc::new(AtomicBool::new(false));
-        let audio_coord = AudioCoordinator::new();
+        let (rdpdr_factory, rdpdr_sender) = RdpdrSvcFactory::new();
 
         let mut server = RdpServer::builder()
             .with_addr(addr)
             .with_tls(tls_acceptor)
             .with_input_handler(RdpInputBridge::new(Arc::clone(&input_sender)))
             .with_display_handler(StubDisplay)
-            .with_honor_client_desktop_size(true)
+            .with_honor_client_desktop_size(Some(DesktopSize {
+                width: MAX_HONORED_DESKTOP_DIMENSION,
+                height: MAX_HONORED_DESKTOP_DIMENSION,
+            }))
             .with_cliprdr_factory(Some(Box::new(FerrdpCliprdrFactory::new())))
             .with_gfx_factory(Some(Box::new(
                 FerrdpGfxFactory::new(SharedEgfxState::new()),
             )))
-            .with_sound_factory(Some(Box::new(PipeWireSoundFactory::new(
-                audio_coord.clone(),
-            ))))
-            .with_dvc_factory(Box::new(AudioPlaybackDvcFactory::new(audio_coord)))
-            .with_dvc_factory(Box::new(AudioInputDvcFactory))
-            .with_dvc_factory(Box::new(RdpeiDvcFactory::new(input_sender)))
-            .with_svc_factory(Box::new(RdpdrSvcFactory::new()))
-            .with_display_suppressed_handle(suppressed)
+            .with_sound_factory(Some(Box::new(PipeWireSoundFactory::new())))
+            .with_dynamic_channel_factory(Box::new(AudioInputDvcFactory))
+            .with_dynamic_channel_factory(Box::new(RdpeiDvcFactory::new(input_sender)))
+            .with_static_channel_factory(Box::new(rdpdr_factory))
             .build();
+        rdpdr_sender.set_sender(server.event_sender().clone());
         server.enable_autodetect();
 
         let local = LocalSet::new();
@@ -628,7 +643,7 @@ mod tests {
                 assert_eq!(resp[11], 0x02);
                 assert_eq!(&resp[15..19], &[0x01, 0x00, 0x00, 0x00]);
 
-                let connector = crate::rdpemt::tests::make_test_tls_connector();
+                let connector = make_test_tls_connector();
                 let server_name = ServerName::try_from("localhost").unwrap();
                 let tls_stream = tokio::time::timeout(
                     std::time::Duration::from_secs(3),

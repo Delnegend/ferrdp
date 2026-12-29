@@ -16,9 +16,9 @@ use anyhow::{Context, Result, bail};
 use ironrdp_core::impl_as_any;
 use ironrdp_pdu::PduResult;
 use ironrdp_pdu::gcc::ChannelName;
-use ironrdp_server::{ServerEvent, ServerEventSender, SvcRegistrar, SvcServerFactory};
+use ironrdp_server::{Acceptor, ServerEvent, StaticChannelFactory};
 use ironrdp_svc::{CompressionCondition, SvcMessage, SvcProcessor, SvcServerProcessor};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::rdpdr_webdav::WebDavBridgeHandle;
@@ -435,10 +435,15 @@ pub fn decode_file_directory_info(payload: &[u8]) -> Option<DirEntryInfo> {
     })
 }
 
+/// Maximum number of concurrent queued `RDPDR` IRP writes submitted to `ironrdp-server`.
+const MAX_IN_FLIGHT_IRPS: usize = 64;
+
 /// Shared runtime state connecting `RdpdrServerProcessor` and [`RdpdrClientHandle`].
 struct RdpdrShared {
-    /// Outgoing `ironrdp-server` event sender pushing `ServerEvent::Svc` requests.
+    /// Outgoing `ironrdp-server` event sender pushing `ServerEvent::StaticChannelWithCompletion`.
     sender: Mutex<Option<mpsc::UnboundedSender<ServerEvent>>>,
+    /// Bounded semaphore gating queued `RDPDR` writes to `ironrdp-server`.
+    write_permits: Arc<Semaphore>,
     /// Active redirected client drives indexed by `device_id`.
     drives: Mutex<Vec<DriveInfo>>,
     /// In-flight IRP completion waiters indexed by `completion_id`.
@@ -452,6 +457,7 @@ impl RdpdrShared {
     fn new() -> Self {
         Self {
             sender: Mutex::new(None),
+            write_permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_IRPS)),
             drives: Mutex::new(Vec::new()),
             pending_irps: Mutex::new(HashMap::new()),
             next_completion_id: AtomicU32::new(1),
@@ -491,7 +497,7 @@ impl RdpdrClientHandle {
     async fn send_irp(
         &self,
         completion_id: u32,
-        name: &'static str,
+        _name: &'static str,
         bytes: Vec<u8>,
     ) -> Result<IoCompletion> {
         let sender = self
@@ -502,16 +508,24 @@ impl RdpdrClientHandle {
             .and_then(|g| g.clone())
             .context("RDPDR server event sender not initialized")?;
 
+        let permit = Arc::clone(&self.shared.write_permits)
+            .acquire_owned()
+            .await
+            .context("RDPDR write permit semaphore closed")?;
+
         let (tx, rx) = oneshot::channel();
         if let Ok(mut map) = self.shared.pending_irps.lock() {
             map.insert(completion_id, tx);
         }
 
-        let msg = SvcMessage::from(RawPdu { name, bytes });
+        let (write_tx, _write_rx) = oneshot::channel();
         if sender
-            .send(ServerEvent::Svc {
-                channel_name: RDPDR_CHANNEL_NAME,
-                messages: vec![msg],
+            .send(ServerEvent::StaticChannelWithCompletion {
+                name: RDPDR_CHANNEL_NAME,
+                payload: bytes,
+                completion: write_tx,
+                permit,
+                is_current: Box::new(|| true),
             })
             .is_err()
         {
@@ -931,32 +945,42 @@ impl SvcProcessor for RdpdrServerProcessor {
 
 impl SvcServerProcessor for RdpdrServerProcessor {}
 
-/// Factory registered via `RdpServer::builder().with_svc_factory(...)` for `MS-RDPEFS` (`rdpdr`).
-pub struct RdpdrSvcFactory {
-    /// Shared `RDPDR` state attached to each connection's processor.
+/// Handle used to inject `RdpServer::event_sender()` into an attached [`RdpdrSvcFactory`].
+#[derive(Clone)]
+pub struct RdpdrEventSenderHandle {
+    /// Shared `RDPDR` state holding the server event sender slot.
     shared: Arc<RdpdrShared>,
 }
 
-impl RdpdrSvcFactory {
-    /// Creates a new `RDPDR` static virtual channel factory.
-    pub fn new() -> Self {
-        Self {
-            shared: Arc::new(RdpdrShared::new()),
-        }
-    }
-}
-
-impl ServerEventSender for RdpdrSvcFactory {
-    fn set_sender(&mut self, sender: mpsc::UnboundedSender<ServerEvent>) {
+impl RdpdrEventSenderHandle {
+    /// Installs the `RdpServer` event sender for outgoing `RDPDR` IRP writes.
+    pub fn set_sender(&self, sender: mpsc::UnboundedSender<ServerEvent>) {
         if let Ok(mut guard) = self.shared.sender.lock() {
             *guard = Some(sender);
         }
     }
 }
 
-impl SvcServerFactory for RdpdrSvcFactory {
-    fn attach_svc(&self, registrar: &mut SvcRegistrar<'_>) {
-        registrar.attach(RdpdrServerProcessor::new(Arc::clone(&self.shared), true));
+/// Factory registered via `RdpServer::builder().with_static_channel_factory(...)` for `MS-RDPEFS`.
+pub struct RdpdrSvcFactory {
+    /// Shared `RDPDR` state attached to each connection's processor.
+    shared: Arc<RdpdrShared>,
+}
+
+impl RdpdrSvcFactory {
+    /// Creates a new `RDPDR` static virtual channel factory and its event-sender handle.
+    pub fn new() -> (Self, RdpdrEventSenderHandle) {
+        let shared = Arc::new(RdpdrShared::new());
+        let handle = RdpdrEventSenderHandle {
+            shared: Arc::clone(&shared),
+        };
+        (Self { shared }, handle)
+    }
+}
+
+impl StaticChannelFactory for RdpdrSvcFactory {
+    fn attach(&self, acceptor: &mut Acceptor) {
+        acceptor.attach_static_channel(RdpdrServerProcessor::new(Arc::clone(&self.shared), true));
     }
 }
 
@@ -1060,10 +1084,13 @@ mod tests {
         let read_task = tokio::spawn(async move { handle.read_file(7, "\\hello.txt").await });
 
         // 1. Receive CREATE request -> reply with file_id = 55.
-        let ServerEvent::Svc { messages, .. } = rx.recv().await.expect("create req") else {
-            panic!("expected Svc event");
+        let ServerEvent::StaticChannelWithCompletion {
+            payload: create_wire,
+            ..
+        } = rx.recv().await.expect("create req")
+        else {
+            panic!("expected StaticChannelWithCompletion event");
         };
-        let create_wire = messages[0].encode_unframed_pdu().expect("create wire");
         let create_cid = read_u32_at(&create_wire, 12).expect("cid");
         let mut create_rsp = Vec::new();
         write_rdpdr_header(&mut create_rsp, PAKID_CORE_DEVICE_IOCOMPLETION);
@@ -1075,10 +1102,12 @@ mod tests {
         proc.process(&create_rsp).expect("create completion");
 
         // 2. Receive READ request -> reply with "hello world".
-        let ServerEvent::Svc { messages, .. } = rx.recv().await.expect("read req") else {
-            panic!("expected Svc event");
+        let ServerEvent::StaticChannelWithCompletion {
+            payload: read_wire, ..
+        } = rx.recv().await.expect("read req")
+        else {
+            panic!("expected StaticChannelWithCompletion event");
         };
-        let read_wire = messages[0].encode_unframed_pdu().expect("read wire");
         let read_cid = read_u32_at(&read_wire, 12).expect("cid");
         let mut read_rsp = Vec::new();
         write_rdpdr_header(&mut read_rsp, PAKID_CORE_DEVICE_IOCOMPLETION);
@@ -1090,10 +1119,13 @@ mod tests {
         proc.process(&read_rsp).expect("read completion");
 
         // 3. Receive CLOSE request -> reply STATUS_SUCCESS.
-        let ServerEvent::Svc { messages, .. } = rx.recv().await.expect("close req") else {
-            panic!("expected Svc event");
+        let ServerEvent::StaticChannelWithCompletion {
+            payload: close_wire,
+            ..
+        } = rx.recv().await.expect("close req")
+        else {
+            panic!("expected StaticChannelWithCompletion event");
         };
-        let close_wire = messages[0].encode_unframed_pdu().expect("close wire");
         let close_cid = read_u32_at(&close_wire, 12).expect("cid");
         let mut close_rsp = Vec::new();
         write_rdpdr_header(&mut close_rsp, PAKID_CORE_DEVICE_IOCOMPLETION);
