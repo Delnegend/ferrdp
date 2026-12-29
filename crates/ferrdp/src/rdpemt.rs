@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use ironrdp_server::tokio_rustls::TlsAcceptor;
-use ironrdp_server::{TlsIdentityCtx, UdpBootstrap, UdpTunnel};
+use ironrdp_server::{TlsIdentityCtx, UdpBootstrap, UdpTunnel, UdpTunnelPacket};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
@@ -62,8 +62,60 @@ pub enum TunnelPdu {
         /// Little-endian Windows `HRESULT`.
         hr_response: u32,
     },
-    /// Raw unframed `DRDYNVC` PDU carried inside `RDP_TUNNEL_DATA`.
-    Data(Vec<u8>),
+    /// Raw unframed `DRDYNVC` PDU carried inside `RDP_TUNNEL_DATA` along with optional
+    /// `RDP_TUNNEL_SUBHEADER` blocks (`[MS-RDPEMT]` 2.2.1.1.1).
+    Data {
+        /// Encoded `RDP_TUNNEL_SUBHEADER` blocks (each begins with `SubHeaderLength`,
+        /// `SubHeaderType`, followed by `SubHeaderData`).
+        subheaders: Vec<Vec<u8>>,
+        /// Higher-layer unframed `DRDYNVC` payload (may be empty for subheader-only PDUs).
+        payload: Vec<u8>,
+    },
+}
+
+impl TunnelPdu {
+    /// Constructs a plain `RDP_TUNNEL_DATA` PDU with no subheaders.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn data(payload: Vec<u8>) -> Self {
+        Self::Data {
+            subheaders: Vec::new(),
+            payload,
+        }
+    }
+}
+
+/// Parses concatenated `RDP_TUNNEL_SUBHEADER` blocks (`[MS-RDPEMT]` 2.2.1.1.1) from
+/// the variable-length `SubHeaders` slice of an `RDP_TUNNEL_HEADER`.
+fn parse_tunnel_subheaders(sub: &[u8]) -> Vec<Vec<u8>> {
+    let mut subheaders = Vec::new();
+    let mut offset = 0usize;
+    while offset < sub.len() {
+        let remaining = sub.len().saturating_sub(offset);
+        if remaining < 2 {
+            debug!(
+                remaining,
+                "Ignoring trailing truncated RDPEMT tunnel subheader bytes"
+            );
+            break;
+        }
+        let Some(&len_byte) = sub.get(offset) else {
+            break;
+        };
+        let len = usize::from(len_byte);
+        if len < 2 || len > remaining {
+            debug!(
+                len,
+                remaining, "Ignoring non-standard RDPEMT tunnel subheader length"
+            );
+            break;
+        }
+        if let Some(slice) = sub.get(offset..offset.saturating_add(len)) {
+            subheaders.push(slice.to_vec());
+        }
+        offset = offset.saturating_add(len);
+    }
+    subheaders
 }
 
 /// Reads a single `MS-RDPEMT` PDU from `reader`, returning `Ok(None)` on clean EOF.
@@ -92,15 +144,18 @@ where
         bail!("invalid RDPEMT header length {header_len}");
     }
 
-    // Skip optional tunnel subheaders (`header_len - 4` bytes).
+    // Parse optional `RDP_TUNNEL_SUBHEADER` blocks (`[MS-RDPEMT]` 2.2.1.1.1).
     let subheader_len = header_len.saturating_sub(TUNNEL_HEADER_LEN);
-    if subheader_len > 0 {
+    let subheaders = if subheader_len > 0 {
         let mut sub = vec![0u8; subheader_len];
         reader
             .read_exact(&mut sub)
             .await
-            .context("skipping RDPEMT tunnel subheaders")?;
-    }
+            .context("reading RDPEMT tunnel subheaders")?;
+        parse_tunnel_subheaders(&sub)
+    } else {
+        Vec::new()
+    };
 
     let mut payload = vec![0u8; payload_len];
     if payload_len > 0 {
@@ -155,7 +210,10 @@ where
                 hr_response: u32::from_le_bytes(hr_arr),
             }))
         }
-        ACTION_DATA => Ok(Some(TunnelPdu::Data(payload))),
+        ACTION_DATA => Ok(Some(TunnelPdu::Data {
+            subheaders,
+            payload,
+        })),
         other => bail!("unsupported RDPEMT tunnel action 0x{other:02x}"),
     }
 }
@@ -203,15 +261,33 @@ where
                 .await
                 .context("writing RDPEMT CREATERESPONSE")?;
         }
-        TunnelPdu::Data(payload) => {
+        TunnelPdu::Data {
+            subheaders,
+            payload,
+        } => {
             let payload_len =
                 u16::try_from(payload.len()).context("RDPEMT DATA payload exceeds u16::MAX")?;
+            let mut subheader_bytes = 0usize;
+            for sub in subheaders {
+                if sub.len() < 2 || sub.first().copied().map(usize::from) != Some(sub.len()) {
+                    bail!("invalid RDPEMT tunnel subheader ({} bytes)", sub.len());
+                }
+                subheader_bytes = subheader_bytes.saturating_add(sub.len());
+            }
+            let total_header_len = u8::try_from(TUNNEL_HEADER_LEN.saturating_add(subheader_bytes))
+                .context("RDPEMT DATA header + subheaders exceeds u8::MAX")?;
             let len_bytes = payload_len.to_le_bytes();
-            let header = [ACTION_DATA, len_bytes[0], len_bytes[1], header_len_u8];
+            let header = [ACTION_DATA, len_bytes[0], len_bytes[1], total_header_len];
             writer
                 .write_all(&header)
                 .await
                 .context("writing RDPEMT DATA header")?;
+            for sub in subheaders {
+                writer
+                    .write_all(sub)
+                    .await
+                    .context("writing RDPEMT DATA subheader")?;
+            }
             if !payload.is_empty() {
                 writer
                     .write_all(payload)
@@ -426,8 +502,8 @@ async fn handle_rdpemt_connection(
         .await
         .context("flushing RDPEMT CREATERESPONSE")?;
 
-    let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<UdpTunnelPacket>();
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<UdpTunnelPacket>();
     if deliver_tx
         .send(UdpTunnel {
             tx: out_tx,
@@ -444,13 +520,13 @@ async fn handle_rdpemt_connection(
     Ok(())
 }
 
-/// Pumps bidirectional `RDP_TUNNEL_DATA` PDUs between an authenticated TLS stream and
-/// the `DRDYNVC` channels until either side closes or server shutdown fires.
+/// Pumps bidirectional `RDP_TUNNEL_DATA` PDUs (including `RDP_TUNNEL_SUBHEADER` blocks)
+/// between an authenticated TLS stream and `RdpServer` until either side closes or shutdown fires.
 async fn pump_rdpemt_data<S>(
     peer: SocketAddr,
     tls_stream: S,
-    in_tx: mpsc::UnboundedSender<Vec<u8>>,
-    mut out_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    in_tx: mpsc::UnboundedSender<UdpTunnelPacket>,
+    mut out_rx: mpsc::UnboundedReceiver<UdpTunnelPacket>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -461,8 +537,17 @@ async fn pump_rdpemt_data<S>(
     let read_task = async {
         loop {
             match read_tunnel_pdu(&mut tls_read).await {
-                Ok(Some(TunnelPdu::Data(payload))) => {
-                    if in_tx.send(payload).is_err() {
+                Ok(Some(TunnelPdu::Data {
+                    subheaders,
+                    payload,
+                })) => {
+                    if in_tx
+                        .send(UdpTunnelPacket {
+                            subheaders,
+                            payload,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -478,21 +563,33 @@ async fn pump_rdpemt_data<S>(
         }
     };
 
-    // Pump outgoing DRDYNVC PDUs from TCP RdpServer -> UDP, coalescing bursts before flushing.
+    // Pump outgoing DRDYNVC PDUs + subheaders from TCP RdpServer -> UDP, coalescing bursts.
     let write_task = async {
-        while let Some(first_payload) = out_rx.recv().await {
-            if write_tunnel_pdu(&mut tls_write, &TunnelPdu::Data(first_payload))
-                .await
-                .is_err()
+        while let Some(first_packet) = out_rx.recv().await {
+            if write_tunnel_pdu(
+                &mut tls_write,
+                &TunnelPdu::Data {
+                    subheaders: first_packet.subheaders,
+                    payload: first_packet.payload,
+                },
+            )
+            .await
+            .is_err()
             {
                 break;
             }
             for _ in 1..MAX_COALESCED_WRITES {
                 match out_rx.try_recv() {
-                    Ok(next_payload) => {
-                        if write_tunnel_pdu(&mut tls_write, &TunnelPdu::Data(next_payload))
-                            .await
-                            .is_err()
+                    Ok(next_packet) => {
+                        if write_tunnel_pdu(
+                            &mut tls_write,
+                            &TunnelPdu::Data {
+                                subheaders: next_packet.subheaders,
+                                payload: next_packet.payload,
+                            },
+                        )
+                        .await
+                        .is_err()
                         {
                             return;
                         }
@@ -517,7 +614,12 @@ async fn pump_rdpemt_data<S>(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines
+)]
 pub mod tests {
     use ironrdp_server::tokio_rustls::TlsConnector;
     use ironrdp_server::tokio_rustls::rustls::client::danger::{
@@ -594,7 +696,13 @@ pub mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn tunnel_pdu_wire_roundtrip_and_subheader_skip() {
+    async fn tunnel_pdu_wire_roundtrip_and_autodetect_subheaders() {
+        use ironrdp_core::{decode, encode_vec};
+        use ironrdp_pdu::rdp::autodetect::{
+            AutoDetectRequest, AutoDetectResponse, BW_RESULTS_CONTINUOUS, BW_START_RELIABLE_UDP,
+            BW_STOP_RELIABLE_UDP,
+        };
+
         let (mut tx, mut rx) = tokio::io::duplex(4096);
         let req = TunnelPdu::CreateRequest {
             request_id: 42,
@@ -604,22 +712,84 @@ pub mod tests {
         let rsp = TunnelPdu::CreateResponse {
             hr_response: HRESULT_S_OK,
         };
-        let data = TunnelPdu::Data(vec![1, 2, 3, 4, 5]);
+        let data = TunnelPdu::data(vec![1, 2, 3, 4, 5]);
+
+        let bw_start_sub = encode_vec(&AutoDetectRequest::bw_start_continuous(7)).unwrap();
+        let bw_stop_sub = encode_vec(&AutoDetectRequest::bw_stop_continuous(7)).unwrap();
+        let data_with_subs = TunnelPdu::Data {
+            subheaders: vec![bw_start_sub.clone(), bw_stop_sub.clone()],
+            payload: vec![0xAA, 0xBB, 0xCC],
+        };
+
+        let bw_results_sub = encode_vec(&AutoDetectResponse::BandwidthMeasureResults {
+            sequence_number: 7,
+            response_type: BW_RESULTS_CONTINUOUS,
+            time_delta_ms: 12,
+            byte_count: 120_000,
+        })
+        .unwrap();
+        let subheader_only = TunnelPdu::Data {
+            subheaders: vec![bw_results_sub.clone()],
+            payload: Vec::new(),
+        };
 
         write_tunnel_pdu(&mut tx, &req).await.unwrap();
         write_tunnel_pdu(&mut tx, &rsp).await.unwrap();
         write_tunnel_pdu(&mut tx, &data).await.unwrap();
-        // Manually inject a DATA PDU with a 2-byte subheader (`header_length = 6`).
-        let with_sub = [ACTION_DATA, 3, 0, 6, 0xFF, 0xEE, 9, 8, 7];
-        tx.write_all(&with_sub).await.unwrap();
+        write_tunnel_pdu(&mut tx, &data_with_subs).await.unwrap();
+        write_tunnel_pdu(&mut tx, &subheader_only).await.unwrap();
+        // Manually inject a DATA PDU with a non-standard 2-byte subheader (`SubHeaderLength=0xFF > 2`).
+        let with_unknown_sub = [ACTION_DATA, 3, 0, 6, 0xFF, 0xEE, 9, 8, 7];
+        tx.write_all(&with_unknown_sub).await.unwrap();
         tx.shutdown().await.unwrap();
 
         assert_eq!(read_tunnel_pdu(&mut rx).await.unwrap(), Some(req));
         assert_eq!(read_tunnel_pdu(&mut rx).await.unwrap(), Some(rsp));
         assert_eq!(read_tunnel_pdu(&mut rx).await.unwrap(), Some(data));
+
+        let decoded_subs = read_tunnel_pdu(&mut rx).await.unwrap().unwrap();
+        assert_eq!(decoded_subs, data_with_subs);
+        if let TunnelPdu::Data { subheaders, .. } = decoded_subs {
+            assert!(matches!(
+                decode::<AutoDetectRequest>(&subheaders[0]).unwrap(),
+                AutoDetectRequest::BandwidthMeasureStart {
+                    sequence_number: 7,
+                    request_type: BW_START_RELIABLE_UDP,
+                }
+            ));
+            assert!(matches!(
+                decode::<AutoDetectRequest>(&subheaders[1]).unwrap(),
+                AutoDetectRequest::BandwidthMeasureStop {
+                    sequence_number: 7,
+                    request_type: BW_STOP_RELIABLE_UDP,
+                    payload: None,
+                }
+            ));
+        }
+
+        let decoded_only = read_tunnel_pdu(&mut rx).await.unwrap().unwrap();
+        assert_eq!(decoded_only, subheader_only);
+        if let TunnelPdu::Data {
+            subheaders,
+            payload,
+        } = decoded_only
+        {
+            assert_eq!(payload, Vec::<u8>::new());
+            assert!(matches!(
+                decode::<AutoDetectResponse>(&subheaders[0]).unwrap(),
+                AutoDetectResponse::BandwidthMeasureResults {
+                    sequence_number: 7,
+                    response_type: BW_RESULTS_CONTINUOUS,
+                    time_delta_ms: 12,
+                    byte_count: 120_000,
+                }
+            ));
+        }
+
+        // Malformed subheader length is gracefully ignored without dropping the DATA payload.
         assert_eq!(
             read_tunnel_pdu(&mut rx).await.unwrap(),
-            Some(TunnelPdu::Data(vec![9, 8, 7]))
+            Some(TunnelPdu::data(vec![9, 8, 7]))
         );
         assert_eq!(read_tunnel_pdu(&mut rx).await.unwrap(), None);
     }
@@ -711,21 +881,27 @@ pub mod tests {
         // Server sends two DVC PDUs -> client receives them intact.
         let pdu_a = vec![0x30u8; 1500];
         let pdu_b = vec![0x31u8; 800];
-        server_tunnel.tx.send(pdu_a.clone()).unwrap();
-        server_tunnel.tx.send(pdu_b.clone()).unwrap();
+        server_tunnel
+            .tx
+            .send(UdpTunnelPacket::data(pdu_a.clone()))
+            .unwrap();
+        server_tunnel
+            .tx
+            .send(UdpTunnelPacket::data(pdu_b.clone()))
+            .unwrap();
 
         assert_eq!(
             read_tunnel_pdu(&mut good_tls).await.unwrap(),
-            Some(TunnelPdu::Data(pdu_a))
+            Some(TunnelPdu::data(pdu_a))
         );
         assert_eq!(
             read_tunnel_pdu(&mut good_tls).await.unwrap(),
-            Some(TunnelPdu::Data(pdu_b))
+            Some(TunnelPdu::data(pdu_b))
         );
 
         // Client sends a DVC PDU -> server receives it via `server_tunnel.rx`.
         let client_pdu = vec![0x99u8; 420];
-        write_tunnel_pdu(&mut good_tls, &TunnelPdu::Data(client_pdu.clone()))
+        write_tunnel_pdu(&mut good_tls, &TunnelPdu::data(client_pdu.clone()))
             .await
             .unwrap();
         good_tls.flush().await.unwrap();
@@ -734,7 +910,191 @@ pub mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(got, client_pdu);
+        assert_eq!(got, UdpTunnelPacket::data(client_pdu));
+
+        let _ = shutdown_tx.send(true);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn loopback_udp_tunnel_roundtrips_autodetect_bandwidth_subheaders_for_performance_report()
+    {
+        use ironrdp_core::{decode, encode_vec};
+        use ironrdp_pdu::rdp::autodetect::{
+            AutoDetectRequest, AutoDetectResponse, BW_RESULTS_CONTINUOUS, BW_START_RELIABLE_UDP,
+            BW_STOP_RELIABLE_UDP, NETCHAR_RESULT_ALL,
+        };
+        use ironrdp_server::autodetect::AutoDetectManager;
+
+        let dir = tempfile::tempdir().unwrap();
+        let identity = Arc::new(
+            load_or_generate_tls(
+                &dir.path().join("cert.pem"),
+                &dir.path().join("key.pem"),
+                true,
+            )
+            .unwrap(),
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mux = UdpMuxListener::bind("127.0.0.1:0".parse().unwrap(), shutdown_rx.clone())
+            .expect("bind loopback UDP mux");
+        let addr = mux.local_addr();
+        let registry = UdpTransportRegistry::new();
+
+        tokio::spawn(run_rdpemt_listener(
+            mux,
+            Arc::clone(&identity),
+            registry.clone(),
+            shutdown_rx,
+        ));
+
+        let connector = make_test_tls_connector();
+        let (pending, tunnel_rx) = registry.register();
+        let client_udp = connect_test_client(addr, None).await.unwrap();
+        let mut client_tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), client_udp)
+            .await
+            .unwrap();
+        write_tunnel_pdu(
+            &mut client_tls,
+            &TunnelPdu::CreateRequest {
+                request_id: pending.request_id(),
+                reserved: 0,
+                security_cookie: pending.security_cookie(),
+            },
+        )
+        .await
+        .unwrap();
+        client_tls.flush().await.unwrap();
+        assert_eq!(
+            read_tunnel_pdu(&mut client_tls).await.unwrap(),
+            Some(TunnelPdu::CreateResponse {
+                hr_response: HRESULT_S_OK,
+            })
+        );
+
+        let mut server_tunnel = tokio::time::timeout(Duration::from_secs(3), tunnel_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Seed RTT and allocate a continuous bandwidth burst pair (BW_START / BW_STOP).
+        let mut mgr = AutoDetectManager::new();
+        let rtt_req = mgr.send_rtt_request();
+        let _ = mgr.handle_response(&AutoDetectResponse::RttResponse {
+            sequence_number: rtt_req.sequence_number(),
+        });
+        let (bw_start, bw_stop) = mgr.next_bandwidth_burst().unwrap();
+        let bw_seq = bw_start.sequence_number();
+        let start_sub = encode_vec(&bw_start).unwrap();
+        let stop_sub = encode_vec(&bw_stop).unwrap();
+
+        // Server sends a >= 64 KiB burst (48 x 1500 = 72_000 bytes) bracketed over UDP subheaders.
+        for idx in 0usize..48 {
+            let mut subheaders = Vec::new();
+            if idx == 0 {
+                subheaders.push(start_sub.clone());
+            } else if idx == 47 {
+                subheaders.push(stop_sub.clone());
+            }
+            server_tunnel
+                .tx
+                .send(UdpTunnelPacket {
+                    subheaders,
+                    payload: vec![u8::try_from(idx).unwrap(); 1500],
+                })
+                .unwrap();
+        }
+
+        // Client receives the burst, observes BW_START on packet 0 and BW_STOP on packet 47,
+        // and tallies the bytes received between them.
+        let mut counting = false;
+        let mut counted_bytes: u32 = 0;
+        let mut stopped = false;
+        for idx in 0usize..48 {
+            let pdu =
+                tokio::time::timeout(Duration::from_secs(5), read_tunnel_pdu(&mut client_tls))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            let TunnelPdu::Data {
+                subheaders,
+                payload,
+            } = pdu
+            else {
+                panic!("expected TunnelPdu::Data");
+            };
+            assert_eq!(payload.len(), 1500);
+            for sub in &subheaders {
+                match decode::<AutoDetectRequest>(sub).unwrap() {
+                    AutoDetectRequest::BandwidthMeasureStart {
+                        sequence_number,
+                        request_type: BW_START_RELIABLE_UDP,
+                    } => {
+                        assert_eq!(idx, 0);
+                        assert_eq!(sequence_number, bw_seq);
+                        counting = true;
+                        counted_bytes = 0;
+                    }
+                    AutoDetectRequest::BandwidthMeasureStop {
+                        sequence_number,
+                        request_type: BW_STOP_RELIABLE_UDP,
+                        payload: None,
+                    } => {
+                        assert_eq!(idx, 47);
+                        assert_eq!(sequence_number, bw_seq);
+                        stopped = true;
+                    }
+                    other => panic!("unexpected subheader request: {other:?}"),
+                }
+            }
+            if counting && !stopped {
+                counted_bytes = counted_bytes.saturating_add(u32::try_from(payload.len()).unwrap());
+            }
+        }
+        assert!(stopped);
+        assert!(counted_bytes >= 64 * 1024);
+
+        // Client replies with a PayloadLength=0 RDP_TUNNEL_DATA carrying BandwidthMeasureResults.
+        let bw_rsp_sub = encode_vec(&AutoDetectResponse::BandwidthMeasureResults {
+            sequence_number: bw_seq,
+            response_type: BW_RESULTS_CONTINUOUS,
+            time_delta_ms: 8,
+            byte_count: counted_bytes,
+        })
+        .unwrap();
+        write_tunnel_pdu(
+            &mut client_tls,
+            &TunnelPdu::Data {
+                subheaders: vec![bw_rsp_sub],
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        client_tls.flush().await.unwrap();
+
+        let incoming = tokio::time::timeout(Duration::from_secs(3), server_tunnel.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(incoming.payload, Vec::<u8>::new());
+        assert_eq!(incoming.subheaders.len(), 1);
+        let decoded_rsp: AutoDetectResponse = decode(&incoming.subheaders[0]).unwrap();
+        let _ = mgr.handle_response(&decoded_rsp);
+
+        let expected_kbps = u32::try_from(u64::from(counted_bytes).saturating_mul(8) / 8).unwrap();
+        assert_eq!(mgr.bandwidth_kbps(), Some(expected_kbps));
+        assert!(matches!(
+            mgr.build_netchar_result().unwrap(),
+            AutoDetectRequest::NetworkCharacteristicsResult {
+                request_type: NETCHAR_RESULT_ALL,
+                base_rtt_ms: Some(_),
+                bandwidth_kbps: Some(bw),
+                ..
+            } if bw == expected_kbps
+        ));
 
         let _ = shutdown_tx.send(true);
     }
@@ -798,6 +1158,17 @@ pub mod tests {
         // Server builds Soft-Sync Request for UDP_FECR.
         let soft_sync_msg = dvc.build_soft_sync_request(TUNNELTYPE_UDPFECR).unwrap();
         let soft_sync_raw = soft_sync_msg.encode_unframed_pdu().unwrap();
+        // Per [MS-RDPEDYC] 2.2.5.1, Length excludes the 1-byte header and 1-byte Pad.
+        let encoded_len = u32::from_le_bytes([
+            soft_sync_raw[2],
+            soft_sync_raw[3],
+            soft_sync_raw[4],
+            soft_sync_raw[5],
+        ]);
+        assert_eq!(
+            usize::try_from(encoded_len).unwrap(),
+            soft_sync_raw.len().saturating_sub(2)
+        );
         let decoded_req: DrdynvcServerPdu = decode(&soft_sync_raw).unwrap();
         match decoded_req {
             DrdynvcServerPdu::SoftSyncRequest(req) => {
