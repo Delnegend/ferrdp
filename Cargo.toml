@@ -75,17 +75,17 @@ as_conversions = "deny"
 missing_docs = "deny"
 
 [patch.crates-io]
-ironrdp-acceptor = { git = "https://github.com/Delnegend/IronRDP", rev = "dedefd6e74ea3c0b735d3bf898db8157c77cd012" }
-ironrdp-cliprdr = { git = "https://github.com/Delnegend/IronRDP", rev = "dedefd6e74ea3c0b735d3bf898db8157c77cd012" }
-ironrdp-core = { git = "https://github.com/Delnegend/IronRDP", rev = "dedefd6e74ea3c0b735d3bf898db8157c77cd012" }
-ironrdp-displaycontrol = { git = "https://github.com/Delnegend/IronRDP", rev = "dedefd6e74ea3c0b735d3bf898db8157c77cd012" }
-ironrdp-dvc = { git = "https://github.com/Delnegend/IronRDP", rev = "dedefd6e74ea3c0b735d3bf898db8157c77cd012" }
-ironrdp-egfx = { git = "https://github.com/Delnegend/IronRDP", rev = "dedefd6e74ea3c0b735d3bf898db8157c77cd012" }
-ironrdp-graphics = { git = "https://github.com/Delnegend/IronRDP", rev = "dedefd6e74ea3c0b735d3bf898db8157c77cd012" }
-ironrdp-pdu = { git = "https://github.com/Delnegend/IronRDP", rev = "dedefd6e74ea3c0b735d3bf898db8157c77cd012" }
-ironrdp-rdpsnd = { git = "https://github.com/Delnegend/IronRDP", rev = "dedefd6e74ea3c0b735d3bf898db8157c77cd012" }
-ironrdp-server = { git = "https://github.com/Delnegend/IronRDP", rev = "dedefd6e74ea3c0b735d3bf898db8157c77cd012" }
-ironrdp-svc = { git = "https://github.com/Delnegend/IronRDP", rev = "dedefd6e74ea3c0b735d3bf898db8157c77cd012" }
+ironrdp-acceptor = { git = "https://github.com/Delnegend/IronRDP", rev = "d1f06805b1e1b8ccedaf53d86b8ac1af7810a34e" }
+ironrdp-cliprdr = { git = "https://github.com/Delnegend/IronRDP", rev = "d1f06805b1e1b8ccedaf53d86b8ac1af7810a34e" }
+ironrdp-core = { git = "https://github.com/Delnegend/IronRDP", rev = "d1f06805b1e1b8ccedaf53d86b8ac1af7810a34e" }
+ironrdp-displaycontrol = { git = "https://github.com/Delnegend/IronRDP", rev = "d1f06805b1e1b8ccedaf53d86b8ac1af7810a34e" }
+ironrdp-dvc = { git = "https://github.com/Delnegend/IronRDP", rev = "d1f06805b1e1b8ccedaf53d86b8ac1af7810a34e" }
+ironrdp-egfx = { git = "https://github.com/Delnegend/IronRDP", rev = "d1f06805b1e1b8ccedaf53d86b8ac1af7810a34e" }
+ironrdp-graphics = { git = "https://github.com/Delnegend/IronRDP", rev = "d1f06805b1e1b8ccedaf53d86b8ac1af7810a34e" }
+ironrdp-pdu = { git = "https://github.com/Delnegend/IronRDP", rev = "d1f06805b1e1b8ccedaf53d86b8ac1af7810a34e" }
+ironrdp-rdpsnd = { git = "https://github.com/Delnegend/IronRDP", rev = "d1f06805b1e1b8ccedaf53d86b8ac1af7810a34e" }
+ironrdp-server = { git = "https://github.com/Delnegend/IronRDP", rev = "d1f06805b1e1b8ccedaf53d86b8ac1af7810a34e" }
+ironrdp-svc = { git = "https://github.com/Delnegend/IronRDP", rev = "d1f06805b1e1b8ccedaf53d86b8ac1af7810a34e" }
 
 [profile.release]
 lto = "thin"
