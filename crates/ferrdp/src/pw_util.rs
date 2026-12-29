@@ -126,6 +126,19 @@ pub fn build_s16le_format_pod(
     audio_info.set_format(SpaAudioFormat::S16LE);
     audio_info.set_rate(sample_rate);
     audio_info.set_channels(u32::from(channels));
+    let mut position = [0u32; 64];
+    match (channels, &mut position) {
+        (1, [first, ..]) => {
+            *first = libspa::sys::SPA_AUDIO_CHANNEL_MONO;
+            audio_info.set_position(position);
+        }
+        (2, [first, second, ..]) => {
+            *first = libspa::sys::SPA_AUDIO_CHANNEL_FL;
+            *second = libspa::sys::SPA_AUDIO_CHANNEL_FR;
+            audio_info.set_position(position);
+        }
+        _ => {}
+    }
 
     let obj = libspa::pod::Object {
         type_: libspa::utils::SpaTypes::ObjectParamFormat.as_raw(),
@@ -139,4 +152,37 @@ pub fn build_s16le_format_pod(
     )
     .map(|(cursor, _)| cursor.into_inner())
     .map_err(|e| format!("serializing PipeWire {label} format pod: {e:?}"))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use libspa::param::audio::AudioInfoRawFlags;
+    use libspa::pod::Pod;
+
+    use super::*;
+
+    #[test]
+    fn s16le_format_pod_sets_explicit_stereo_and_mono_channel_positions() {
+        let stereo_bytes = build_s16le_format_pod(44_100, 2, "audio").expect("stereo pod");
+        let stereo_pod = Pod::from_bytes(&stereo_bytes).expect("valid stereo pod");
+        let mut stereo_info = AudioInfoRaw::new();
+        stereo_info.parse(stereo_pod).expect("parse stereo pod");
+        assert_eq!(stereo_info.channels(), 2);
+        assert!(
+            !stereo_info
+                .flags()
+                .contains(AudioInfoRawFlags::UNPOSITIONED)
+        );
+        assert_eq!(stereo_info.position()[0], libspa::sys::SPA_AUDIO_CHANNEL_FL);
+        assert_eq!(stereo_info.position()[1], libspa::sys::SPA_AUDIO_CHANNEL_FR);
+
+        let mono_bytes = build_s16le_format_pod(48_000, 1, "mic").expect("mono pod");
+        let mono_pod = Pod::from_bytes(&mono_bytes).expect("valid mono pod");
+        let mut mono_info = AudioInfoRaw::new();
+        mono_info.parse(mono_pod).expect("parse mono pod");
+        assert_eq!(mono_info.channels(), 1);
+        assert!(!mono_info.flags().contains(AudioInfoRawFlags::UNPOSITIONED));
+        assert_eq!(mono_info.position()[0], libspa::sys::SPA_AUDIO_CHANNEL_MONO);
+    }
 }
